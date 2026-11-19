@@ -246,6 +246,15 @@ def process_target(row, img, cfg, rubin, euclid, banks, rng):
     out["cut5_n_bad_in_k"] = int(np.count_nonzero(badpix & (rmap <= cc["k_ellipse"])))
     out["cut5_pass"] = bool(out["cut5_value"] > cc["k_ellipse"])
 
+    # INEXACT_PSF (cell coadds): an input visit had an artifact at this pixel, so the cell PSF may not describe it.
+    # Recorded, never cut on. Measured on the original pixels, before the companion sky fill.
+    if "INEXACT_PSF" in bits:
+        inexact = (mbox & masks.bitmask(bits, ["INEXACT_PSF"])) != 0                 # (C, n, n)
+        for k, band in enumerate(cfg["bands"]):
+            out[f"inexact_psf_frac_{band}"] = float(inexact[k].mean())
+        core = rmap <= cc["k_ellipse"]
+        out["inexact_psf_frac_in_k"] = float(np.any(inexact, axis=0)[core].mean()) if core.any() else np.nan
+
     # Companions: every object in the box outside the target group (the Rubin target and its Euclid counterpart).
     rc = rubin[rubin["id"] != row.object_id]
     ec = euclid

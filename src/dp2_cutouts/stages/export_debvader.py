@@ -34,6 +34,7 @@ META = {
     "rubin_deblend_pass": "rubin_deblend_pass",
     "star_galaxy_value": "star_galaxy_value",
     "has_valid_i_moments": "has_valid_i_moments",      # False: copaings isolation by distance only
+    "inexact_psf_frac_in_k": "inexact_psf_frac_in_k",  # INEXACT_PSF pixels (any band) within k_ellipse; recorded only
 }
 
 
@@ -132,6 +133,8 @@ def export_isolated(cfg, out_dir):
     meta = {k: final[c].to_numpy() for k, c in META.items() if c in final}
     meta["hsm_sigma"] = final["sigma_hsm"].to_numpy(float) * float(cfg["pixel_scale"])   # pixels -> arcsec
     meta["psf_fwhm"] = np.stack([final[f"psf_fwhm_{b}"].to_numpy(float) for b in bands], axis=-1)
+    if all(f"inexact_psf_frac_{b}" in final for b in bands):   # stamp fraction of INEXACT_PSF pixels, (N, C)
+        meta["inexact_psf_frac"] = np.stack([final[f"inexact_psf_frac_{b}"].to_numpy(float) for b in bands], axis=-1)
     for c in final.columns:                          # every cut, value and pass, for later reweighting
         if c.startswith("cut") and (c.endswith("_pass") or c.endswith("_value")):
             meta[c] = final[c].to_numpy()
