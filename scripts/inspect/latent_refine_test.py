@@ -41,12 +41,13 @@ def check_time(max_seconds, where):
         raise OutOfTime(f"{where}: {time.time() - T0:.0f} s > {max_seconds} s")
 
 
-def load_rubin_vae(cfg):
+def load_rubin_vae(cfg, run=None):
     # The Rubin VAE only (best weights): encoder, decoder, per-band output scale. (The first versions loaded every
     # finished VAE through evaluate.Campaign, K1 and C1 with their VIS decoders included: 262 s of reading on a slow
-    # Lustre, job 941720.)
+    # Lustre, job 941720.) run: a run name under deblend/runs (default: deblend.runs.rubin_vae; since 2026-11-28 that
+    # is dbl2_rubin_vae_res1k, the diagnostics of that day used dbl2_rubin_vae).
     from dp2_cutouts.deblend import data, train
-    rd = train.run_dir(cfg, "rubin_vae")
+    rd = train.run_dir(cfg, "rubin_vae") if run is None else data.deblend_dir(cfg) / "runs" / str(run)
     if not (rd / "DONE").exists():
         raise RuntimeError(f"no finished Rubin VAE in {rd}")
     d = int(cfg["deblend"]["latent_dim"])

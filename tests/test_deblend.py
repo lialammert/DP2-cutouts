@@ -1046,3 +1046,31 @@ def test_encoder_finetuning_diagnostic_runs_on_the_trained_rubin_vae(cfg):
         for tag in ("encoder", "ft_last", "ft_best", "optimised"):
             assert np.isfinite(g[f"elbo_{tag}"]), tag
         assert "gap_recovered_ft_best" in g
+
+
+def test_encoder_probes_extract_and_probe_on_the_trained_rubin_vae(cfg, tmp_path):
+    # scripts/inspect/encoder_probes.py on the tiny Rubin VAE: the layer-by-layer forward matches the encoder (checked
+    # inside extract), activations of every layer and the ELBO gradients written, probes of every layer and both PCA
+    # sizes give R^2 on val, and the plot is drawn.
+    import importlib.util
+    import sys
+    from pathlib import Path
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    try:
+        spec = importlib.util.spec_from_file_location("encoder_probes", d / "encoder_probes.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.extract(cfg, tmp_path, run="t_rubin_vae", n_train=16, n_val=8, min_snr=0.0, draws=2, chunk=5)
+        z = dict(np.load(tmp_path / "features_val.npz"))
+        assert z["g_mu"].shape == (8, 4) and z["g_lv"].shape == (8, 4) and np.all(np.isfinite(z["g_mu"]))
+        assert z["act_down1"].shape[1] == 32 * ((N_R + 1) // 2) ** 2 and z["act_embed"].shape[1] == 256
+        res = mod.probe(cfg, tmp_path, ks=(8, 4), mlp_kw=dict(epochs=3, batch=8))
+    finally:
+        sys.path.remove(str(d))
+    assert set(res["summary"]) == {f"{la}|k{k}" for la in mod.LAYERS for k in (8, 4)}
+    for row in res["summary"].values():
+        for p in ("linear", "mlp"):
+            assert np.isfinite(row[p]["grad_mu_dir"]) and np.isfinite(row[p]["log_flux_i"])
+    assert (tmp_path / "probes_r2.png").stat().st_size > 0 and (tmp_path / "probes.json").exists()
+    mod.print_table(res)
