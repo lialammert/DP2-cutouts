@@ -1074,3 +1074,45 @@ def test_encoder_probes_extract_and_probe_on_the_trained_rubin_vae(cfg, tmp_path
             assert np.isfinite(row[p]["grad_mu_dir"]) and np.isfinite(row[p]["log_flux_i"])
     assert (tmp_path / "probes_r2.png").stat().st_size > 0 and (tmp_path / "probes.json").exists()
     mod.print_table(res)
+
+
+def test_flat8_rubin_vae_trains_reloads_and_compares_with_the_original(cfg):
+    # deblend.rubin_vae.encoder: flat8 (2026-11-29): three levels, a dilated 3x3 convolution, flatten, PSF, the head;
+    # trained from scratch, reloaded from its run.json, compared with the conv Rubin VAE by
+    # scripts/inspect/compare_rubin_vaes.py (same galaxies, same draws), and its cost against the conv encoder's.
+    import importlib.util
+    import math
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(raw["deblend"].get("rubin_vae") or {}, encoder="flat8")
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_flat8"
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    rd = train.train(cfg2, "rubin_vae", max_steps=2)
+    assert (rd / "DONE").exists() and train.encoder_of(rd) == "flat8"
+    assert train.encoder_of(train.run_dir(cfg, "rubin_vae")) == "conv"
+    d = int(cfg["deblend"]["latent_dim"])
+    enc = train.load_rubin_encoder(cfg2, rd, d)
+    side = math.ceil(math.ceil(math.ceil(N_R / 2) / 2) / 2)
+    assert enc.arch == "flat8" and enc.head.dense.kernel.shape[0] == side * side * 128 + 18
+    mod_dir = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(mod_dir))
+    try:
+        spec = importlib.util.spec_from_file_location("compare_rubin_vaes", mod_dir / "compare_rubin_vaes.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cost = mod.cost_both(cfg2)
+        assert cost["flat8"]["head_input"] == side * side * 128 + 18
+        assert set(cost["conv"]["macs"]) >= {"level4", "1x1 conv", "dense embedding", "head"}
+        assert "dilated conv" in cost["flat8"]["macs"] and "level4" not in cost["flat8"]["macs"]
+        res = mod.run(cfg2, ref="t_rubin_vae", n_per_bin=3, draws=2, chunk=4, speed_batch=4, speed_reps=2)
+        mod.print_table(res)
+    finally:
+        sys.path.remove(str(mod_dir))
+    assert res["new"] == "t_rubin_vae_flat8" and res["n"] > 0
+    for tag in ("original", "new"):
+        assert np.isfinite(res["overall"][tag]["elbo_median"]) and res["speed"][tag]["encoder_gal_per_s"] > 0
+        assert res["cost"][tag]["params"]["total"] == cost["conv" if tag == "original" else "flat8"]["params"]["total"]

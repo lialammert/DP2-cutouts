@@ -114,7 +114,18 @@ Decided after an external review of the campaign; no dataset or compact copy was
   - The fix is a `LatentResBlock` before the variational head, after the PSF concatenation (C1: after the fusion): Dense 256 → PReLU → Dense back to the input width, the last Dense at zero, no activation after the sum.
   - The run starts from every weight of the `dbl2_*` run (`init_from`), so its posteriors are exactly the source's before the first update. The decoders stay frozen (`freeze_decoders`); the whole encoder trains.
   - Settings unchanged: β = 1 from the start, 32-D latent, Gaussian prior and likelihood.
-  - First a short run (gain per GPU minute): 1 000 updates, warm-up + cosine, validated every 250 updates on 128 val galaxies at S/N_i ≥ 80 (fixed draws; `start_val.json` before the first update), 10 min budget, best checkpoint on the β = 1 validation loss. Run `dbl2_rubin_vae_res1k`; continued if it helps (`init_from` it, a new run name).
+  - First a short run (gain per GPU minute): 1 000 updates, warm-up + cosine, validated every 250 updates on 128 val galaxies at S/N_i ≥ 80 (fixed draws; `start_val.json` before the first update), 10 min budget, best checkpoint on the β = 1 validation loss. Run `dbl2_rubin_vae_res1k`.
+  - Result: no gain. The validation loss ended 93 nats above its start; the peak learning rate first degraded the encoder, then the cosine brought it back.
+- **Encoder probes (2026-11-29, `scripts/inspect/encoder_probes.py`):**
+  - Frozen original Rubin VAE; 2 000 train and 500 val galaxies at S/N_i ≥ 80; ridge and one-hidden-layer MLP probes on PCA 256 / 32 of every layer, plus the PSF.
+  - The first three levels make ellipticity and centroid more readable than the pixels (e1 R² 0.66 → 0.73).
+  - Both become less accessible at the 4 × 4 level, in the 1×1 convolution and in the 256-D embedding (e1 0.73 → 0.47, cy 0.70 → 0.14). Size and flux are kept throughout.
+  - The variational head transmits about what the embedding holds.
+- **Encoder flat8 (2026-11-29, Rubin VAE only, `deblend.rubin_vae.encoder: flat8`, `layers.FlatEmbedder`):**
+  - Architecture: the three first levels (32, 64, 128 filters, down to 8 × 8 × 128), then a 3×3 convolution with 128 filters, stride 1, dilation 2, PReLU. No 1×1 convolution, no dense embedding: flatten (8 192), the 18 PSF scalars, then the μ / log σ² head.
+  - Cost: 961 536 parameters against 1 470 848; 75.2 M multiply-accumulates per galaxy against 94.1 M (`scripts/inspect/compare_rubin_vaes.py --cost`).
+  - Trained from scratch with its decoder, with the recipe of `dbl2_rubin_vae` unchanged (β = 1, KL warm-up, 20 epochs, same clipping, same data). Run `dbl2_rubin_vae_flat8`; `dbl2_rubin_vae` stays the reference.
+  - Compared with the reference by `compare_rubin_vaes.py`: same val galaxies per S/N_i bin and same draws; ELBO, NLL, KL, m / c of e1 and e2, sizes, fluxes, inference speed.
 
 ## Data rules
 

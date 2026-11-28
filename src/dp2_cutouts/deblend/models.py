@@ -37,8 +37,8 @@ import numpy as np
 from keras import layers, ops
 
 from . import cfm
-from .layers import (MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, LatentResBlock, TriLGaussianHead, sample_diag,
-                     sample_tril, with_cond)
+from .layers import (MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, FlatEmbedder, LatentResBlock, TriLGaussianHead,
+                     sample_diag, sample_tril, with_cond)
 from .likelihood import chi2_per_pixel, diag_to_tril, energy_score, gaussian_nll, kl_diag_std, kl_tril_tril
 
 
@@ -108,9 +108,14 @@ class Tracked(keras.Model):
 class ImageEncoder(keras.Model):
     # image -> (mu, log_var): ConvEmbedder + diagonal head; cond: Rubin PSF (Rubin encoders only).
     # res_hidden > 0: a LatentResBlock between the embedding (after the PSF concatenation) and the head.
-    def __init__(self, d, embed=256, filters=(32, 64, 128, 256), res_hidden=0, **kw):
+    # arch: "conv" (ConvEmbedder: four levels, 1x1 convolution, dense embedding) or "flat8" (FlatEmbedder: three
+    # levels, a dilated convolution, flatten; the head reads the 8 x 8 x 128 map and the PSF directly).
+    def __init__(self, d, embed=256, filters=(32, 64, 128, 256), res_hidden=0, arch="conv", **kw):
         super().__init__(**kw)
-        self.embed = ConvEmbedder(embed, filters, name="embed")
+        if arch not in ("conv", "flat8"):
+            raise ValueError(f"encoder architecture {arch!r}: conv or flat8")
+        self.arch = arch
+        self.embed = FlatEmbedder(name="embed") if arch == "flat8" else ConvEmbedder(embed, filters, name="embed")
         self.res = LatentResBlock(int(res_hidden), name="res") if res_hidden else None
         self.head = DiagGaussianHead(d, name="head")
 
@@ -120,11 +125,11 @@ class ImageEncoder(keras.Model):
 
 
 class ImageVAE(Tracked):
-    def __init__(self, side, n, out_channels, scale, d=32, beta=1.0, seed=0, res_hidden=0, **kw):
+    def __init__(self, side, n, out_channels, scale, d=32, beta=1.0, seed=0, res_hidden=0, arch="conv", **kw):
         super().__init__(**kw)
         self.side = side                          # "rubin" (keys r_*) or "euclid" (keys e_*)
         self.k = "r" if side == "rubin" else "e"
-        self.encoder = ImageEncoder(d, res_hidden=res_hidden, name="encoder")
+        self.encoder = ImageEncoder(d, res_hidden=res_hidden, arch=arch, name="encoder")
         self.decoder = ConvDecoder(n, out_channels, name="decoder")
         self.scale = _t(scale)
         self.beta = float(beta)

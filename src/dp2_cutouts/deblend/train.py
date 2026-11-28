@@ -33,6 +33,11 @@
 #                                            so the posteriors are exactly the source's at the first update;
 #   deblend.<stage>.freeze_decoders: true    the decoders stay fixed (FrozenGuard), the whole encoder trains.
 # The block's width is read back from each run's run.json wherever an encoder is reloaded (load_*_encoder).
+#
+# Encoder architecture (2026-11-29, after scripts/inspect/encoder_probes.py), deblend.<stage>.encoder for the
+# single-instrument VAEs (rubin_vae, k1): conv (default: ConvEmbedder, the architecture of every run before) or
+# flat8 (layers.FlatEmbedder: three levels, a dilated 3x3 convolution, flatten 8 x 8 x 128, PSF, the head directly).
+# Read back from run.json too.
 
 import json
 import os
@@ -132,23 +137,34 @@ def _load(model, path, *dummy, **kw):
     return model
 
 
-def res_hidden_of(d_run):
-    # Width of the latent residual block of a finished run (0: none, as every run before 2026-11-28).
+def model_setting(d_run, key, default=None):
+    # deblend.<stage>.<key> as recorded in a run's run.json (default when absent, as in the runs from before it).
     p = Path(d_run) / "run.json"
     if not p.exists():
-        return 0
-    return int((json.loads(p.read_text()).get("settings", {}).get("model", {}) or {}).get("latent_res_hidden") or 0)
+        return default
+    v = (json.loads(p.read_text()).get("settings", {}).get("model", {}) or {}).get(key)
+    return default if v is None else v
+
+
+def res_hidden_of(d_run):
+    # Width of the latent residual block of a finished run (0: none, as every run before 2026-11-28).
+    return int(model_setting(d_run, "latent_res_hidden", 0) or 0)
+
+
+def encoder_of(d_run):
+    # Encoder architecture of a finished run: conv (every run before 2026-11-29) or flat8.
+    return str(model_setting(d_run, "encoder", "conv"))
 
 
 def load_k1_encoder(cfg, d_k1, d):
     _, _, n_e = sizes(cfg)
-    return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_k1), name="encoder"), d_k1 / "encoder_best.weights.h5",
-                 (1, n_e, n_e, 2))
+    return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_k1), arch=encoder_of(d_k1), name="encoder"),
+                 d_k1 / "encoder_best.weights.h5", (1, n_e, n_e, 2))
 
 
 def load_rubin_encoder(cfg, d_run, d):
     n_r, b_r, _ = sizes(cfg)
-    return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_run), name="encoder"),
+    return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_run), arch=encoder_of(d_run), name="encoder"),
                  d_run / "encoder_best.weights.h5", (1, n_r, n_r, b_r), cond=_c0(cfg))
 
 
@@ -403,7 +419,7 @@ def build(cfg, stage, s, seed, deps):
     if stage == "rubin_vae":
         s["fields"] = ("rubin",)
         model = ImageVAE("rubin", n_r, b_r, sr, d, float(m.get("beta", 1.0)), seed,
-                         int(m.get("latent_res_hidden") or 0), name="rubin_vae")
+                         int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"), name="rubin_vae")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "k1":
@@ -411,7 +427,7 @@ def build(cfg, stage, s, seed, deps):
         if float(m.get("mask_augment_prob", 0.0)) > 0:
             s["mask_pool"] = data.d2_mask_pool(cfg, int(m.get("mask_pool_size", 5000)), seed)
         model = ImageVAE("euclid", n_e, 1, se, d, float(m.get("beta", 1.0)), seed,
-                         int(m.get("latent_res_hidden") or 0), name="k1")
+                         int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"), name="k1")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "k2":
@@ -628,7 +644,8 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
                                      environment=environment()))
     print(f"deblend {stage}: {epochs} epochs x {spe} updates = {total}, warm-up {warm}, peak lr "
           f"{t['learning_rate']:.3g}, monitor {monitor}, global clipnorm {t.get('global_clipnorm')}"
-          + (f", EMA {ema}" if ema else ""), flush=True)
+          + (f", EMA {ema}" if ema else "") + "; parameters: "
+          + ", ".join(f"{k} {int(v.count_params()):,}" for k, v in subs.items()), flush=True)
     model.compile(optimizer=opt)
     if s.get("init_from_run") and not (rd / "start_val.json").exists():
         # Validation before the first update of a warm-started run: the source's posteriors (the new block starts

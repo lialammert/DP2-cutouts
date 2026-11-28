@@ -111,6 +111,27 @@ class ConvEmbedder(keras.Model):
         return with_cond(h, cond)
 
 
+class FlatEmbedder(keras.Model):
+    # Rubin VAE encoder "flat8" (2026-11-29, after scripts/inspect/encoder_probes.py: ellipticity and centroid became
+    # less accessible at the 4 x 4 level, the 1x1 convolution and the 256-D embedding of ConvEmbedder). The first
+    # three levels of ConvEmbedder (32, 64, 128 filters: 59 -> 30 -> 15 -> 8), then, instead of the fourth level, a
+    # 3x3 convolution with 128 filters, stride 1, dilation 2, padding same, PReLU; no 1x1 convolution, no dense
+    # embedding: flatten (8 x 8 x 128 = 8 192 for the Rubin stamps), then the PSF scalars appended (cond).
+    def __init__(self, filters=(32, 64, 128), dilated=128, dilation=2, **kw):
+        super().__init__(**kw)
+        self.blocks = [ConvBlock(f) for f in filters]
+        self.dil = layers.Conv2D(int(dilated), 3, padding="same", dilation_rate=int(dilation))
+        self.dil_act = layers.PReLU(shared_axes=[1, 2])
+        self.flat = layers.Flatten()
+        self.drop = None                     # (no dropout: same interface as ConvEmbedder for the callers)
+
+    def call(self, x, cond=None, training=False):
+        x = normalise_input(x)
+        for b in self.blocks:
+            x = b(x)
+        return with_cond(self.flat(self.dil_act(self.dil(x))), cond)
+
+
 def with_cond(h, cond):
     # [h, cond] on the last axis; h unchanged without conditioning.
     return h if cond is None else ops.concatenate([h, ops.cast(cond, h.dtype)], axis=-1)

@@ -10,6 +10,8 @@
 # Usage (from the repository, environment as for the campaign):
 #   JAX_PLATFORMS=cpu PYTHONPATH=$DP2_WANDB_LIB python scripts/inspect/wandb_vae_images.py config/ml_jeanzay.yaml \
 #       rubin_vae k1 c1
+#   ... wandb_vae_images.py config/ml_jeanzay.yaml rubin_vae --run dbl2_rubin_vae   (a run other than the config's:
+#       deblend.runs.<stage> replaced for this call; one stage only)
 
 import argparse
 import json
@@ -25,8 +27,15 @@ def main():
     ap.add_argument("config")
     ap.add_argument("stages", nargs="+", choices=["rubin_vae", "k1", "k2", "c1"])
     ap.add_argument("--n", type=int, default=4)
+    ap.add_argument("--run", help="run name to use instead of deblend.runs.<stage> (one stage only)")
     a = ap.parse_args()
     cfg = MLConfig.load(a.config, [])
+    if a.run:
+        if len(a.stages) != 1:
+            ap.error("--run needs exactly one stage")
+        raw = json.loads(json.dumps(cfg.raw))
+        raw["deblend"]["runs"][a.stages[0]] = a.run
+        cfg = MLConfig(raw=raw, path=cfg.path)
     import wandb
     for stage in a.stages:
         rd = run_dir(cfg, stage)
