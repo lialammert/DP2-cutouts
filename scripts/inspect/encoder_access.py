@@ -965,15 +965,15 @@ def plot_geometry(res, path):
     a = ax[0]
     for p in res["per_galaxy"]:
         color = fl.ORIGINAL_COLOR if p["snr"] < 200 else fl.NEW_COLOR
-        a.semilogy(np.arange(1, 33), p["enc"]["eig"], color=color, lw=1.2, alpha=0.7)
-        a.semilogy(np.arange(1, 33), p["opt"]["eig"], color=color, lw=1.0, ls=":", alpha=0.7)
+        a.semilogy(np.arange(1, len(p["enc"]["eig"]) + 1), p["enc"]["eig"], color=color, lw=1.2, alpha=0.7)
+        a.semilogy(np.arange(1, len(p["opt"]["eig"]) + 1), p["opt"]["eig"], color=color, lw=1.0, ls=":", alpha=0.7)
     a.axhline(1, color=fl.INK, lw=0.8)
     fl.style(a, "Eigenvalues of G (solid: μ_enc, dotted: μ_opt; blue S/N 100–200, orange ≥ 200)", "rank", "eigenvalue")
     a = ax[1]
     for p in res["per_galaxy"]:
         color = fl.ORIGINAL_COLOR if p["snr"] < 200 else fl.NEW_COLOR
-        a.plot(np.arange(1, 33), np.cumsum(p["enc"]["err_share_G"]), color=color, lw=1.5, alpha=0.8)
-        a.plot(np.arange(1, 33), np.cumsum(p["enc"]["err_share_plain"]), color=color, lw=1.0, ls="--", alpha=0.6)
+        a.plot(np.arange(1, len(p["enc"]["eig"]) + 1), np.cumsum(p["enc"]["err_share_G"]), color=color, lw=1.5, alpha=0.8)
+        a.plot(np.arange(1, len(p["enc"]["eig"]) + 1), np.cumsum(p["enc"]["err_share_plain"]), color=color, lw=1.0, ls="--", alpha=0.6)
     fl.style(a, "Cumulative share of μ_enc − μ_opt on the eigendirections (solid: G-weighted, dashed: plain)",
              "eigendirections, stiffest first", "cumulative share")
     a = ax[2]
