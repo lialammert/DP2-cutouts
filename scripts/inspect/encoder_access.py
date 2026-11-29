@@ -925,11 +925,125 @@ def geometry(cfg, out=None, n_per_group=8, seed=2026):
             s[f"{name}_gap_recovered_max"] = arr.max(0).tolist()
         res["summary"][gname] = s
     (out / "latent_geometry.json").write_text(json.dumps(clean(res), indent=1))
+    # the matrices themselves, for later analyses without recomputing them
+    np.savez_compressed(out / "latent_geometry.npz", rows=pick, snr=snr[pick], G_enc=G0, G_opt=G1, err=err,
+                        grad=g, mu_enc=np.asarray(mu0), mu_opt=np.asarray(mu1))
     print_geometry(res)
     fig = plot_geometry(res, out / "latent_geometry.png")
     fl.to_wandb(f"latent geometry: {res['run']}", {"geometry/figure": fig})
     note(f"written to {out}")
     return res
+
+
+def subspace(cfg, out=None, k=5):
+    # Are the k stiffest directions of G shared between galaxies? (2026-11-29, from latent_geometry.npz only: no
+    # model, no GPU.) Per matrix (G at mu_enc, at mu_opt): the top-k eigenvectors U_i; overlap(i, j) =
+    # ||U_i^T U_j||_F^2 / k (1: the same subspace; k / d at random); the mean projector mean_i U_i U_i^T, its spectrum
+    # and its top-k eigenvectors C (the common stiff subspace); leave-one-out (C built without galaxy i): share of
+    # the data curvature tr(C^T (G_i - I) C) / tr(G_i - I) and of the G-weighted error e_C^T G_i e_C / e^T G_i e
+    # (e_C = C C^T e) captured by C, against the galaxy's own top-k eigenvectors; per S/N group.
+    import flat8_limits as fl
+    out = Path(out or diag_dir(cfg, "encoder_access"))
+    Zg = dict(np.load(out / "latent_geometry.npz"))
+    snr, err = Zg["snr"], Zg["err"]
+    n, d = err.shape
+    lab = np.where(snr < 200, "100-200", ">=200")
+    res = dict(k=int(k), d=int(d), n=int(n), random_overlap=float(k / d), snr=snr.tolist(), tags={})
+    for tag in ("enc", "opt"):
+        G = Zg[f"G_{tag}"]
+        U = []
+        for i in range(n):
+            lam, V = np.linalg.eigh(G[i])
+            U.append(V[:, ::-1][:, :k])
+        U = np.stack(U)
+        O = np.einsum("iak,jal->ijkl", U, U)
+        O = (O ** 2).sum((2, 3)) / k
+        P = np.einsum("iak,ibk->iab", U, U)
+        Pm = P.mean(0)
+        spec = np.sort(np.linalg.eigvalsh(Pm))[::-1]
+        rows = []
+        for i in range(n):
+            Pl = (P.sum(0) - P[i]) / (n - 1)
+            w_, V = np.linalg.eigh(Pl)
+            C = V[:, ::-1][:, :k]
+            Gd = G[i] - np.eye(d)
+            tr = np.trace(Gd)
+            curv_common = float(np.trace(C.T @ Gd @ C) / tr)
+            curv_own = float(np.trace(U[i].T @ Gd @ U[i]) / tr)
+            e = err[i]
+            eGe = float(e @ G[i] @ e)
+            ec, eo = C @ (C.T @ e), U[i] @ (U[i].T @ e)
+            rows.append(dict(curv_common=curv_common, curv_own=curv_own,
+                             err_common=float(ec @ G[i] @ ec / eGe), err_own=float(eo @ G[i] @ eo / eGe)))
+        t = dict(overlap=O.tolist(), mean_projector_spectrum=spec.tolist(), per_galaxy=rows, groups={})
+        off = ~np.eye(n, dtype=bool)
+        for g in ("100-200", ">=200", "all"):
+            m = np.ones(n, bool) if g == "all" else lab == g
+            sub = O[np.ix_(m, m)][off[np.ix_(m, m)]]
+            r = [rows[i] for i in np.flatnonzero(m)]
+            t["groups"][g] = dict(n=int(m.sum()), overlap_median=float(np.median(sub)) if len(sub) else None,
+                                  overlap_min=float(np.min(sub)) if len(sub) else None,
+                                  **{f"{q}_median": float(np.median([x[q] for x in r]))
+                                     for q in ("curv_common", "curv_own", "err_common", "err_own")})
+        a, b = lab == "100-200", lab == ">=200"
+        t["overlap_between_groups_median"] = float(np.median(O[np.ix_(a, b)])) if a.any() and b.any() else None
+        res["tags"][tag] = t
+    (out / "latent_subspace.json").write_text(json.dumps(clean(res), indent=1))
+    print_subspace(res)
+    fig = plot_subspace(res, out / "latent_subspace.png")
+    fl.to_wandb("latent stiff subspace", {"subspace/figure": fig})
+    note(f"written to {out}")
+    return res
+
+
+def print_subspace(res):
+    print(f"\nStiff subspaces (top {res['k']} eigenvectors of G, d = {res['d']}, {res['n']} galaxies); random overlap "
+          f"{res['random_overlap']:.3f}")
+    for tag, t in res["tags"].items():
+        print(f"\n  G at mu_{tag}: mean-projector spectrum (top 8) "
+              + ", ".join(f"{v:.2f}" for v in t["mean_projector_spectrum"][:8])
+              + f"; overlap between the two S/N groups (median) {t['overlap_between_groups_median']}")
+        print(f"  {'S/N_i':>8s} {'n':>3s} {'overlap med / min':>18s} {'curvature common / own':>24s} "
+              f"{'G-weighted error common / own':>30s}   (medians, leave-one-out)")
+        for g, s in t["groups"].items():
+            ov = "n/a" if s["overlap_median"] is None else f"{s['overlap_median']:.3f} / {s['overlap_min']:.3f}"
+            print(f"  {g:>8s} {s['n']:3d} {ov:>18s} {s['curv_common_median']:>11.3f} / {s['curv_own_median']:.3f} "
+                  f"{s['err_common_median']:>16.3f} / {s['err_own_median']:.3f}")
+
+
+def plot_subspace(res, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    import flat8_limits as fl
+    fig, ax = plt.subplots(1, 3, figsize=(19, 5.8))
+    order = np.argsort(res["snr"])
+    for a, tag in zip(ax[:2], ("enc", "opt")):
+        O = np.asarray(res["tags"][tag]["overlap"])[np.ix_(order, order)]
+        im = a.imshow(O, vmin=0, vmax=1, cmap="Blues")
+        a.set_xticks(range(res["n"]))
+        a.set_yticks(range(res["n"]))
+        lab = [f"{res['snr'][i]:.0f}" for i in order]
+        a.set_xticklabels(lab, fontsize=6, rotation=90)
+        a.set_yticklabels(lab, fontsize=6)
+        fig.colorbar(im, ax=a, fraction=0.046)
+        fl.style(a, f"Overlap of the top-{res['k']} stiff subspaces, G at μ_{tag} (axes: S/N_i; random "
+                    f"{res['random_overlap']:.2f})")
+        a.grid(False)
+    a = ax[2]
+    for tag, color in (("enc", fl.ORIGINAL_COLOR), ("opt", fl.NEW_COLOR)):
+        a.plot(np.arange(1, res["d"] + 1), res["tags"][tag]["mean_projector_spectrum"], marker="o", color=color,
+               lw=2, ms=4, label=f"G at μ_{tag}")
+    a.axhline(res["random_overlap"], color=fl.SOFT, ls=":", label="no common subspace (k / d)")
+    a.axhline(1, color=fl.INK, lw=0.8)
+    a.legend(fontsize=8, frameon=False)
+    fl.style(a, "Spectrum of the mean projector (1 = a direction in every galaxy's stiff subspace)", "rank",
+             "eigenvalue")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
 
 
 def print_geometry(res):
@@ -1176,7 +1290,7 @@ def plot_B(res, path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("step", choices=("extract", "probe", "alpha_scan", "geometry"))
+    ap.add_argument("step", choices=("extract", "probe", "alpha_scan", "geometry", "subspace"))
     ap.add_argument("--probes-dir")
     ap.add_argument("--out")
     ap.add_argument("--max-gpu-s", type=float, default=300.0)
@@ -1189,6 +1303,8 @@ def main():
         alpha_scan(cfg, a.out)
     elif a.step == "geometry":
         geometry(cfg, a.out)
+    elif a.step == "subspace":
+        subspace(cfg, a.out)
     else:
         probe(cfg, a.out)
 
