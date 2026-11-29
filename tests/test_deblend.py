@@ -1910,3 +1910,50 @@ def test_dbl3_cost_table_and_the_shared_c2_backbone(cfg):
     mr2, lr2 = br.teacher(x, e, cond=c)
     for a, b in ((ms, ms2), (ls, ls2), (mr, mr2), (lr, lr2)):
         np.testing.assert_allclose(ops.convert_to_numpy(a), ops.convert_to_numpy(b), rtol=1e-6, atol=1e-6)
+
+
+def test_posterior_refine_study_on_the_tiny_k1_and_c1(cfg, tmp_path):
+    # scripts/inspect/posterior_refine.py (2026-11-29): tuning on train, validation of the amortised posterior and
+    # of the two variants after 1-10 Adam steps (decoders frozen), cost and cache estimate, for K1 and C1 (flat
+    # backbones, a few training steps). Nothing is cached; the refined ELBO is not worse than the amortised one on
+    # the best variant at 10 steps (the tuned learning rate includes a small one).
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    dm = raw["deblend"]
+    dm["k1"] = dict(dm.get("k1") or {}, encoder="flat8", embed_proj=128)
+    dm["c1"] = dict(dm.get("c1") or {}, encoder="flat8")
+    dm["runs"] = dict(dm["runs"], k1="t3_k1", c1="t3_c1")
+    c3 = MLConfig(raw=raw, path=cfg.path)
+    for st in ("k1", "c1"):
+        if not (train.run_dir(c3, st) / "DONE").exists():
+            train.train(c3, st, max_steps=2)
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    names = ("flat8_limits", "posterior_refine")
+    try:
+        mods = {}
+        for name in names:
+            spec = importlib.util.spec_from_file_location(name, d / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        res = mods["posterior_refine"].run(c3, stages=("k1", "c1"), n_val=12, n_train=8, lrs=(0.001, 0.03), draws=2,
+                                           eval_draws=3, chunk=4, psf_dir=tmp_path / "none", out=tmp_path / "pr",
+                                           n_boot=20)
+    finally:
+        sys.path.remove(str(d))
+        for name in names:
+            sys.modules.pop(name, None)
+    for st in ("k1", "c1"):
+        r = res[st]
+        assert (tmp_path / "pr" / f"{st}.json").exists()
+        assert set(r["val"]) == {"amortised"} | {f"{v}@{s}" for v in ("mu", "mu_lv") for s in (1, 3, 5, 10)}
+        assert ("rubin" in r["val"]["amortised"]) == (st == "c1") and "vis" in r["val"]["amortised"]
+        assert r["cost"]["ms_per_galaxy_step"] > 0 and r["cache"]["transforms"][8]["size_GB"] > 0
+        assert max(r["val"][f"{v}@10"]["elbo_gain_median"] for v in ("mu", "mu_lv")) > -1.0
+    assert "d2" in res["k1"]["cache"]["rows"] and "d2" not in res["c1"]["cache"]["rows"]

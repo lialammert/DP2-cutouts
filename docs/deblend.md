@@ -271,6 +271,23 @@ Inference per galaxy:
 3. A decision on refining the teachers' posteriors.
 4. The rest.
 
+**Refinement study** (`scripts/inspect/posterior_refine.py`, one GPU job, nothing cached):
+- **Setup:**
+  - K1 with its VIS likelihood, C1 with Rubin + VIS jointly;
+  - decoders frozen, β = 1;
+  - Adam from the amortised posterior, one trajectory per galaxy, 2 fresh draws per step.
+- **Variants:** μ alone, or μ + log var.
+- **Tuning:** the learning rate (0.01–0.3) is chosen on 256 train galaxies, by the median ELBO gain at 5 steps.
+- **Validation:** 512 val galaxies, among them the 128 with full Rubin PSF models. Compared: the amortised posterior, then each variant after 1, 3, 5 and 10 steps.
+- **Measures:**
+  - ELBO, NLL and KL;
+  - R²_id, ρ², m and c (REGAUSS, Gaussian PSF; full PSF models for Rubin where available), and Δm against the amortised posterior (paired bootstrap);
+  - flux, size and centroid;
+  - ms per galaxy and step;
+  - the cache size and GPU hours for 1 or 8 (D4) transformations.
+- **Outputs:** printed in the log; `diagnostics/posterior_refine/<stage>.json` and `.npz`.
+- **The cache itself:** computed only after Anna's decision.
+
 **Runs:** `dbl3_*` (the `dbl2_*` runs stay).
 
 **Without a campaign:** `DEBLEND_RESUBMIT=1` + `DEBLEND_SBATCH_OPTS` in `deblend.slurm` resubmit a training only when it stopped on its time budget without DONE. The run folder checked includes the `--set` overrides of `DEBLEND_SET`.
