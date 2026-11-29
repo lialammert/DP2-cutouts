@@ -275,10 +275,12 @@ Inference per galaxy:
 
 **Without a campaign:** `DEBLEND_RESUBMIT=1` + `DEBLEND_SBATCH_OPTS` in `deblend.slurm` resubmit a training only when it stopped on its time budget without DONE. The run folder checked includes the `--set` overrides of `DEBLEND_SET`.
 
-**After a chain of resubmissions:** `scripts/jeanzay/ml/after_done.slurm` is a 1-core watcher on `prepost`.
-- A Slurm `afterok` would fire after the first 2 h job of a chain, so it watches the runs' DONE files instead.
-- Every `AFTER_DONE_EVERY` minutes it checks that every run in `AFTER_DONE_RUNS` has its `DONE`, then runs `AFTER_DONE_SUBMIT` (e.g. the `check_vaes` evaluation).
-- It gives up without submitting anything when a run has no `DONE` and none of the `AFTER_DONE_JOBS` is left in the queue.
+**After a chain of resubmissions (hooks):**
+- A Slurm `afterok` would fire after the first 2 h job of a chain, so `deblend.slurm` reads hook files instead.
+- A hook is a file `<ml_root>/deblend/hooks/<name>.hook` (bash) that sets `HOOK_RUNS="run1 run2"` and `HOOK_SUBMIT="sbatch ..."`.
+- Every resubmitted `deblend-train` job that ends with its run DONE reads the hooks. Once every run of `HOOK_RUNS` is DONE, `HOOK_SUBMIT` runs once.
+  - The marker `<name>.fired/` is created atomically and holds the sbatch output.
+- Nothing waits in a queue: the last job of the last chain fires it. A hook whose runs never finish never fires.
 
 ## Data rules
 

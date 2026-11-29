@@ -71,12 +71,45 @@ resubmit() {
     # shellcheck disable=SC2086
     rd="$(python -c 'import sys; from dp2_cutouts.mlconfig import MLConfig; from dp2_cutouts.deblend.campaign import run_dir; a = sys.argv[3:]; print(run_dir(MLConfig.load(sys.argv[1], [v for k, v in zip(a, a[1:]) if k == "--set"]), sys.argv[2]))' "$DP2_ML_CONFIG" "$stage" ${DEBLEND_SET:-})" \
         || { echo "[deblend] resubmission: run folder of $stage not found" >&2; return 0; }
-    if [[ -f "$rd/DONE" ]]; then echo "[deblend] $stage finished (DONE): no resubmission" >&2; return 0; fi
+    if [[ -f "$rd/DONE" ]]; then
+        echo "[deblend] $stage finished (DONE): no resubmission" >&2
+        run_hooks
+        return 0
+    fi
     if (( n >= ${DEBLEND_RESUBMIT_MAX:-8} )); then echo "[deblend] $stage: $n submissions, giving up" >&2; return 0; fi
     # shellcheck disable=SC2086
     sbatch ${DEBLEND_SBATCH_OPTS:-} --export=ALL,DEBLEND_RESUBMIT_N=$(( n + 1 )) \
         "${DP2_ML_SCRIPTS:-${SLURM_SUBMIT_DIR:-.}/scripts/jeanzay/ml}/deblend.slurm" "$@" \
         && echo "[deblend] $stage not finished: resubmitted (submission $(( n + 1 )))" >&2
+}
+
+# Hooks (2026-11-29): files <ml_root>/deblend/hooks/<name>.hook (bash, defining HOOK_RUNS="run1 run2" and
+# HOOK_SUBMIT="sbatch ..."), read by every resubmitted deblend-train job that ends with its run finished: when every
+# run of HOOK_RUNS has its DONE, HOOK_SUBMIT runs once (the marker directory <name>.fired is created atomically, so
+# two runs finishing together do not both fire it; its submit.out keeps the sbatch output). No job waits in a queue
+# for this: the last job of the last chain fires it. A hook whose runs never finish never fires.
+run_hooks() {
+    local hd="$DP2_ML_ROOT/deblend/hooks" h
+    [[ -d "$hd" ]] || return 0
+    for h in "$hd"/*.hook; do
+        [[ -f "$h" && ! -e "${h%.hook}.fired" ]] || continue
+        (
+            HOOK_RUNS="" HOOK_SUBMIT=""
+            # shellcheck disable=SC1090
+            source "$h"
+            for r in $HOOK_RUNS; do
+                if [[ ! -f "$DP2_ML_ROOT/deblend/runs/$r/DONE" ]]; then
+                    echo "[deblend] hook $(basename "$h"): $r not finished yet" >&2
+                    exit 0
+                fi
+            done
+            [[ -n "$HOOK_RUNS" && -n "$HOOK_SUBMIT" ]] || { echo "[deblend] hook $(basename "$h"): empty" >&2; exit 0; }
+            mkdir "${h%.hook}.fired" 2>/dev/null || exit 0
+            echo "[deblend] hook $(basename "$h"): $HOOK_RUNS finished: $HOOK_SUBMIT" >&2
+            eval "$HOOK_SUBMIT" > "${h%.hook}.fired/submit.out" 2>&1
+            echo "[deblend] hook $(basename "$h"): code $? $(cat "${h%.hook}.fired/submit.out")" >&2
+        )
+    done
 }
 
 # In the background so that the USR1 trap runs while waiting.
