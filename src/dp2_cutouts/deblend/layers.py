@@ -206,6 +206,36 @@ class DiagGaussianHead(layers.Layer):
         return p[:, :self.d], ops.clip(p[:, self.d:], -12.0, 8.0)
 
 
+class MLPDiagGaussianHead(layers.Layer):
+    # embedding -> Dense(hidden) -> PReLU -> Dense(2 d) -> (mu, log_var), log_var clipped to [-12, 8] after the last
+    # projection, as DiagGaussianHead (2026-11-29, flat8 inference network: the probes lost e1, e2 and the centroids
+    # between the dilated convolution and mu, and the latents optimised through the frozen decoder reach m ~ 0).
+    # init_from_linear(W, b): the function of a linear head W x + b exactly, through ReLU(a) - ReLU(-a) = a: first
+    # Dense [W, -W] / [b, -b], PReLU slopes 0 (trainable), last Dense [I; -I] with a zero bias (hidden = 2 x 2 d).
+    def __init__(self, d, hidden, **kw):
+        super().__init__(**kw)
+        self.d = int(d)
+        self.hidden = int(hidden)
+        self.d1 = layers.Dense(self.hidden)
+        self.act = layers.PReLU(alpha_initializer="zeros")
+        self.d2 = layers.Dense(2 * self.d)
+
+    def call(self, h):
+        p = self.d2(self.act(self.d1(h)))
+        return p[:, :self.d], ops.clip(p[:, self.d:], -12.0, 8.0)
+
+    def init_from_linear(self, W, b):
+        W, b = np.asarray(W, np.float32), np.asarray(b, np.float32)
+        k = 2 * self.d
+        if W.shape[1] != k or self.hidden != 2 * k:
+            raise ValueError(f"exact initialisation needs hidden = 2 x {k} (got {self.hidden}) and a {k}-output "
+                             f"linear head (got {W.shape[1]})")
+        eye = np.eye(k, dtype=np.float32)
+        self.d1.set_weights([np.concatenate([W, -W], 1), np.concatenate([b, -b])])
+        self.act.set_weights([np.zeros_like(w) for w in self.act.get_weights()])
+        self.d2.set_weights([np.concatenate([eye, -eye], 0), np.zeros(k, np.float32)])
+
+
 class TriLGaussianHead(layers.Layer):
     # embedding -> (mu, L), full covariance Sigma = L L^T, L lower triangular with softplus diagonal.
     def __init__(self, d, **kw):

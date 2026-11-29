@@ -70,7 +70,10 @@ def encoder_cost(enc, n, c, nc):
         f = emb.flat(x)
         macs["dense embedding"] = int(f.shape[1] * emb.dense.units)
         h = with_cond(emb.act(emb.dense(f)), cond)
-    macs["head"] = int(h.shape[1] * enc.head.dense.units)
+    if hasattr(enc.head, "d1"):                                      # non-linear head (MLPDiagGaussianHead)
+        macs["head"] = int(h.shape[1] * enc.head.d1.units + enc.head.d1.units * enc.head.d2.units)
+    else:
+        macs["head"] = int(h.shape[1] * enc.head.dense.units)
     params = {"total": int(enc.count_params()), "embed": int(emb.count_params()),
               "head": int(enc.head.count_params())}
     return dict(params=params, macs=macs, macs_total=int(sum(macs.values())), head_input=int(h.shape[1]))

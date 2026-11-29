@@ -1358,6 +1358,22 @@ def test_flat8_limits_latent_probes_and_moments_on_the_tiny_vaes(cfg, tmp_path):
         ep.probe(cfg, pr_dir, ks=(8, 4), mlp_kw=dict(epochs=2, batch=8))
         pres = fl.probes(cfg2, probes_dir=pr_dir, ref="t_rubin_vae", new="t_rubin_vae_flat8", out=out, ks=(8, 4),
                          mlp_kw=dict(epochs=2, batch=8))
+        # The non-linear head (2026-11-29): exact warm start from flat8, frozen decoder, the starting point kept as
+        # the best checkpoint unless beaten; then head_eval against the latents optimised above.
+        dl = int(cfg["deblend"]["latent_dim"])
+        raw3 = json.loads(json.dumps(cfg2.raw))
+        raw3["deblend"]["rubin_vae"] = dict(raw3["deblend"]["rubin_vae"], head_hidden=4 * dl,
+                                            init_from="t_rubin_vae_flat8", freeze_decoders=True,
+                                            keep_start_if_best=True, kl_warmup_frac=0.0)
+        raw3["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_mlphead"
+        cfg3 = MLConfig(raw=raw3, path=cfg.path)
+        rd3 = train.train(cfg3, "rubin_vae", max_steps=2)
+        rj = json.loads((rd3 / "run.json").read_text())["settings"]
+        assert rj["warm_start_check"]["max_abs_mu"] < 1e-5 and rj["warm_start_check"]["max_abs_log_var"] < 1e-5
+        assert rj["warm_start_check"]["max_abs_recon_rel"] < 1e-5
+        assert (rd3 / "start_val.json").exists() and json.loads((rd3 / "best.json").read_text())["epoch"] in (0, 1, 2)
+        assert train.head_hidden_of(rd3) == 4 * dl and train.head_hidden_of(train.run_dir(cfg2, "rubin_vae")) == 0
+        hres = fl.head_eval(cfg3, "t_rubin_vae_mlphead", psf_dir=psf_dir, out=out, boot=20, speed_reps=2)
     finally:
         sys.path.remove(str(d))
         for name in ("true_psf_regauss", "encoder_probes", "flat8_limits"):
@@ -1368,6 +1384,25 @@ def test_flat8_limits_latent_probes_and_moments_on_the_tiny_vaes(cfg, tmp_path):
     assert set(mom["overall"]["new"]["raw"]) >= {"m11", "m22", "m12", "m21", "c1", "c2", "m11-m22"}
     assert len(mom["bins"]["R2"]) == 3 and np.isfinite(mom["overall"]["original"]["size_bias_T"]["value"])
     assert {"z|k8", "dilated|k8", "down3|k8", "mu|k8"} <= set(pres["r2"]["new"]) and "z|k8" in pres["r2"]["original"]
+    assert hres["decoder_max_abs_diff"] == 0 and np.isfinite(hres["groups"]["all"]["gain_new_median"]["value"])
+    assert (out / "head_eval.png").stat().st_size > 0 and (out / "head_eval.json").exists()
     for f in ("latent_gap.png", "moments_bias.png", "probes_flat8.png", "flat8_limits.json", "probes_flat8.json",
               "flat8_limits_measurements.npz"):
         assert (out / f).stat().st_size > 0
+
+
+def test_mlp_head_initialised_from_a_linear_head_is_the_same_function():
+    # layers.MLPDiagGaussianHead.init_from_linear: [W, -W], PReLU at 0, [I; -I] -> W h + b exactly (2026-11-29).
+    from dp2_cutouts.deblend.layers import DiagGaussianHead, MLPDiagGaussianHead
+    rng = np.random.default_rng(0)
+    h = rng.normal(size=(64, 50)).astype(np.float32)
+    lin, mlp = DiagGaussianHead(4), MLPDiagGaussianHead(4, 16)
+    lin(h)
+    mlp(h)
+    lin.dense.set_weights([rng.normal(size=(50, 8)).astype(np.float32) * 3, rng.normal(size=8).astype(np.float32)])
+    mlp.init_from_linear(*lin.dense.get_weights())
+    (a, b), (c, d) = lin(h), mlp(h)
+    assert np.max(np.abs(np.asarray(a) - np.asarray(c))) < 1e-5 and np.max(np.abs(np.asarray(b) - np.asarray(d))) < 1e-5
+    assert all(np.all(np.asarray(w) == 0) for w in mlp.act.get_weights())
+    with pytest.raises(ValueError):
+        MLPDiagGaussianHead(4, 12).init_from_linear(*lin.dense.get_weights())

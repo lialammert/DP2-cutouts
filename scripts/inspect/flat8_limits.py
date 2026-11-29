@@ -30,6 +30,13 @@
 #    Q2 (px^2, and / T); the same in S/N_i and resolution-factor (R2 = 1 - T_PSF / T_obs) tertiles; the full 2 x 2
 #    response matrix e_rec = (1 + M) e_obs + c, raw and REGAUSS, with paired bootstrap intervals (m11 - m22, flat8 -
 #    original).
+# 4. head_eval (2026-11-29, after the retraining of the flat8 inference network with a non-linear head,
+#    dbl2_rubin_vae_flat8_mlphead): the new encoder on the galaxies of step 1, the same 16 fixed draws: NLL, KL,
+#    ELBO; the fraction of the amortisation gap recovered against the latents optimised in step 1 (per galaxy
+#    (ELBO_new - ELBO_flat8) / (ELBO_optimised - ELBO_flat8), and the ratio of the summed gains, bootstrap); m, c
+#    (REGAUSS, full PSF models), centroid and size of D(mu) for flat8's encoder, the new one and the optimised
+#    latents (paired bootstrap new - flat8); encoder parameters and inference time. The decoder must be flat8's
+#    (checked).
 # Figures and tables on W&B (group diagnostics); every number in json, every per-galaxy measurement in npz.
 # Usage:
 #   python scripts/inspect/flat8_limits.py config/ml_jeanzay.yaml latent             (GPU job)
@@ -593,10 +600,7 @@ def probe_tables(res):
 
 
 # ============================================================================= analyse (CPU): 1 and 3
-def analyse(cfg, psf_dir=None, out=None, boot=3000, seed=0):
-    out = out_dir(cfg, out)
-    pd_ = true_psf_dir(cfg, psf_dir)
-    inp = dict(np.load(pd_ / "inputs.npz"))
+def load_true_psf(pd_, inp):
     P = dict(np.load(pd_ / "psf_models_i.npz"))
     if not np.array_equal(P["object_id"], inp["object_id"]):
         order = {int(o): i for i, o in enumerate(P["object_id"])}
@@ -604,6 +608,14 @@ def analyse(cfg, psf_dir=None, out=None, boot=3000, seed=0):
         P = {k: (v[sel] if isinstance(v, np.ndarray) and v.ndim and len(v) == len(sel) else v) for k, v in P.items()}
     if not P["ok"].all():
         raise RuntimeError("a PSF model is missing")
+    return P
+
+
+def analyse(cfg, psf_dir=None, out=None, boot=3000, seed=0):
+    out = out_dir(cfg, out)
+    pd_ = true_psf_dir(cfg, psf_dir)
+    inp = dict(np.load(pd_ / "inputs.npz"))
+    P = load_true_psf(pd_, inp)
     Tm = dict(np.load(pd_ / "true_psf_measurements.npz"))
     rng = np.random.default_rng(seed)
     lat = analyse_latent(cfg, out, inp, P, boot, rng) if (out / "latent_opt.npz").exists() else None
@@ -895,6 +907,214 @@ def analyse_tables(lat, mom):
     return t
 
 
+# ============================================================================= 4. the retrained inference network
+def head_eval(cfg, run=None, psf_dir=None, out=None, boot=3000, seed=0, speed_reps=20):
+    import jax
+    import jax.numpy as jnp
+    from keras import ops
+
+    from dp2_cutouts.deblend import data, train
+    from latent_refine_test import load_rubin_vae
+    out = out_dir(cfg, out)
+    run = run or train.run_name(cfg, "rubin_vae")
+    L = dict(np.load(out / "latent_opt.npz"))
+    meta = json.loads(str(L["meta"]))
+    flat = meta["new"]
+    pd_ = true_psf_dir(cfg, psf_dir)
+    inp = dict(np.load(pd_ / "inputs.npz"))
+    P = load_true_psf(pd_, inp)
+    rows = np.asarray(L["rows"])
+    cols = list(dict.fromkeys(list(data.train_columns(cfg, "d1")) + ["snr_i"]))
+    x, _ = data.D1Batches(cfg, "val", len(rows), False, indices=rows, fields=("rubin",), meta_columns=cols)[0]
+    note(f"{len(rows)} galaxies read (those of the latent optimisation)")
+    enc, dec, sr = load_rubin_vae(cfg, run)
+    enc_f, dec_f, _ = load_rubin_vae(cfg, flat)
+    ddec = max(float(np.max(np.abs(a - b))) for a, b in zip(dec.get_weights(), dec_f.get_weights()))
+    if ddec > 0:
+        raise RuntimeError(f"the decoder of {run} differs from {flat}'s ({ddec:.2e}): not the frozen decoder")
+    ib = list(cfg["rubin"]["bands"]).index("i")
+    c = None if x.get("r_psf") is None else jnp.asarray(x["r_psf"])
+    flux, w = jnp.asarray(x["r_flux"]), jnp.asarray(x["r_w"])
+    scale = jnp.asarray(sr, jnp.float32)
+    r_in = jnp.asarray(x["r_in"])
+    mu, lv = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc(r_in, cond=c))
+    B, d = mu.shape
+    eps = jax.random.normal(jax.random.fold_in(jax.random.PRNGKey(int(meta["seed"])), 1),
+                            (B, int(meta["eval_draws"]), d))                       # the draws of step 1
+
+    def decode(z):
+        K = z.shape[1]
+        cc = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
+        img = dec(z.reshape(B * K, d), cond=cc) * scale
+        return img.reshape(B, K, *img.shape[1:])
+
+    def terms(mu, lv):
+        z = mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps
+        nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - decode(z)) ** 2, axis=(2, 3, 4)).mean(1)
+        kl = 0.5 * jnp.sum(jnp.exp(lv) + mu ** 2 - 1.0 - lv, axis=1)
+        return nll, kl
+
+    nll, kl = (np.asarray(a) for a in jax.jit(terms)(mu, lv))
+    dmu = np.asarray(jax.jit(lambda m: decode(m[:, None])[:, 0, ..., ib])(mu)).astype(np.float32)
+    # consistency: flat8's encoder here gives the "before" terms of step 1
+    mu_f, lv_f = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc_f(r_in, cond=c))
+    nf, kf = (np.asarray(a) for a in jax.jit(terms)(mu_f, lv_f))
+    dev = float(np.max(np.abs((nf + kf) - (L["new_before_nll"] + L["new_before_kl"]))))
+    note(f"posteriors and ELBO terms of {run} (flat8's step-1 ELBO reproduced within {dev:.2e} nats)")
+    # inference time of the two encoders (one compiled batch)
+    speed = {}
+    for tag, e_ in (("flat8", enc_f), ("new", enc)):
+        f = jax.jit(lambda xi, cc, e_=e_: e_(xi, cond=cc))
+        jax.block_until_ready(f(r_in, c))
+        t = time.perf_counter()
+        for _ in range(int(speed_reps)):
+            o = f(r_in, c)
+        jax.block_until_ready(o)
+        speed[tag] = dict(gal_per_s=float(B * speed_reps / (time.perf_counter() - t)),
+                          params=int(e_.count_params()), head_params=int(e_.head.count_params()),
+                          device=str(jax.devices()[0].platform), batch=int(B))
+    valid = inp["valid"].astype(bool)
+    psfs = [P["kernel"][i] for i in range(B)]
+    eo = finite_e(np.array([regauss(inp["img_obs"][i], valid[i], psfs[i])[:2] for i in range(B)], float))
+    obs_m = moments_table(inp["img_obs"], valid)
+    states = dict(flat8=(L["new_before_dmu"], L["new_before_nll"], L["new_before_kl"]), new=(dmu, nll, kl),
+                  optimised=(L["new_after_dmu"], L["new_after_nll"], L["new_after_kl"]))
+    meas = {}
+    for st_, (im, nl, kl_) in states.items():
+        e_ = finite_e(np.array([regauss(im[i], valid[i], psfs[i])[:2] for i in range(B)], float))
+        meas[st_] = dict(e=e_, mom=moments_table(im, valid), elbo=-(np.asarray(nl) + np.asarray(kl_)),
+                         nll=np.asarray(nl), kl=np.asarray(kl_))
+    note("shapes of D(mu) measured (flat8 encoder, new encoder, optimised latents)")
+    labels = group_labels(L["snr_i"])
+    rng = np.random.default_rng(seed)
+    res = dict(run=run, flat8=flat, n=int(B), speed=speed, decoder_max_abs_diff=ddec, step1_elbo_reproduced=dev,
+               groups={})
+    for g in list(dict.fromkeys(labels)) + ["all"]:
+        gi = np.flatnonzero(np.ones(B, bool) if g == "all" else labels == g)
+        idx = rng.integers(0, len(gi), (boot, len(gi)))
+        r = dict(n=int(len(gi)))
+        gain_new = meas["new"]["elbo"][gi] - meas["flat8"]["elbo"][gi]
+        gain_opt = meas["optimised"]["elbo"][gi] - meas["flat8"]["elbo"][gi]
+        r["gain_new_median"] = civ(np.median(gain_new), np.median(gain_new[idx], 1))
+        r["gain_optimised_median"] = civ(np.median(gain_opt), np.median(gain_opt[idx], 1))
+        r["gap_recovered_ratio_of_sums"] = civ(gain_new.sum() / gain_opt.sum(),
+                                               gain_new[idx].sum(1) / gain_opt[idx].sum(1))
+        ratio = gain_new / np.where(gain_opt > 0, gain_opt, np.nan)
+        r["gap_recovered_median_per_galaxy"] = float(np.nanmedian(ratio))
+        for st_ in states:
+            q = meas[st_]
+            s_ = dict(nll=float(np.median(q["nll"][gi])), kl=float(np.median(q["kl"][gi])),
+                      elbo=float(np.median(q["elbo"][gi])))
+            for j, comp in enumerate(("e1", "e2")):
+                ok = np.isfinite(eo[gi, j]) & np.isfinite(q["e"][gi, j])
+                ii = gi[ok]
+                if len(ii) >= 10:
+                    bi = rng.integers(0, len(ii), (boot, len(ii)))
+                    pt, bt = mc_boot(eo[ii, j], q["e"][ii, j], bi)
+                    s_[f"m_{comp}"], s_[f"c_{comp}"] = civ(pt[0], bt[:, 0]), civ(pt[1], bt[:, 1])
+                    s_[f"abs_de_{comp}"] = float(np.median(np.abs(q["e"][ii, j] - eo[ii, j])))
+            dc = np.hypot(q["mom"]["x"][gi] - obs_m["x"][gi], q["mom"]["y"][gi] - obs_m["y"][gi])
+            s_["centroid_offset_median_px"] = float(np.nanmedian(dc))
+            s_["size_ratio_median"] = float(np.nanmedian(q["mom"]["sigma"][gi] / obs_m["sigma"][gi]))
+            r[st_] = s_
+        # paired differences new - flat8 encoder
+        for j, comp in enumerate(("e1", "e2")):
+            ok = np.isfinite(eo[gi, j]) & np.isfinite(meas["new"]["e"][gi, j]) & np.isfinite(meas["flat8"]["e"][gi, j])
+            ii = gi[ok]
+            if len(ii) >= 10:
+                bi = rng.integers(0, len(ii), (boot, len(ii)))
+                pn, bn = mc_boot(eo[ii, j], meas["new"]["e"][ii, j], bi)
+                pf, bf = mc_boot(eo[ii, j], meas["flat8"]["e"][ii, j], bi)
+                r[f"new_minus_flat8_m_{comp}"] = civ(pn[0] - pf[0], bn[:, 0] - bf[:, 0])
+                r[f"new_minus_flat8_c_{comp}"] = civ(pn[1] - pf[1], bn[:, 1] - bf[:, 1])
+        res["groups"][g] = r
+    (out / "head_eval.json").write_text(json.dumps(strip(res), indent=1))
+    np.savez_compressed(out / "head_eval_measurements.npz", rows=rows, mu=np.asarray(mu), log_var=np.asarray(lv),
+                        nll=nll, kl=kl, dmu=dmu, e_obs=eo, **{f"e_{k}": v["e"] for k, v in meas.items()})
+    fig = plot_head_eval(res, meas, out / "head_eval.png")
+    print_head_eval(res)
+    rows_t = []
+    for g, r in res["groups"].items():
+        for st_ in states:
+            for k, v in r[st_].items():
+                rows_t.append([g, st_, k, v["value"], v["ci"][0], v["ci"][1]] if isinstance(v, dict)
+                              else [g, st_, k, v, None, None])
+        for k in ("gain_new_median", "gain_optimised_median", "gap_recovered_ratio_of_sums"):
+            rows_t.append([g, "gap", k, r[k]["value"], r[k]["ci"][0], r[k]["ci"][1]])
+    to_wandb(f"flat8 MLP head: {run}", {"head_eval/figure": fig},
+             tables={"head_eval/table": (["snr_group", "state", "quantity", "value", "ci95_lo", "ci95_hi"], rows_t)})
+    note(f"written to {out}")
+    return res
+
+
+def print_head_eval(res):
+    sp = res["speed"]
+    print(f"\nNew inference network {res['run']} against {res['flat8']} ({res['n']} galaxies at S/N_i >= 100, full "
+          f"PSF models); decoder identical (max |dw| {res['decoder_max_abs_diff']:.1e})")
+    for k, v in sp.items():
+        print(f"  encoder {k}: {v['params']:,} parameters (head {v['head_params']:,}), {v['gal_per_s']:,.0f} "
+              f"galaxies/s ({v['device']}, batch {v['batch']})")
+    for g, r in res["groups"].items():
+        print(f"\n  S/N_i {g} (n = {r['n']}): ELBO gain new {ci_str(r['gain_new_median'], '{:+.1f}')} nats, optimised "
+              f"{ci_str(r['gain_optimised_median'], '{:+.1f}')}; gap recovered (ratio of sums) "
+              f"{ci_str(r['gap_recovered_ratio_of_sums'])}, median per galaxy {r['gap_recovered_median_per_galaxy']:+.3f}")
+        for st_ in ("flat8", "new", "optimised"):
+            q = r[st_]
+            print(f"    {st_:9s} NLL {q['nll']:9.1f} KL {q['kl']:6.1f} ELBO {q['elbo']:9.1f} m1 {ci_str(q.get('m_e1'))} "
+                  f"m2 {ci_str(q.get('m_e2'))} c1 {ci_str(q.get('c_e1'), '{:+.4f}')} c2 {ci_str(q.get('c_e2'), '{:+.4f}')}"
+                  f" centroid {q['centroid_offset_median_px']:.3f} px size {q['size_ratio_median']:.3f}")
+        print("    new - flat8: " + "  ".join(f"{k.split('flat8_')[1]} {ci_str(r[k], '{:+.4f}')}" for k in r
+                                              if k.startswith("new_minus_flat8")))
+
+
+def plot_head_eval(res, meas, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    col = dict(flat8=NEW_COLOR, new="#00b894", optimised=SOFT)
+    lab = dict(flat8="flat8 encoder", new="MLP head", optimised="optimised latents")
+    fig, ax = plt.subplots(1, 3, figsize=(19, 5.8))
+    a = ax[0]
+    gn = meas["new"]["elbo"] - meas["flat8"]["elbo"]
+    go = meas["optimised"]["elbo"] - meas["flat8"]["elbo"]
+    lim = max(float(np.nanpercentile(go, 99)), 1.0)
+    a.scatter(go, gn, s=22, color=col["new"], edgecolor="white", lw=0.6)
+    a.plot([0, lim], [0, lim], color=INK, lw=0.8, label="all of the gap")
+    a.axhline(0, color=INK, lw=0.6)
+    r = res["groups"]["all"]
+    a.legend(fontsize=8, frameon=False, title=f"recovered: {r['gap_recovered_ratio_of_sums']['value']:.2f} "
+             f"(ratio of sums), {r['gap_recovered_median_per_galaxy']:.2f} (median)", title_fontsize=8)
+    style(a, "ELBO gain over the flat8 encoder, per galaxy", "optimised latents (nats)", "MLP head (nats)")
+    a = ax[1]
+    xt, xl, x = [], [], 0
+    for nm in ("m_e1", "m_e2", "c_e1", "c_e2"):
+        for j, st_ in enumerate(("flat8", "new", "optimised")):
+            errbar(a, x + (j - 1) * 0.22, r[st_].get(nm), col[st_], "o", label=lab[st_] if x == 0 else None)
+        xt.append(x)
+        xl.append(nm.replace("_", " "))
+        x += 1
+    a.axhline(0, color=INK, lw=0.8)
+    a.set_xticks(xt)
+    a.set_xticklabels(xl)
+    a.legend(fontsize=8, frameon=False)
+    style(a, "m, c of D(μ), REGAUSS with the full PSF models (95 %)")
+    a = ax[2]
+    groups = list(res["groups"])
+    for j, st_ in enumerate(("flat8", "new", "optimised")):
+        a.bar(np.arange(len(groups)) + (j - 1) * 0.25, [res["groups"][g][st_]["centroid_offset_median_px"]
+                                                         for g in groups], width=0.23, color=col[st_], label=lab[st_])
+    a.set_xticks(range(len(groups)))
+    a.set_xticklabels([f"S/N {g}" for g in groups])
+    a.legend(fontsize=8, frameon=False)
+    style(a, "Centroid offset of D(μ) from the observation (median)", None, "pixels")
+    fig.suptitle(f"flat8 with a non-linear head ({res['run']}) — {res['n']} val galaxies at S/N_i ≥ 100",
+                 fontsize=12.5, color=INK, x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
 def to_wandb(name, figs, tables=None):
     from dp2_cutouts.deblend import tracking
     if not tracking.enabled():
@@ -933,7 +1153,8 @@ def to_wandb(name, figs, tables=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("step", choices=("latent", "probes", "analyse"))
+    ap.add_argument("step", choices=("latent", "probes", "analyse", "head_eval"))
+    ap.add_argument("--run", help="head_eval: the retrained run (default deblend.runs.rubin_vae)")
     ap.add_argument("--ref", default="dbl2_rubin_vae")
     ap.add_argument("--new", default="dbl2_rubin_vae_flat8")
     ap.add_argument("--max-gpu-s", type=float, default=300.0)
@@ -947,6 +1168,8 @@ def main():
         latent(cfg, a.ref, a.new, out=a.out, max_gpu_s=a.max_gpu_s)
     elif a.step == "probes":
         probes(cfg, a.probes_dir, a.ref, a.new, out=a.out)
+    elif a.step == "head_eval":
+        head_eval(cfg, a.run, out=a.out, boot=a.boot)
     else:
         analyse(cfg, out=a.out, boot=a.boot)
 

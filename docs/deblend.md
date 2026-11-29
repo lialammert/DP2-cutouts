@@ -140,6 +140,23 @@ Decided after an external review of the campaign; no dataset or compact copy was
   - Then, per model and per g: image gap in noise units, χ², REGAUSS spread, and m / c per g, of the D4-averaged image and of the mean of the eight shapes.
   - Output: a figure, original against flat8, e1 and e2 kept apart.
   - D4 never maps e1 onto e2: a perfectly equivariant network can still treat the two differently, because the pixel grid separates axis-aligned ellipticities from diagonal ones.
+- **True PSF models in REGAUSS (2026-11-29, `scripts/inspect/true_psf_regauss.py`, `scripts/rsp/fetch_psf_models.py`):**
+  - The `deep_coadd.psf` models of the i band, fetched on the RSP, match the catalogue moments exactly and sit on the stamps.
+  - They carry 10 % of their flux beyond 3σ, against 1.2 % for the Gaussian.
+  - With them, m rises by +0.06 to +0.08 for both models, and c2 by ~+0.01 only.
+- **Residual limits of flat8 (2026-11-29, `scripts/inspect/flat8_limits.py`; 128 galaxies at S/N_i ≥ 100 with full PSF models; probes on the 2 000 + 500 galaxies of `encoder_probes.py`):**
+  - Optimised latents through the frozen decoder reach |m| ≤ 0.04 at the same KL: neither the decoder nor β = 1 is limiting.
+  - The amortisation gap is +233 nats for flat8 and +388 for the original.
+  - Rounding comes from underestimated anisotropic moments (Q slopes 0.96 / 0.87), not from size. It is worst at low R2, and REGAUSS amplifies it by ~1/R2.
+  - For flat8, e2 is more biased than e1.
+  - c2 is ~−0.01 on raw moments and ~−0.04 after REGAUSS, for both models.
+  - The probes keep e and the centroids up to the dilated convolution, then lose them between that convolution and μ.
+- **Non-linear head of flat8 (2026-11-29, run `dbl2_rubin_vae_flat8_mlphead`):**
+  - The head 8210 → 64 becomes 8210 → Dense 128 → PReLU → Dense 64 (`layers.MLPDiagGaussianHead`, `deblend.rubin_vae.head_hidden`).
+  - It starts as the same function through ReLU(a) − ReLU(−a) = a (`init_from_linear`); `train.warm_start` checks the posteriors and reconstructions and writes `warm_start_check` into `run.json`.
+  - Training: from the best flat8 checkpoint, decoder frozen, no KL warm-up, peak lr 1e-5 cosine to 1e-6, at most 5 epochs, early stopping 2.
+  - The starting point competes for the best checkpoint (`keep_start_if_best`).
+  - Evaluated by `flat8_limits.py head_eval`: fraction of the gap recovered against the optimised latents, m / c / centroids with the full PSF models, inference time.
 
 ## Data rules
 

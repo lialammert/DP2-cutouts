@@ -151,6 +151,11 @@ def res_hidden_of(d_run):
     return int(model_setting(d_run, "latent_res_hidden", 0) or 0)
 
 
+def head_hidden_of(d_run):
+    # Width of the non-linear variational head of a finished run (0: the linear head of every run before 2026-11-29).
+    return int(model_setting(d_run, "head_hidden", 0) or 0)
+
+
 def encoder_of(d_run):
     # Encoder architecture of a finished run: conv (every run before 2026-11-29) or flat8.
     return str(model_setting(d_run, "encoder", "conv"))
@@ -158,13 +163,15 @@ def encoder_of(d_run):
 
 def load_k1_encoder(cfg, d_k1, d):
     _, _, n_e = sizes(cfg)
-    return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_k1), arch=encoder_of(d_k1), name="encoder"),
+    return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_k1), arch=encoder_of(d_k1),
+                              head_hidden=head_hidden_of(d_k1), name="encoder"),
                  d_k1 / "encoder_best.weights.h5", (1, n_e, n_e, 2))
 
 
 def load_rubin_encoder(cfg, d_run, d):
     n_r, b_r, _ = sizes(cfg)
-    return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_run), arch=encoder_of(d_run), name="encoder"),
+    return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_run), arch=encoder_of(d_run),
+                              head_hidden=head_hidden_of(d_run), name="encoder"),
                  d_run / "encoder_best.weights.h5", (1, n_r, n_r, b_r), cond=_c0(cfg))
 
 
@@ -228,10 +235,13 @@ def init_dir(cfg, stage, s):
     return d
 
 
-def warm_start(cfg, stage, model, src, freeze_decoders):
+def warm_start(cfg, stage, model, src, freeze_decoders, x0=None, check=None):
     # Copies every weight of the finished VAE run `src` (same stage) into the built `model`: the encoder's parts by
-    # name (its new LatentResBlock, absent from the source, keeps its zero start), the decoders whole. Returns the
-    # decoders, frozen when freeze_decoders.
+    # name (its new LatentResBlock, absent from the source, keeps its zero start), the decoders whole. A linear source
+    # head copied into a non-linear one (MLPDiagGaussianHead) is turned into the same function (init_from_linear).
+    # Returns the decoders, frozen when freeze_decoders. x0 (a batch) and check (a dict, rubin_vae / k1): the
+    # posteriors and reconstructions of the source and of the warm-started model on x0, their largest differences
+    # written into check (the run stops if the posteriors differ by more than 1e-4).
     d = int(model.encoder.head.d)
     if stage == "c1":
         enc = load_joint_encoder(cfg, src, d, json.loads((src / "run.json").read_text())["settings"])
@@ -248,8 +258,12 @@ def warm_start(cfg, stage, model, src, freeze_decoders):
     for p in parts:
         a, b = getattr(enc, p, None), getattr(model.encoder, p, None)
         if a is not None and b is not None:
-            b.set_weights(a.get_weights())
-            copied.append(p)
+            if p == "head" and hasattr(b, "init_from_linear") and not hasattr(a, "init_from_linear"):
+                b.init_from_linear(*a.dense.get_weights())
+                copied.append("head (linear -> MLP, same function)")
+            else:
+                b.set_weights(a.get_weights())
+                copied.append(p)
     out = {}
     for k, (dec, f, c) in decs.items():
         src_dec = load_decoder(src / f"{f}_best.weights.h5", *shapes[k], d, c)
@@ -259,6 +273,24 @@ def warm_start(cfg, stage, model, src, freeze_decoders):
         out[k] = dec
     print(f"deblend {stage}: warm start from {src} (encoder parts {copied}, decoders {sorted(out)}"
           + (", frozen" if freeze_decoders else "") + ")", flush=True)
+    if x0 is not None and check is not None and stage in ("rubin_vae", "k1"):
+        k = "r" if stage == "rubin_vae" else "e"
+        c = x0.get("r_psf") if k == "r" else None
+        mu_a, lv_a = (np.asarray(ops.convert_to_numpy(v)) for v in enc(x0[f"{k}_in"], cond=c))
+        mu_b, lv_b = (np.asarray(ops.convert_to_numpy(v)) for v in model.encoder(x0[f"{k}_in"], cond=c))
+        dec_src = load_decoder(src / "decoder_best.weights.h5", *shapes["decoder"], d,
+                               cfg if stage == "rubin_vae" else None)
+        rec_a = np.asarray(ops.convert_to_numpy(dec_src(mu_a, cond=c)))
+        rec_b = np.asarray(ops.convert_to_numpy(model.decoder(mu_b, cond=c)))
+        check.update(n=int(len(mu_a)), max_abs_mu=float(np.max(np.abs(mu_a - mu_b))),
+                     max_abs_log_var=float(np.max(np.abs(lv_a - lv_b))),
+                     max_abs_recon=float(np.max(np.abs(rec_a - rec_b))),
+                     max_abs_recon_rel=float(np.max(np.abs(rec_a - rec_b)) / max(np.max(np.abs(rec_a)), 1e-30)))
+        print(f"deblend {stage}: warm-start check on {len(mu_a)} validation examples: max |d mu| "
+              f"{check['max_abs_mu']:.2e}, max |d log var| {check['max_abs_log_var']:.2e}, max |d reconstruction| "
+              f"{check['max_abs_recon']:.2e} ({check['max_abs_recon_rel']:.2e} of the largest value)", flush=True)
+        if check["max_abs_mu"] > 1e-4 or check["max_abs_log_var"] > 1e-4:
+            raise RuntimeError(f"deblend {stage}: the warm-started posteriors differ from {src}: {check}")
     return out
 
 
@@ -423,7 +455,8 @@ def build(cfg, stage, s, seed, deps):
     if stage == "rubin_vae":
         s["fields"] = ("rubin",)
         model = ImageVAE("rubin", n_r, b_r, sr, d, float(m.get("beta", 1.0)), seed,
-                         int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"), name="rubin_vae")
+                         int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"),
+                         head_hidden=int(m.get("head_hidden") or 0), name="rubin_vae")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "k1":
@@ -431,7 +464,8 @@ def build(cfg, stage, s, seed, deps):
         if float(m.get("mask_augment_prob", 0.0)) > 0:
             s["mask_pool"] = data.d2_mask_pool(cfg, int(m.get("mask_pool_size", 5000)), seed)
         model = ImageVAE("euclid", n_e, 1, se, d, float(m.get("beta", 1.0)), seed,
-                         int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"), name="k1")
+                         int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"),
+                         head_hidden=int(m.get("head_hidden") or 0), name="k1")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "k2":
@@ -498,7 +532,8 @@ def build(cfg, stage, s, seed, deps):
     model({k: v[:2] for k, v in x0.items()})
     src = init_dir(cfg, stage, s) if stage in ("rubin_vae", "k1", "c1") else None
     if src is not None:
-        decs = warm_start(cfg, stage, model, src, bool(m.get("freeze_decoders", False)))
+        s["warm_start_check"] = {}
+        decs = warm_start(cfg, stage, model, src, bool(m.get("freeze_decoders", False)), x0, s["warm_start_check"])
         if m.get("freeze_decoders"):
             frozen = dict(frozen, **decs)        # still saved with the run (subs): later stages read them there
         s["init_from_run"] = str(src)
@@ -658,6 +693,16 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         write_json(rd / "start_val.json", {k: float(x) for k, x in v.items()})
         print("validation before the first update: " + ", ".join(f"val_{k} {float(x):.6g}" for k, x in v.items()),
               flush=True)
+        if m.get("keep_start_if_best"):
+            # The starting point competes for the best checkpoint: a later epoch is kept only if it beats the
+            # source on the monitored validation loss (deblend.<stage>.keep_start_if_best).
+            key = monitor[4:] if monitor.startswith("val_") else monitor
+            if key in v and np.isfinite(float(v[key])):
+                for name, sm in subs.items():
+                    sm.save_weights(str(rd / f"{name}_best.weights.h5"))
+                write_json(rd / "best.json", dict(value=float(v[key]), epoch=0, monitor=monitor,
+                                                  time=time.strftime("%Y-%m-%d %H:%M:%S"), note="starting point"))
+                print(f"starting point saved as the best checkpoint ({monitor} {float(v[key]):.6g})", flush=True)
     resumable = resume and not max_steps
     # W&B (DP2_WANDB=1, offline on the compute nodes): after GradNormLogger, so that its entries are in the epoch logs.
     wb = WandbLogger(rd, rd.name, str(cfg["deblend"].get("run_suffix") or "") or "campaign",
