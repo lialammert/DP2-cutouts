@@ -352,7 +352,7 @@ deblend:
   # 8 x 8 x 128, then Dense 128 + PReLU where a compact embedding is needed (K1 before its head, the students, the C1 /
   # C2 branches); no 1x1 convolution; decoders, losses, beta, latent, recipes and budgets unchanged. The dbl2_*
   # runs stay untouched.
-  runs: {rubin_vae: dbl2_rubin_vae_ivar_lag, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
+  runs: {rubin_vae: dbl2_rubin_vae_mlphead_ivar_lag, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
          c2: dbl3_c2, c3: dbl3_c3}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
@@ -413,8 +413,17 @@ deblend:
   # update before every 4th joint update, same batch and ELBO, decoder frozen in it (encoder_extra_every, after He
   # et al. 2019); learning rate and KL warm-up indexed on the joint updates. Recipe of dbl2_rubin_vae_flat8:
   # beta = 1, KL warm-up 10 %, warm-up 2 % + cosine, 20 epochs, the same clipping.
-  rubin_vae: {beta: 1.0, kl_warmup_frac: 0.1, encoder: flat8, head_hidden: 128, ivar_input: true,
-              encoder_extra_every: 4, train: {global_clipnorm: 1.06e+6}}
+  # (From scratch, 20 epochs: 4.5-5.5 GPU-h, judged too costly for this exploratory test; not run.) Instead
+  # (2026-11-29, Anna): from the best flat8 + MLP checkpoint, every weight kept, the six new inverse-variance input
+  # channels of the first convolution at zero (train.expand_input_channels: the same function, checked at the
+  # start); encoder and decoder trained jointly with the extra encoder updates; Adam reset, peak lr 3e-5 without
+  # warm-up, cosine to 3e-6; beta = 1 without KL warm-up; 3 epochs; the starting point competes for the best
+  # checkpoint. No other run.
+  rubin_vae: {beta: 1.0, kl_warmup_frac: 0.0, encoder: flat8, head_hidden: 128, ivar_input: true,
+              encoder_extra_every: 4, init_from: dbl2_rubin_vae_flat8_mlphead, freeze_decoders: false,
+              keep_start_if_best: true,
+              train: {global_clipnorm: 1.06e+6, learning_rate: 3.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1,
+                      epochs: 3}}
   # K1 dbl3: Euclid flat8 (4 levels) -> flatten 8 192 -> Dense 128 + PReLU (embed_proj) -> diagonal head; decoder
   # unchanged; from scratch. (dbl2_k1: the conv encoder, ConvEmbedder 256.)
   k1: {beta: 1.0, kl_warmup_frac: 0.1, mask_augment_prob: 0.0, mask_pool_size: 5000, encoder: flat8, embed_proj: 128,

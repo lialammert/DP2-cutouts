@@ -636,12 +636,19 @@ def analyse(cfg, psf_dir=None, out=None, boot=3000, seed=0):
     Tm = dict(np.load(pd_ / "true_psf_measurements.npz"))
     rng = np.random.default_rng(seed)
     lat = analyse_latent(cfg, out, inp, P, boot, rng) if (out / "latent_opt.npz").exists() else None
-    mom = analyse_moments(cfg, inp, Tm, P, boot, rng)
+    # The moments section reads the reconstructions of the true-PSF export: only when they are those of the two
+    # runs of the latent optimisation (or without it).
+    exp_meta = json.loads(str(inp["meta"]))
+    same = lat is None or (exp_meta.get("ref"), exp_meta.get("new")) == (lat["meta"]["ref"], lat["meta"]["new"])
+    mom = analyse_moments(cfg, inp, Tm, P, boot, rng) if same else None
+    if not same:
+        print(f"(moments section skipped: the true-PSF export holds {exp_meta.get('ref')} / {exp_meta.get('new')})")
     note("measurements done")
     figs = {}
     if lat is not None:
         figs["latent/figure"] = plot_latent(lat, out / "latent_gap.png")
-    figs["moments/figure"] = plot_moments(mom, out / "moments_bias.png")
+    if mom is not None:
+        figs["moments/figure"] = plot_moments(mom, out / "moments_bias.png")
     res = dict(latent=strip(lat), moments=strip(mom))
     (out / "flat8_limits.json").write_text(json.dumps(res, indent=1))
     save = {}
@@ -652,10 +659,11 @@ def analyse(cfg, psf_dir=None, out=None, boot=3000, seed=0):
             for k, v in q["mom"].items():
                 save[f"lat_{t}_{s}_mom_{k}"] = v
         save["lat_obs_e"] = lat["_obs_e"]
-    for k, v in mom["_mom"].items():
-        for q, a in v.items():
-            save[f"mom_{k}_{q}"] = a
-    save["R2"], save["common"] = mom["_R2"], mom["_gi"]
+    if mom is not None:
+        for k, v in mom["_mom"].items():
+            for q, a in v.items():
+                save[f"mom_{k}_{q}"] = a
+        save["R2"], save["common"] = mom["_R2"], mom["_gi"]
     np.savez_compressed(out / "flat8_limits_measurements.npz", **save)
     print_analyse(lat, mom)
     to_wandb("flat8 limits: amortisation gap and moments", figs, tables=analyse_tables(lat, mom))
@@ -704,8 +712,10 @@ def print_analyse(lat, mom):
                               f"{q.get(f'{est}/abs_de_e2', float('nan')):.3f}")
                 print(f"    {LABEL[t]:16s} gap (ELBO after - before, median) {ci_str(r[f'{t}/gap_median'], '{:+.1f}')}"
                       f" nats; relative to NLL {r[f'{t}/gap_rel_nll_median']:+.4f}")
-            print(f"    gap flat8 - original (median of the paired differences) "
+            print(f"    gap {LABEL['new']} - {LABEL['original']} (median of the paired differences) "
                   f"{ci_str(r['gap_new_minus_original'], '{:+.1f}')} nats")
+    if mom is None:
+        return
     print(f"\n3. Moments and response matrix: {mom['n_common']} galaxies valid in every measurement (of {mom['n']}), "
           f"R2 median {mom['R2_median']:.3f}, range {mom['R2_range'][0]:.2f}-{mom['R2_range'][1]:.2f}")
     for t in TAGS:
@@ -915,6 +925,8 @@ def analyse_tables(lat, mom):
                 d = r[f"{tg}/gap_median"]
                 rows.append([g, LABEL[tg], "gap", "elbo_after_minus_before", d["value"], d["ci"][0], d["ci"][1]])
         t["latent/table"] = (["snr_group", "model", "state", "quantity", "value", "ci95_lo", "ci95_hi"], rows)
+    if mom is None:
+        return t
     rows = []
     for tg in TAGS:
         o = mom["overall"][tg]

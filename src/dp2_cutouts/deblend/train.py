@@ -252,6 +252,26 @@ def init_dir(cfg, stage, s):
     return d
 
 
+def expand_input_channels(src_w, dst_w):
+    # Weights of an embedder copied into the same embedder with more input channels (2026-11-29: the Rubin inverse
+    # variances appended to the normalised fluxes): every weight copied, the first convolution's kernel padded with
+    # zeros on its input-channel axis, so that the new channels do not change the function at the start.
+    out, padded = [], 0
+    for a, b in zip(src_w, dst_w):
+        if a.shape == b.shape:
+            out.append(a)
+        elif a.ndim == 4 and a.shape[:2] == b.shape[:2] and a.shape[3] == b.shape[3] and b.shape[2] > a.shape[2]:
+            z = np.zeros(b.shape, a.dtype)
+            z[:, :, :a.shape[2], :] = a
+            out.append(z)
+            padded += 1
+        else:
+            raise ValueError(f"embedder weights of shapes {a.shape} and {b.shape} cannot be matched")
+    if padded != 1:
+        raise ValueError(f"expected one widened input convolution, found {padded}")
+    return out
+
+
 def warm_start(cfg, stage, model, src, freeze_decoders, x0=None, check=None):
     # Copies every weight of the finished VAE run `src` (same stage) into the built `model`: the encoder's parts by
     # name (its new LatentResBlock, absent from the source, keeps its zero start), the decoders whole. A linear source
@@ -278,6 +298,10 @@ def warm_start(cfg, stage, model, src, freeze_decoders, x0=None, check=None):
             if p == "head" and hasattr(b, "init_from_linear") and not hasattr(a, "init_from_linear"):
                 b.init_from_linear(*a.dense.get_weights())
                 copied.append("head (linear -> MLP, same function)")
+            elif p == "embed" and getattr(model.encoder, "ivar_scale", None) is not None and \
+                    getattr(enc, "ivar_scale", None) is None:
+                b.set_weights(expand_input_channels(a.get_weights(), b.get_weights()))
+                copied.append("embed (inverse-variance input channels at zero, same function)")
             else:
                 b.set_weights(a.get_weights())
                 copied.append(p)
@@ -294,7 +318,8 @@ def warm_start(cfg, stage, model, src, freeze_decoders, x0=None, check=None):
         k = "r" if stage == "rubin_vae" else "e"
         c = x0.get("r_psf") if k == "r" else None
         mu_a, lv_a = (np.asarray(ops.convert_to_numpy(v)) for v in enc(x0[f"{k}_in"], cond=c))
-        mu_b, lv_b = (np.asarray(ops.convert_to_numpy(v)) for v in model.encoder(x0[f"{k}_in"], cond=c))
+        wkw = {} if getattr(model.encoder, "ivar_scale", None) is None else dict(w=x0[f"{k}_w"])
+        mu_b, lv_b = (np.asarray(ops.convert_to_numpy(v)) for v in model.encoder(x0[f"{k}_in"], cond=c, **wkw))
         dec_src = load_decoder(src / "decoder_best.weights.h5", *shapes["decoder"], d,
                                cfg if stage == "rubin_vae" else None)
         rec_a = np.asarray(ops.convert_to_numpy(dec_src(mu_a, cond=c)))

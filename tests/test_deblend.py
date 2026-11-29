@@ -1532,3 +1532,35 @@ def test_rubin_vae_with_ivar_input_and_extra_encoder_updates_trains_and_reloads(
     mu, _ = enc(x["r_in"], cond=x["r_psf"], w=x["r_w"])
     camp = evaluate.Campaign.__new__(evaluate.Campaign)
     assert np.allclose(camp.post(enc, x["r_in"], cond=x["r_psf"], w=x["r_w"])[0], np.asarray(mu))
+
+
+def test_ivar_channels_warm_start_from_a_flat8_mlp_run_with_the_same_function(cfg):
+    # 2026-11-29: from a flat8 + MLP run (no inverse-variance input) to the same encoder with the six ivar channels:
+    # every weight copied, the new input channels of the first convolution at zero -> the same posteriors and
+    # reconstructions at the start (warm_start_check), the decoder trained (not frozen), extra encoder updates.
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    dl = int(cfg["deblend"]["latent_dim"])
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.1, encoder="flat8", head_hidden=4 * dl)
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_mlp_src"
+    src_cfg = MLConfig(raw=raw, path=cfg.path)
+    src = train.run_dir(src_cfg, "rubin_vae")
+    if not (src / "DONE").exists():
+        train.train(src_cfg, "rubin_vae", max_steps=2)
+    raw2 = json.loads(json.dumps(raw))
+    raw2["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.0, encoder="flat8", head_hidden=4 * dl,
+                                        ivar_input=True, encoder_extra_every=4, init_from="t_rubin_vae_mlp_src",
+                                        freeze_decoders=False, keep_start_if_best=True)
+    raw2["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_mlp_ivar_lag"
+    c2 = MLConfig(raw=raw2, path=cfg.path)
+    rd = train.train(c2, "rubin_vae", max_steps=4)
+    s = json.loads((rd / "run.json").read_text())["settings"]
+    chk = s["warm_start_check"]
+    assert chk["max_abs_mu"] < 1e-5 and chk["max_abs_log_var"] < 1e-5 and chk["max_abs_recon_rel"] < 1e-5
+    assert json.loads((rd / "best.json").read_text())["epoch"] in (0, 1)
+    assert not (rd / "frozen_check.json").exists() or json.loads((rd / "frozen_check.json").read_text())
+    head = (rd / "history.csv").read_text().splitlines()[0].split(",")
+    assert "extra_updates" in head
+    with pytest.raises(ValueError):
+        train.expand_input_channels([np.zeros((3, 3, 6, 4))], [np.zeros((3, 3, 12, 5))])
