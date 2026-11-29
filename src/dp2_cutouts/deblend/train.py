@@ -161,17 +161,24 @@ def encoder_of(d_run):
     return str(model_setting(d_run, "encoder", "conv"))
 
 
+def embed_proj_of(d_run):
+    # Compact embedding after the flat8 flatten of a VAE run (0: none, as the flat8 Rubin VAE; K1 of dbl3: 128).
+    return int(model_setting(d_run, "embed_proj", 0) or 0)
+
+
 def load_k1_encoder(cfg, d_k1, d):
     _, _, n_e = sizes(cfg)
     return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_k1), arch=encoder_of(d_k1),
-                              head_hidden=head_hidden_of(d_k1), name="encoder"),
+                              head_hidden=head_hidden_of(d_k1), side="euclid", proj=embed_proj_of(d_k1),
+                              name="encoder"),
                  d_k1 / "encoder_best.weights.h5", (1, n_e, n_e, 2))
 
 
 def load_rubin_encoder(cfg, d_run, d):
     n_r, b_r, _ = sizes(cfg)
     return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_run), arch=encoder_of(d_run),
-                              head_hidden=head_hidden_of(d_run), name="encoder"),
+                              head_hidden=head_hidden_of(d_run), side="rubin", proj=embed_proj_of(d_run),
+                              name="encoder"),
                  d_run / "encoder_best.weights.h5", (1, n_r, n_r, b_r), cond=_c0(cfg))
 
 
@@ -184,7 +191,8 @@ def load_decoder(path, n, channels, d, cfg=None):
 def load_joint_encoder(cfg, d_c1, d, s):
     n_r, b_r, n_e = sizes(cfg)
     enc = JointEncoder(d, s["model"].get("embed", 128), tuple(s["model"].get("fusion", [256])),
-                       int(s["model"].get("latent_res_hidden") or 0), name="encoder")
+                       int(s["model"].get("latent_res_hidden") or 0), str(s["model"].get("encoder") or "conv"),
+                       name="encoder")
     enc(ops.zeros((1, n_r, n_r, b_r)), ops.zeros((1, n_e, n_e, 2)), cond=_c0(cfg))
     enc.load_weights(str(d_c1 / "encoder_best.weights.h5"))
     enc.trainable = False
@@ -194,7 +202,8 @@ def load_joint_encoder(cfg, d_c1, d, s):
 def load_c2_branches(cfg, d_c2, d, s_c2):
     n_r, b_r, n_e = sizes(cfg)
     m = s_c2["model"]
-    br = C2Branches(d, m.get("embed", 128), tuple(m.get("fusion", [256])), name="branches")
+    br = C2Branches(d, m.get("embed", 128), tuple(m.get("fusion", [256])), str(m.get("encoder") or "conv"),
+                    name="branches")
     br(ops.zeros((1, n_r, n_r, b_r)), ops.zeros((1, n_e, n_e, 2)), cond=_c0(cfg))
     br.load_weights(str(d_c2 / "branches_best.weights.h5"))
     br.trainable = False
@@ -203,7 +212,7 @@ def load_c2_branches(cfg, d_c2, d, s_c2):
 
 def _cfm_student(m, d, stats):
     return CFMStudent(d, m.get("context", 128), tuple(m.get("hidden", [128, 128])), stats,
-                      int(m.get("time_dim", 0)), name="student")
+                      int(m.get("time_dim", 0)), str(m.get("encoder") or "conv"), name="student")
 
 
 def load_student(cfg, stage, d_run, d, s):
@@ -213,7 +222,8 @@ def load_student(cfg, stage, d_run, d, s):
     stats = json.loads((d_run / "latent_stats.json").read_text()) if (d_run / "latent_stats.json").exists() \
         else None
     if stage == "A":
-        st = RubinBlendRegressor(d, m.get("embed", 128), float(m.get("dropout", 0.1)), name="student")
+        st = RubinBlendRegressor(d, m.get("embed", 128), float(m.get("dropout", 0.1)),
+                                 str(m.get("encoder") or "conv"), name="student")
         st.stats = stats
     else:
         st = _cfm_student(m, d, stats)
@@ -444,6 +454,15 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     raise ValueError(which)
 
 
+def inherit_encoder(stage, m, s_src, src):
+    # C2 and C3 take the embedder architecture of the run they start from (C1, C2); recorded in their own settings
+    # (run.json) so that their reloads follow it. A different explicit deblend.<stage>.encoder is an error.
+    a = str(s_src["model"].get("encoder") or "conv")
+    if m.get("encoder") not in (None, a):
+        raise RuntimeError(f"deblend.{stage}.encoder {m.get('encoder')!r} differs from {src}'s {a!r}")
+    m["encoder"] = a
+
+
 def build(cfg, stage, s, seed, deps):
     n_r, b_r, n_e = sizes(cfg)
     stats = data.load_norm_stats(cfg)
@@ -456,7 +475,8 @@ def build(cfg, stage, s, seed, deps):
         s["fields"] = ("rubin",)
         model = ImageVAE("rubin", n_r, b_r, sr, d, float(m.get("beta", 1.0)), seed,
                          int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"),
-                         head_hidden=int(m.get("head_hidden") or 0), name="rubin_vae")
+                         head_hidden=int(m.get("head_hidden") or 0), proj=int(m.get("embed_proj") or 0),
+                         name="rubin_vae")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "k1":
@@ -465,7 +485,7 @@ def build(cfg, stage, s, seed, deps):
             s["mask_pool"] = data.d2_mask_pool(cfg, int(m.get("mask_pool_size", 5000)), seed)
         model = ImageVAE("euclid", n_e, 1, se, d, float(m.get("beta", 1.0)), seed,
                          int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"),
-                         head_hidden=int(m.get("head_hidden") or 0), name="k1")
+                         head_hidden=int(m.get("head_hidden") or 0), proj=int(m.get("embed_proj") or 0), name="k1")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "k2":
@@ -481,27 +501,31 @@ def build(cfg, stage, s, seed, deps):
         lam = float(m.get("lambda_replay", 1.0))
         if stage == "A":
             model = RunAModel(enc, d, int(m.get("embed", 128)), float(m.get("dropout", 0.1)),
-                              int(m.get("draws", 8)), st_, lam, seed, name="run_a")
+                              int(m.get("draws", 8)), st_, lam, seed, str(m.get("encoder") or "conv"), name="run_a")
         else:
             model = RunBModel(enc, d, int(m.get("context", 128)), tuple(m.get("hidden", [128, 128])), st_, seed,
-                              int(m.get("time_dim", 0)), lam, name="run_b")
+                              int(m.get("time_dim", 0)), lam, str(m.get("encoder") or "conv"), name="run_b")
         frozen, subs = dict(k1_encoder=enc), dict(student=model.student)
         s["latent_stats"] = st_
     elif stage == "c1":
         model = JointVAE(n_r, b_r, n_e, sr, se, d, int(m.get("embed", 128)), tuple(m.get("fusion", [256])),
                          float(m.get("beta", 1.0)), float(m.get("weight_r", 1.0)), float(m.get("weight_e", 1.0)),
-                         seed, int(m.get("latent_res_hidden") or 0), name="c1")
+                         seed, int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"), name="c1")
         subs = dict(encoder=model.encoder, dec_r=model.dec_r, dec_e=model.dec_e)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "c2":
         s_c1 = json.loads((deps["c1"] / "run.json").read_text())["settings"]
+        inherit_encoder(stage, m, s_c1, "c1")
+        if int(m.get("embed", 128)) != int(s_c1["model"].get("embed", 128)):
+            raise RuntimeError("deblend.c2.embed must be C1's (its embedders are copied in)")
         enc = load_joint_encoder(cfg, deps["c1"], d, s_c1)
         dec_e = load_decoder(deps["c1"] / "dec_e_best.weights.h5", n_e, 1, d)
         lam = m.get("lambda_d1", 1.0)
         auto = lam == "auto"
         model = C2Model(enc, dec_e, se, d, int(m.get("embed", 128)), tuple(m.get("fusion", [256])),
                         1.0 if auto else float(lam), seed, lambda_auto=auto,
-                        protocol=dict(LAMBDA_PROTOCOL, **(m.get("lambda_protocol") or {})), name="c2")
+                        protocol=dict(LAMBDA_PROTOCOL, **(m.get("lambda_protocol") or {})),
+                        arch=str(m["encoder"]), name="c2")
         loaders = _loaders(cfg, s, "mixed", seed, noise=noise)
         x0, _ = loaders[1][0]
         model({k: v[:2] for k, v in x0.items()})
@@ -512,13 +536,18 @@ def build(cfg, stage, s, seed, deps):
     elif stage == "c3":
         s_c1 = json.loads((deps["c1"] / "run.json").read_text())["settings"]
         s_c2 = json.loads((deps["c2"] / "run.json").read_text())["settings"]
+        inherit_encoder(stage, m, s_c2, "c2")
+        if m.get("init_context_from_c2", True) and m["encoder"] == "flat8" and \
+                int(m.get("context", 128)) != int(s_c2["model"].get("embed", 128)):
+            raise RuntimeError("deblend.c3.context must be C2's embed to start the context from C2's Rubin backbone")
         enc = load_joint_encoder(cfg, deps["c1"], d, s_c1)
         br = load_c2_branches(cfg, deps["c2"], d, s_c2)
         loaders = _loaders(cfg, s, "mixed", seed, noise=noise)
         st_ = c3_stats(br, enc, loaders[0], int(m.get("stats_batches", 100))) if m.get("standardise", True) \
             else None
         model = C3Model(br, enc, d, int(m.get("context", 128)), tuple(m.get("hidden", [128, 128])), st_,
-                        float(m.get("lambda_replay", 1.0)), seed, int(m.get("time_dim", 0)), name="c3")
+                        float(m.get("lambda_replay", 1.0)), seed, int(m.get("time_dim", 0)), str(m["encoder"]),
+                        name="c3")
         x0, _ = loaders[1][0]
         model({k: v[:2] for k, v in x0.items()})
         if m.get("init_context_from_c2", True):

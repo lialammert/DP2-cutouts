@@ -117,19 +117,59 @@ class FlatEmbedder(keras.Model):
     # three levels of ConvEmbedder (32, 64, 128 filters: 59 -> 30 -> 15 -> 8), then, instead of the fourth level, a
     # 3x3 convolution with 128 filters, stride 1, dilation 2, padding same, PReLU; no 1x1 convolution, no dense
     # embedding: flatten (8 x 8 x 128 = 8 192 for the Rubin stamps), then the PSF scalars appended (cond).
-    def __init__(self, filters=(32, 64, 128), dilated=128, dilation=2, **kw):
+    # Generalised to every deblending model (2026-11-29, campaign dbl3): dilated = 0 leaves the dilated convolution
+    # out (Euclid: four levels 32, 64, 128, 128, 119 -> 60 -> 30 -> 15 -> 8, flatten 8 192); proj > 0 adds a compact
+    # embedding Dense(proj) + PReLU after the flatten (students, C1 / C2 branches, K1), before the PSF; dropout as in
+    # ConvEmbedder (applied to the embedding, before the PSF; mc_dropout keeps it at inference). The layers that are
+    # not used are not created, so the flat8 Rubin VAE checkpoints (proj = 0) load unchanged.
+    def __init__(self, filters=(32, 64, 128), dilated=128, dilation=2, proj=0, dropout=0.0, mc_dropout=False, **kw):
         super().__init__(**kw)
         self.blocks = [ConvBlock(f) for f in filters]
-        self.dil = layers.Conv2D(int(dilated), 3, padding="same", dilation_rate=int(dilation))
-        self.dil_act = layers.PReLU(shared_axes=[1, 2])
+        if dilated:
+            self.dil = layers.Conv2D(int(dilated), 3, padding="same", dilation_rate=int(dilation))
+            self.dil_act = layers.PReLU(shared_axes=[1, 2])
+        else:
+            self.dil = None
         self.flat = layers.Flatten()
-        self.drop = None                     # (no dropout: same interface as ConvEmbedder for the callers)
+        self.proj = int(proj)
+        if self.proj:
+            self.dense = layers.Dense(self.proj)
+            self.act = layers.PReLU()
+        else:
+            self.dense = None
+        self.rate = float(dropout)
+        self.mc_dropout = bool(mc_dropout)
+        self.drop = layers.Dropout(self.rate) if self.rate > 0 else None
 
     def call(self, x, cond=None, training=False):
         x = normalise_input(x)
         for b in self.blocks:
             x = b(x)
-        return with_cond(self.flat(self.dil_act(self.dil(x))), cond)
+        if self.dil is not None:
+            x = self.dil_act(self.dil(x))
+        h = self.flat(x)
+        if self.dense is not None:
+            h = self.act(self.dense(h))
+        if self.drop is not None:
+            h = self.drop(h, training=bool(training) or self.mc_dropout)
+        return with_cond(h, cond)
+
+
+# flat8 backbones of the dbl3 campaign (2026-11-29): Rubin 59 -> 30 -> 15 -> 8 + dilated convolution; Euclid VIS
+# 119 -> 60 -> 30 -> 15 -> 8, no dilated convolution. Both end on an 8 x 8 x 128 map (8 192 values).
+FLAT8 = dict(rubin=dict(filters=(32, 64, 128), dilated=128), euclid=dict(filters=(32, 64, 128, 128), dilated=0))
+
+
+def make_embedder(arch, side, out_dim, proj=None, dropout=0.0, mc_dropout=False, name=None, conv_filters=None):
+    # arch "conv": ConvEmbedder(out_dim) (every model before dbl3); "flat8": FlatEmbedder of the side ("rubin" or
+    # "euclid") with a compact embedding of proj (default out_dim; 0: none, the 8 192 values themselves).
+    if arch == "conv":
+        kw = dict(filters=tuple(conv_filters)) if conv_filters else {}
+        return ConvEmbedder(out_dim, dropout=dropout, mc_dropout=mc_dropout, name=name, **kw)
+    if arch != "flat8":
+        raise ValueError(f"embedder architecture {arch!r}: conv or flat8")
+    return FlatEmbedder(**FLAT8[side], proj=int(out_dim if proj is None else proj), dropout=dropout,
+                        mc_dropout=mc_dropout, name=name)
 
 
 def with_cond(h, cond):

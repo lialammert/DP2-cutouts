@@ -158,6 +158,49 @@ Decided after an external review of the campaign; no dataset or compact copy was
   - The starting point competes for the best checkpoint (`keep_start_if_best`).
   - Evaluated by `flat8_limits.py head_eval`: fraction of the gap recovered against the optimised latents, m / c / centroids with the full PSF models, inference time.
 
+### dbl3: flat8 backbones for the deblending models (2026-11-29)
+
+The flat8 principle, generalised to every model (Anna / GPT). Its benefit on Euclid and on blends is a motivated hypothesis, not a result.
+
+**Backbones** (`layers.FLAT8`, `layers.make_embedder`, `deblend.<stage>.encoder: flat8`):
+- Rubin: 3 levels (32, 64, 128: 59 → 8), then a dilated 3×3 convolution (128 filters, dilation 2).
+- Euclid VIS: 4 levels (32, 64, 128, 128: 119 → 8), no dilated convolution; input = flux + validity.
+- Both: flatten 8 × 8 × 128 (8 192). No 1×1 convolution.
+- Where a compact embedding is needed: Dense 128 + PReLU, before the Rubin PSF.
+
+**Per model:**
+
+| Model | dbl3 architecture |
+|---|---|
+| K1 | Euclid flat8 → Dense 128 + PReLU (`embed_proj: 128`) → diagonal head; VIS decoder unchanged |
+| K2 | Unchanged; trained on the new K1 |
+| A | Rubin flat8 → Dense 128 + PReLU → dropout masks → PSF → Dense 32 |
+| B | Rubin flat8 → Dense 128 + PReLU → PSF (context 146) → the same velocity field |
+| C1 | Both backbones → Dense 128 + PReLU each (PSF after the Rubin one) → the same fusion, head and decoders |
+| C2 | C1's architecture (`train.inherit_encoder`, recorded in its `run.json`); embedders copied from C1 |
+| C3 | C2's architecture; context started from C2's Rubin backbone |
+
+Losses, β = 1, latent 32, data, recipes and budgets are unchanged.
+
+**Parameters / multiply-accumulates per galaxy, dbl2 → dbl3** (`scripts/inspect/arch_cost.py`):
+
+| Network | Parameters | MACs |
+|---|---|---|
+| K1 encoder | 2.25 M → 1.64 M | 347 M → 284 M |
+| A student, one draw | 1.33 M → 1.49 M | 94 M → 76 M |
+| B / C3 context | 1.32 M → 1.48 M | 94 M → 76 M |
+| C1 encoder | 3.19 M → 3.27 M | 440 M → 360 M |
+| C2 branches | 3.40 M → 3.48 M | 534 M → 436 M |
+| C2 student | 1.40 M → 1.57 M | 94 M → 76 M |
+
+Unchanged: the velocity field (97 k parameters, 0.1 M MACs per evaluation), the Rubin decoder (2.83 M, 225 M) and the VIS decoder (6.00 M, 877 M).
+
+**Clipping thresholds:** the gradient-clipping thresholds are the dbl2 pilot quantiles. With new backbones the gradient norms may differ; watch `clipped_frac` and `grad_norm_q*` (history, W&B) at the first epochs.
+
+**Runs:** `dbl3_*` (the `dbl2_*` runs stay).
+
+**Without a campaign:** `DEBLEND_RESUBMIT=1` + `DEBLEND_SBATCH_OPTS` in `deblend.slurm` resubmit a training only when it stopped on its time budget without DONE.
+
 ## Data rules
 
 **Inputs.**

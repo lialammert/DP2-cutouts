@@ -60,6 +60,23 @@ on_walltime() {
 }
 trap on_walltime USR1
 
+# Outside a campaign (2026-11-29): DEBLEND_RESUBMIT=1 with DEBLEND_SBATCH_OPTS (the sbatch options of the
+# submission) makes a deblend-train that stopped on its time budget, without DONE, submit itself again (it resumes
+# from <run>/backup); a finished run is never resubmitted, so no job is queued that has nothing to do. At most
+# DEBLEND_RESUBMIT_MAX (default 8) submissions.
+resubmit() {
+    [[ "${DEBLEND_RESUBMIT:-}" == 1 && -z "${DEBLEND_CAMPAIGN:-}" && "${1:-}" == deblend-train ]] || return 0
+    local stage="${2:-}" rd n="${DEBLEND_RESUBMIT_N:-1}"
+    rd="$(python -c 'import sys; from dp2_cutouts.mlconfig import MLConfig; from dp2_cutouts.deblend.campaign import run_dir; print(run_dir(MLConfig.load(sys.argv[1], []), sys.argv[2]))' "$DP2_ML_CONFIG" "$stage")" \
+        || { echo "[deblend] resubmission: run folder of $stage not found" >&2; return 0; }
+    if [[ -f "$rd/DONE" ]]; then echo "[deblend] $stage finished (DONE): no resubmission" >&2; return 0; fi
+    if (( n >= ${DEBLEND_RESUBMIT_MAX:-8} )); then echo "[deblend] $stage: $n submissions, giving up" >&2; return 0; fi
+    # shellcheck disable=SC2086
+    sbatch ${DEBLEND_SBATCH_OPTS:-} --export=ALL,DEBLEND_RESUBMIT_N=$(( n + 1 )) \
+        "${DP2_ML_SCRIPTS:-${SLURM_SUBMIT_DIR:-.}/scripts/jeanzay/ml}/deblend.slurm" "$@" \
+        && echo "[deblend] $stage not finished: resubmitted (submission $(( n + 1 )))" >&2
+}
+
 # In the background so that the USR1 trap runs while waiting.
 # shellcheck disable=SC2086
 srun dp2-ml "$DP2_ML_CONFIG" "$@" ${DEBLEND_SET:-} &
@@ -67,4 +84,5 @@ rc=0
 wait $! || rc=$?
 echo "[deblend] dp2-ml $* ended with code $rc" >&2
 advance
+(( rc == 0 )) && resubmit "$@"
 exit "$rc"

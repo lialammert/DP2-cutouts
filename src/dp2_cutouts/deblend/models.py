@@ -37,8 +37,8 @@ import numpy as np
 from keras import layers, ops
 
 from . import cfm
-from .layers import (MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, FlatEmbedder, LatentResBlock,
-                     MLPDiagGaussianHead, TriLGaussianHead, sample_diag, sample_tril, with_cond)
+from .layers import (MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, FlatEmbedder, LatentResBlock,  # noqa: F401
+                     MLPDiagGaussianHead, TriLGaussianHead, make_embedder, sample_diag, sample_tril, with_cond)
 from .likelihood import chi2_per_pixel, diag_to_tril, energy_score, gaussian_nll, kl_diag_std, kl_tril_tril
 
 
@@ -112,12 +112,16 @@ class ImageEncoder(keras.Model):
     # levels, a dilated convolution, flatten; the head reads the 8 x 8 x 128 map and the PSF directly).
     # head_hidden > 0: a non-linear variational head (layers.MLPDiagGaussianHead: Dense(head_hidden) -> PReLU ->
     # Dense(2 d)) instead of the linear one.
-    def __init__(self, d, embed=256, filters=(32, 64, 128, 256), res_hidden=0, arch="conv", head_hidden=0, **kw):
+    # side ("rubin" / "euclid") and proj (dbl3, 2026-11-29): the flat8 backbone of that instrument (layers.FLAT8)
+    # and its compact embedding Dense(proj) + PReLU (0: none, as the flat8 Rubin VAE; K1 of dbl3: 128).
+    def __init__(self, d, embed=256, filters=(32, 64, 128, 256), res_hidden=0, arch="conv", head_hidden=0,
+                 side="rubin", proj=0, **kw):
         super().__init__(**kw)
         if arch not in ("conv", "flat8"):
             raise ValueError(f"encoder architecture {arch!r}: conv or flat8")
         self.arch = arch
-        self.embed = FlatEmbedder(name="embed") if arch == "flat8" else ConvEmbedder(embed, filters, name="embed")
+        self.embed = make_embedder(arch, side, embed if arch == "conv" else int(proj), name="embed",
+                                   conv_filters=filters)
         self.res = LatentResBlock(int(res_hidden), name="res") if res_hidden else None
         self.head = (MLPDiagGaussianHead(d, int(head_hidden), name="head") if head_hidden
                      else DiagGaussianHead(d, name="head"))
@@ -129,11 +133,12 @@ class ImageEncoder(keras.Model):
 
 class ImageVAE(Tracked):
     def __init__(self, side, n, out_channels, scale, d=32, beta=1.0, seed=0, res_hidden=0, arch="conv",
-                 head_hidden=0, **kw):
+                 head_hidden=0, proj=0, **kw):
         super().__init__(**kw)
         self.side = side                          # "rubin" (keys r_*) or "euclid" (keys e_*)
         self.k = "r" if side == "rubin" else "e"
-        self.encoder = ImageEncoder(d, res_hidden=res_hidden, arch=arch, head_hidden=head_hidden, name="encoder")
+        self.encoder = ImageEncoder(d, res_hidden=res_hidden, arch=arch, head_hidden=head_hidden, side=side,
+                                    proj=proj, name="encoder")
         self.decoder = ConvDecoder(n, out_channels, name="decoder")
         self.scale = _t(scale)
         self.beta = float(beta)
@@ -185,10 +190,11 @@ class RubinBlendRegressor(keras.Model):
     # Run A student: CNN embedding h(X) computed once per blend; each draw applies its own dropout mask to it (rate
     # `dropout`, inverted scaling), appends the PSF and maps linearly to the (standardised K1) latent. The masks come
     # from uniform draws u (B, M, embed): kept where u >= rate. Kept active at inference: the draws are the samples.
-    def __init__(self, d=32, embed=128, dropout=0.1, **kw):
+    # arch "flat8" (dbl3): flat8 Rubin backbone, flatten 8 192 -> Dense(embed) + PReLU, then the masks.
+    def __init__(self, d=32, embed=128, dropout=0.1, arch="conv", **kw):
         super().__init__(**kw)
         self.embed_dim = int(embed)
-        self.embed = ConvEmbedder(embed, name="embed")
+        self.embed = make_embedder(arch, "rubin", int(embed), name="embed")
         self.out = layers.Dense(d)
         self.rate = float(dropout)
 
@@ -215,11 +221,11 @@ class RunAModel(Tracked):
     # step, both standardised with the K1 latent statistics shared with Run B (train.shared_k1_stats). D2 and, with
     # mixed batches, the D1 replay (weight lambda_replay). Checkpoints are chosen on the D2 term (val_es_d2).
     def __init__(self, k1_encoder, d=32, embed=128, dropout=0.1, draws=8, stats=None, lambda_replay=1.0, seed=0,
-                 **kw):
+                 arch="conv", **kw):
         super().__init__(**kw)
         self.teacher = k1_encoder
         self.teacher.trainable = False
-        self.student = RubinBlendRegressor(d, embed, dropout, name="student")
+        self.student = RubinBlendRegressor(d, embed, dropout, arch, name="student")
         self.n_draws = int(draws)
         self.stats = stats
         self.lambda_replay = float(lambda_replay)
@@ -256,9 +262,10 @@ class RunAModel(Tracked):
 
 class CFMStudent(keras.Model):
     # Rubin blend (+ PSF) -> context h(X) -> velocity field. Inference: sample(x_in, cond, k, nfe, method, seed).
-    def __init__(self, d=32, context=128, hidden=(128, 128), stats=None, time_dim=0, **kw):
+    # arch "flat8" (dbl3): flat8 Rubin backbone, flatten 8 192 -> Dense(context) + PReLU, then the PSF.
+    def __init__(self, d=32, context=128, hidden=(128, 128), stats=None, time_dim=0, arch="conv", **kw):
         super().__init__(**kw)
-        self.context = ConvEmbedder(context, name="context")
+        self.context = make_embedder(arch, "rubin", int(context), name="context")
         self.field = cfm.VelocityField(d, hidden, time_dim, name="field")
         self.stats = stats
 
@@ -298,11 +305,11 @@ class RunBModel(Tracked):
     # CFM student on draws of the frozen K1 teacher: D2 and, with mixed batches, the D1 replay (weight
     # lambda_replay). Checkpoints are chosen on the D2 term (val_cfm_d2).
     def __init__(self, k1_encoder, d=32, context=128, hidden=(128, 128), stats=None, seed=0, time_dim=0,
-                 lambda_replay=1.0, **kw):
+                 lambda_replay=1.0, arch="conv", **kw):
         super().__init__(**kw)
         self.teacher = k1_encoder
         self.teacher.trainable = False
-        self.student = CFMStudent(d, context, hidden, stats, time_dim, name="student")
+        self.student = CFMStudent(d, context, hidden, stats, time_dim, arch, name="student")
         self.lambda_replay = float(lambda_replay)
         self.seed_gen = keras.random.SeedGenerator(seed)
         self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1"])
@@ -329,10 +336,12 @@ class RunBModel(Tracked):
 class JointEncoder(keras.Model):
     # (R, E) -> embeddings (the Rubin one with the PSF) -> fusion MLP -> diagonal Gaussian (C1's q_A).
     # res_hidden > 0: a LatentResBlock between the fusion and the head.
-    def __init__(self, d=32, embed=128, fusion=(256,), res_hidden=0, **kw):
+    # arch "flat8" (dbl3): flat8 Rubin and Euclid backbones, each flatten 8 192 -> Dense(embed) + PReLU (the PSF
+    # after the Rubin one), then the same fusion and head.
+    def __init__(self, d=32, embed=128, fusion=(256,), res_hidden=0, arch="conv", **kw):
         super().__init__(**kw)
-        self.r_embed = ConvEmbedder(embed, name="r_embed")
-        self.e_embed = ConvEmbedder(embed, name="e_embed")
+        self.r_embed = make_embedder(arch, "rubin", int(embed), name="r_embed")
+        self.e_embed = make_embedder(arch, "euclid", int(embed), name="e_embed")
         self.fusion = MLP(fusion, fusion[-1], name="fusion")
         self.res = LatentResBlock(int(res_hidden), name="res") if res_hidden else None
         self.head = DiagGaussianHead(d, name="head")
@@ -346,9 +355,9 @@ class JointEncoder(keras.Model):
 
 class JointVAE(Tracked):
     def __init__(self, n_r, bands_r, n_e, scale_r, scale_e, d=32, embed=128, fusion=(256,), beta=1.0,
-                 weight_r=1.0, weight_e=1.0, seed=0, res_hidden=0, **kw):
+                 weight_r=1.0, weight_e=1.0, seed=0, res_hidden=0, arch="conv", **kw):
         super().__init__(**kw)
-        self.encoder = JointEncoder(d, embed, fusion, res_hidden, name="encoder")
+        self.encoder = JointEncoder(d, embed, fusion, res_hidden, arch, name="encoder")
         self.dec_r = ConvDecoder(n_r, bands_r, name="dec_r")
         self.dec_e = ConvDecoder(n_e, 1, name="dec_e")
         self.scale_r, self.scale_e = _t(scale_r), _t(scale_e)
@@ -380,10 +389,11 @@ class JointVAE(Tracked):
 class C2Branches(keras.Model):
     # Shared Rubin backbone (with the PSF); student head s(z | X); teacher = Euclid embedder + fusion + head
     # r(z | X, E_c).
-    def __init__(self, d=32, embed=128, fusion=(256,), **kw):
+    # arch: that of C1 (its embedders are copied in).
+    def __init__(self, d=32, embed=128, fusion=(256,), arch="conv", **kw):
         super().__init__(**kw)
-        self.r_embed = ConvEmbedder(embed, name="r_embed")
-        self.e_embed = ConvEmbedder(embed, name="e_embed")
+        self.r_embed = make_embedder(arch, "rubin", int(embed), name="r_embed")
+        self.e_embed = make_embedder(arch, "euclid", int(embed), name="e_embed")
         self.s_head = TriLGaussianHead(d, name="s_head")
         self.fusion = MLP(fusion, fusion[-1], name="fusion")
         self.r_head = TriLGaussianHead(d, name="r_head")
@@ -408,13 +418,13 @@ LAMBDA_PROTOCOL = dict(warm=500, measure=200, ramp=200, every=10, batches=2)
 
 class C2Model(Tracked):
     def __init__(self, c1_encoder, c1_dec_e, scale_e, d=32, embed=128, fusion=(256,), lambda_d1=1.0, seed=0,
-                 lambda_auto=False, protocol=None, **kw):
+                 lambda_auto=False, protocol=None, arch="conv", **kw):
         super().__init__(**kw)
         self.c1_encoder = c1_encoder
         self.c1_encoder.trainable = False
         self.dec_e = c1_dec_e
         self.dec_e.trainable = False
-        self.branches = C2Branches(d, embed, fusion, name="branches")
+        self.branches = C2Branches(d, embed, fusion, arch, name="branches")
         self.scale_e = _t(scale_e)
         self.lambda_d1 = float(lambda_d1)
         self.lambda_auto = bool(lambda_auto)
@@ -467,13 +477,13 @@ class C3Model(Tracked):
     # CFM student on draws of the frozen C2 teacher r(z | X, E_c) (D2) and of the frozen C1 q_A(z | R, E) (D1
     # replay). Checkpoints are chosen on the D2 term (val_cfm_d2).
     def __init__(self, c2_branches, c1_encoder, d=32, context=128, hidden=(128, 128), stats=None,
-                 lambda_replay=1.0, seed=0, time_dim=0, **kw):
+                 lambda_replay=1.0, seed=0, time_dim=0, arch="conv", **kw):
         super().__init__(**kw)
         self.teacher = c2_branches
         self.teacher.trainable = False
         self.c1_encoder = c1_encoder
         self.c1_encoder.trainable = False
-        self.student = CFMStudent(d, context, hidden, stats, time_dim, name="student")
+        self.student = CFMStudent(d, context, hidden, stats, time_dim, arch, name="student")
         self.lambda_replay = float(lambda_replay)
         self.seed_gen = keras.random.SeedGenerator(seed)
         self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1"])

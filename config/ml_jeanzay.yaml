@@ -347,8 +347,13 @@ deblend:
   # dbl2_*: the recipe of 2026-11-28 (new names: the dbl_* runs and pilots of the former recipe stay untouched)
   # *_res*: the latent residual block, warm-started (2026-11-28, short run dbl2_rubin_vae_res1k: no gain); *_flat8:
   # the flat8 encoder trained from scratch (2026-11-29). dbl2_rubin_vae (conv encoder) stays as the reference.
-  runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl2_k1, k2: dbl2_k2, A: dbl2_runA, B: dbl2_runB, c1: dbl2_c1,
-         c2: dbl2_c2, c3: dbl2_c3}
+  # dbl3_* (2026-11-29, Anna / GPT): the flat8 principle generalised to the deblending models (layers.FLAT8,
+  # make_embedder): Rubin 3 levels + dilated convolution, Euclid 4 levels (32, 64, 128, 128: 119 -> 8), flatten
+  # 8 x 8 x 128, then Dense 128 + PReLU where a compact embedding is needed (K1 before its head, the students, the C1 /
+  # C2 branches); no 1x1 convolution; decoders, losses, beta, latent, recipes and budgets unchanged. The dbl2_*
+  # runs stay untouched.
+  runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
+         c2: dbl3_c2, c3: dbl3_c3}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
     max_queued: 32                 # jobs of the user in the GPU QoS before the campaign waits (the dev QoS refused
@@ -401,19 +406,26 @@ deblend:
               init_from: dbl2_rubin_vae_flat8, freeze_decoders: true, keep_start_if_best: true,
               train: {global_clipnorm: 1.06e+6, learning_rate: 1.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1,
                       epochs: 5, early_stopping_patience: 2}}
-  k1: {beta: 1.0, kl_warmup_frac: 0.1, mask_augment_prob: 0.0, mask_pool_size: 5000,
+  # K1 dbl3: Euclid flat8 (4 levels) -> flatten 8 192 -> Dense 128 + PReLU (embed_proj) -> diagonal head; decoder
+  # unchanged; from scratch. (dbl2_k1: the conv encoder, ConvEmbedder 256.)
+  k1: {beta: 1.0, kl_warmup_frac: 0.1, mask_augment_prob: 0.0, mask_pool_size: 5000, encoder: flat8, embed_proj: 128,
        train: {gpus: 4, global_clipnorm: 6.68e+4}}           # Q50 1.5e4, Q99 1.1e5; pilot: 1 360 ex/s on 4 V100
   k2: {train: {gpus: 1, global_clipnorm: 3.76e+5}}           # Q50 5.3e4, Q99 1.9e6, measured at B = 128. 1 GPU
                                                              # (2026-11-28): 4 V100 on one node waited ~10 h behind
                                                              # the single-GPU jobs of the queue
   # Students: D2 and a D1 replay 50 / 50 (replay: true), 60 epochs, best checkpoint on their D2 validation term.
+  # dbl3 students: Rubin flat8 -> flatten 8 192 -> Dense 128 + PReLU (A: then the dropout masks, the PSF, Dense 32;
+  # B: then the PSF, context 146 for the same velocity field).
   A: {embed: 128, dropout: 0.1, draws: 8, val_draws: 32, replay: true, lambda_replay: 1.0, standardise: true,
-      stats_batches: 100, train: {epochs: 60, global_clipnorm: 11.9}}   # Q50 6.7, Q99 13.3; energy score of
+      stats_batches: 100, encoder: flat8, train: {epochs: 60, global_clipnorm: 11.9}}   # Q50 6.7, Q99 13.3; energy score of
                                                                          # 8 dropout draws against one K1 draw
   B: {context: 128, hidden: [128, 128, 128, 128, 128], time_dim: 32, standardise: true, stats_batches: 100,
-      replay: true, lambda_replay: 1.0, ema: 0.999, val_triplets: 8,
+      replay: true, lambda_replay: 1.0, ema: 0.999, val_triplets: 8, encoder: flat8,
       train: {epochs: 60, global_clipnorm: 13.3}}                # Q50 1.3, Q99 94
-  c1: {embed: 128, fusion: [256], beta: 1.0, kl_warmup_frac: 0.1, weight_r: 1.0, weight_e: 1.0,
+  # C1 dbl3: Rubin flat8 and Euclid flat8 branches, each -> Dense 128 + PReLU (PSF after the Rubin one), the same
+  # fusion, head and decoders; from scratch. C2 and C3 take the architecture of the run they start from
+  # (train.inherit_encoder): C2 copies C1's embedders, C3 starts its context from C2's Rubin backbone.
+  c1: {embed: 128, fusion: [256], beta: 1.0, kl_warmup_frac: 0.1, weight_r: 1.0, weight_e: 1.0, encoder: flat8,
        train: {gpus: 4, global_clipnorm: 7.50e+5}}           # Q50 1.3e5, Q99 9.4e5; pilot: autotuning level 0
   # lambda_d1 auto: 1 for 500 updates, gradient norms measured over the next 200, ramp to their median ratio over
   # 200, then fixed (models.LAMBDA_PROTOCOL; <run>/lambda_d1.json); checkpoints counted from then on.

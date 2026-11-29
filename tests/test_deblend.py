@@ -1406,3 +1406,57 @@ def test_mlp_head_initialised_from_a_linear_head_is_the_same_function():
     assert all(np.all(np.asarray(w) == 0) for w in mlp.act.get_weights())
     with pytest.raises(ValueError):
         MLPDiagGaussianHead(4, 12).init_from_linear(*lin.dense.get_weights())
+
+
+def test_dbl3_flat8_backbones_train_every_stage_and_reload(cfg):
+    # dbl3 (2026-11-29): flat8 backbones for K1 (Euclid, 4 levels, Dense 128 before the head), A, B (Rubin flat8,
+    # Dense 128), C1 (both branches, Dense 128); C2 and C3 inherit C1's / C2's architecture (recorded in their
+    # run.json). Every stage trains with its frozen parts, reloads, and the Rubin-only samplers run.
+    from dp2_cutouts.deblend import infer, train
+    from dp2_cutouts.deblend.data import D2Batches, load_norm_stats
+    from dp2_cutouts.deblend.layers import FlatEmbedder
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    dm = raw["deblend"]
+    dm["k1"] = dict(dm.get("k1") or {}, encoder="flat8", embed_proj=128)
+    for st in ("A", "B", "c1"):
+        dm[st] = dict(dm.get(st) or {}, encoder="flat8")
+    dm["runs"] = dict(dm["runs"], **{k: f"t3_{k}" for k in ("k1", "k2", "A", "B", "c1", "c2", "c3")})
+    c3 = MLConfig(raw=raw, path=cfg.path)
+    d = int(c3["deblend"]["latent_dim"])
+    for stage in ("k1", "k2", "A", "B", "c1", "c2", "c3"):
+        rd = train.train(c3, stage, max_steps=2)
+        assert (rd / "DONE").exists(), stage
+        if train.DEPENDS[stage]:
+            assert json.loads((rd / "frozen_check.json").read_text())["unchanged"], stage
+    # architectures, read back from run.json
+    k1 = train.load_k1_encoder(c3, train.run_dir(c3, "k1"), d)
+    assert isinstance(k1.embed, FlatEmbedder) and len(k1.embed.blocks) == 4 and k1.embed.dil is None
+    assert k1.embed.dense.units == 128 and k1.head.dense.kernel.shape[0] == 128
+    for st in ("c2", "c3"):
+        assert train.encoder_of(train.run_dir(c3, st)) == "flat8", st
+    s_c1 = json.loads((train.run_dir(c3, "c1") / "run.json").read_text())["settings"]
+    je = train.load_joint_encoder(c3, train.run_dir(c3, "c1"), d, s_c1)
+    assert len(je.r_embed.blocks) == 3 and je.r_embed.dil is not None and len(je.e_embed.blocks) == 4
+    s_c2 = json.loads((train.run_dir(c3, "c2") / "run.json").read_text())["settings"]
+    br = train.load_c2_branches(c3, train.run_dir(c3, "c2"), d, s_c2)
+    assert isinstance(br.r_embed, FlatEmbedder) and br.r_embed.dense.units == 128
+    # Rubin-only samplers
+    sr = load_norm_stats(c3)["rubin"]["scale"]
+    x, _ = D2Batches(c3, "val", 4, False, fields=("blend",))[0]
+    s = {st: train.settings(c3, st) for st in ("A", "B", "c3")}
+    dec_k2 = train.load_decoder(train.run_dir(c3, "k2") / "decoder_best.weights.h5", N_R, B_R, d, c3)
+    dec_c1 = train.load_decoder(train.run_dir(c3, "c1") / "dec_r_best.weights.h5", N_R, B_R, d, c3)
+    sts = {st: train.load_student(c3, st, train.run_dir(c3, st), d,
+                                  json.loads((train.run_dir(c3, st) / "run.json").read_text())["settings"])
+           for st in ("A", "B", "c3")}
+    assert isinstance(sts["A"].embed, FlatEmbedder) and isinstance(sts["B"].context, FlatEmbedder)
+    assert isinstance(sts["c3"].context, FlatEmbedder)
+    samplers = dict(A=infer.RunASampler(sts["A"], dec_k2, sr), B=infer.CFMSampler(sts["B"], dec_k2, sr, 4, "euler"),
+                    C=infer.CFMSampler(sts["c3"], dec_c1, sr, 4, "heun"))
+    for name, smp in samplers.items():
+        z, img = smp(x["x_in"], 3, cond=x["x_psf"])
+        assert z.shape == (4, 3, d) and np.all(np.isfinite(img)), name
+    # C2 refuses an architecture different from C1's
+    with pytest.raises(RuntimeError):
+        train.inherit_encoder("c2", dict(encoder="conv"), s_c1, "c1")
