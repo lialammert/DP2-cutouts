@@ -457,7 +457,9 @@ def probe(cfg, out=None, boot=2000, seed=0, mlp_kw=None):
                               Z["psf128"] if Z["psf128"].size else np.zeros((len(valid), 0))], 1)
         corr[f"mlp:{layer}"] = mlp_probe(xtr, YB, [xte], seed=seed, **(mlp_kw or {}))[0]
     true_d = np.concatenate([L["original_mu1"] - L["original_mu0"], L["original_lv1"] - L["original_lv0"]], 1)
-    note("test B: corrections predicted")
+    np.savez_compressed(out / "encoder_access_corrections.npz", true=true_d,
+                        **{k.replace(":", "__").replace("+", "_"): v for k, v in corr.items()})
+    note("test B: corrections predicted (written to encoder_access_corrections.npz)")
     res["B"] = evaluate_corrections(cfg, Z, L, lmeta, inp, P, corr, true_d, d, boot, rng)
     res["B_train"] = dict(n=int(len(YB)), converged=bool(Z["convergedB"]), steps=int(len(Z["curveB"])),
                           dmu_rms=float(np.sqrt((dmuB ** 2).mean())), dlv_rms=float(np.sqrt((dlvB ** 2).mean())))
@@ -558,6 +560,241 @@ def evaluate_corrections(cfg, Z, L, lmeta, inp, P, corr, true_d, d, boot, rng):
                     dict(value=rho, ci=list(np.nanpercentile(bh, [2.5, 97.5])))
             out["methods"][k][g] = r
     return out
+
+
+# ============================================================================= partial corrections (exploratory)
+ALPHAS = (0.0, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1.0)
+SCAN_LAYERS = ("b2_post", "b3_pre", "b3_post", "dil_post", "head_post")
+
+
+def ridge_corrections(Z, layers, seed=0):
+    # The test-B ridge corrections of the 128 evaluation galaxies, recomputed from the extracted Gram matrices
+    # (closed form, deterministic: the same values as probe), and the covariates-only baseline.
+    dmuB, dlvB = Z["mu1B"] - Z["mu0B"], Z["lv1B"] - Z["lv0B"]
+    YB = np.concatenate([dmuB, dlvB], 1)
+    n128 = len(Z["mu0_128"])
+    psfB = Z["psfB"] if Z["psfB"].size else np.zeros((len(YB), 0))
+    psf128 = Z["psf128"] if Z["psf128"].size else np.zeros((n128, 0))
+    CB = with_intercept(Z["mu0B"], Z["lv0B"], psfB)
+    C128 = with_intercept(Z["mu0_128"], Z["lv0_128"], psf128)
+    out = {"posterior+PSF": C128 @ np.linalg.lstsq(CB, YB, rcond=None)[0]}
+    for layer in layers:
+        out[f"ridge:{layer}"] = ridge_probe(Z[f"B_gram_{layer}_train"], CB, YB, [Z[f"B_gram_{layer}_eval"]], [C128],
+                                            seed=seed)[0]
+    return out
+
+
+def alpha_scan(cfg, out=None, boot=1000, seed=0, chunk=2):
+    # Exploratory: mu_0 + a dmu_pred, logvar_0 + a dlogvar_pred for a in ALPHAS, the correction of mu alone, of
+    # logvar alone and of both, for the ridge corrections of SCAN_LAYERS, the covariates-only baseline and the true
+    # optimal correction (a reference direction). The same 16 evaluation draws as the stored latent optimisation;
+    # the ELBO gradient at the amortised posterior against each predicted direction. No alpha is selected.
+    import jax
+    import jax.numpy as jnp
+
+    import flat8_limits as fl
+    from latent_refine_test import load_rubin_vae
+    out = Path(out or diag_dir(cfg, "encoder_access"))
+    Z = dict(np.load(out / "encoder_access_extract.npz"))
+    meta = json.loads(str(Z["meta"]))
+    L = dict(np.load(Path(meta["latent"]) / "latent_opt.npz"))
+    lmeta = json.loads(str(L["meta"]))
+    pd_ = fl.true_psf_dir(cfg)
+    inp = dict(np.load(pd_ / "inputs.npz"))
+    P = fl.load_true_psf(pd_, inp)
+    corr = ridge_corrections(Z, SCAN_LAYERS, seed)
+    stored = out / "encoder_access_corrections.npz"
+    if stored.exists():                    # the corrections of probe, when it wrote them: must be the same
+        S = dict(np.load(stored))
+        dev = max(float(np.max(np.abs(S[k.replace(":", "__").replace("+", "_")] - v))) for k, v in corr.items()
+                  if k.replace(":", "__").replace("+", "_") in S)
+        note(f"ridge corrections recomputed; against the stored ones: max |diff| {dev:.2e}")
+    d = Z["mu0_128"].shape[1]
+    corr["optimised"] = np.concatenate([L["original_mu1"] - L["original_mu0"], L["original_lv1"] - L["original_lv0"]], 1)
+    note(f"ridge corrections of {len(corr) - 2} layers, the covariates-only baseline and the optimum")
+    _, dec, sr = load_rubin_vae(cfg, lmeta["ref"])
+    ib = list(cfg["rubin"]["bands"]).index("i")
+    flux, w = jnp.asarray(Z["flux128"]), jnp.asarray(Z["w128"])
+    c = jnp.asarray(Z["psf128"]) if Z["psf128"].size else None
+    scale = jnp.asarray(sr, jnp.float32)
+    mu0, lv0 = jnp.asarray(Z["mu0_128"]), jnp.asarray(Z["lv0_128"])
+    B = mu0.shape[0]
+    eps = jax.random.normal(jax.random.fold_in(jax.random.PRNGKey(int(lmeta["seed"])), 1),
+                            (B, int(lmeta["eval_draws"]), d))
+    K = eps.shape[1]
+    cK = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
+
+    def terms(mu, lv):                     # one configuration -> per galaxy NLL, KL
+        z = mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps
+        img = (dec(z.reshape(B * K, d), cond=cK) * scale).reshape(B, K, *flux.shape[1:])
+        nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
+        kl = 0.5 * jnp.sum(jnp.exp(lv) + mu ** 2 - 1.0 - lv, axis=1)
+        return nll, kl
+
+    tv = jax.jit(jax.vmap(terms))
+    dmu = jax.jit(jax.vmap(lambda mu: dec(mu, cond=c)[..., ib] * scale[ib]))
+    gfun = jax.jit(jax.grad(lambda m, v: -jnp.sum(sum(terms(m, v))), argnums=(0, 1)))   # d ELBO / d (mu, logvar)
+    t0 = time.time()
+    g_mu, g_lv = (np.asarray(a) for a in gfun(mu0, lv0))
+    configs = [("none", "both", 0.0)]
+    for k in corr:
+        for mode in ("mu", "logvar", "both"):
+            for a in ALPHAS[1:]:
+                configs.append((k, mode, a))
+
+    def params(k, mode, a):
+        if k == "none":
+            return np.asarray(mu0), np.asarray(lv0)
+        dv = corr[k]
+        m = np.asarray(mu0) + (a * dv[:, :d] if mode in ("mu", "both") else 0.0)
+        v = np.asarray(lv0) + (a * dv[:, d:] if mode in ("logvar", "both") else 0.0)
+        return m.astype(np.float32), np.clip(v, -12.0, 8.0).astype(np.float32)
+
+    nll = np.empty((len(configs), B))
+    kl = np.empty((len(configs), B))
+    for s in range(0, len(configs), chunk):
+        ps = [params(*cf) for cf in configs[s:s + chunk]]
+        a, b = tv(jnp.asarray(np.stack([p[0] for p in ps])), jnp.asarray(np.stack([p[1] for p in ps])))
+        nll[s:s + len(ps)], kl[s:s + len(ps)] = np.asarray(a), np.asarray(b)
+    # D(mu): only the configurations that move mu (logvar alone leaves it as the amortised one)
+    shape_cfg = [i for i, (k, mode, a) in enumerate(configs) if mode != "logvar"]
+    imgs = {}
+    for s in range(0, len(shape_cfg), 4 * chunk):
+        sel = shape_cfg[s:s + 4 * chunk]
+        out_ = np.asarray(dmu(jnp.asarray(np.stack([params(*configs[i])[0] for i in sel]))))
+        for i, im in zip(sel, out_):
+            imgs[i] = im.astype(np.float32)
+    gpu_s = time.time() - t0
+    note(f"{len(configs)} configurations evaluated ({gpu_s:.0f} s of GPU work, gradient included)")
+    valid = inp["valid"].astype(bool)
+    psfs = [P["kernel"][i] for i in range(B)]
+    eo = fl.finite_e(np.array([fl.regauss(inp["img_obs"][i], valid[i], psfs[i])[:2] for i in range(B)]))
+    E = {}
+    for i in shape_cfg:
+        E[i] = fl.finite_e(np.array([fl.regauss(imgs[i][g], valid[g], psfs[g])[:2] for g in range(B)]))
+    for i, (k, mode, a) in enumerate(configs):
+        if mode == "logvar":
+            E[i] = E[0]
+    note("shapes measured (REGAUSS, full PSF models)")
+    elbo = -(nll + kl)
+    gap_opt = elbo[configs.index(("optimised", "both", 1.0))] - elbo[0]
+    snr = L["snr_i"]
+    groups = {"100-200": snr < 200, ">=200": snr >= 200, "all": np.ones(B, bool)}
+    rng = np.random.default_rng(seed)
+    res = dict(run=lmeta["ref"], n=int(B), alphas=list(ALPHAS), layers=list(corr), gpu_s=round(gpu_s, 1),
+               note="exploratory: no alpha is selected; all on the same 128 galaxies", scan={}, gradient={})
+    for gname, gm in groups.items():
+        gi = np.flatnonzero(gm)
+        idx = rng.integers(0, len(gi), (boot, len(gi)))
+        res["scan"][gname] = {}
+        for i, (k, mode, a) in enumerate(configs):
+            gain = elbo[i, gi] - elbo[0, gi]
+            r = dict(gap_recovered=civ(gain.sum() / gap_opt[gi].sum(), gain[idx].sum(1) / gap_opt[gi][idx].sum(1)),
+                     elbo=float(np.median(elbo[i, gi])), nll=float(np.median(nll[i, gi])),
+                     kl=float(np.median(kl[i, gi])))
+            for j, comp in enumerate(("e1", "e2")):
+                x, y = eo[gi, j], E[i][gi, j]
+                ok = np.isfinite(x) & np.isfinite(y)
+                r2, rho = r2_rho(x, y)
+                r[f"R2id_{comp}"], r[f"rho2_{comp}"] = r2, rho
+                if ok.sum() >= 5:
+                    pt, _ = fl.mc_boot(x[ok], y[ok], rng.integers(0, ok.sum(), (2, ok.sum())))
+                    r[f"m_{comp}"], r[f"c_{comp}"] = float(pt[0]), float(pt[1])
+            res["scan"][gname][f"{k}|{mode}|{a:g}"] = r
+        # gradient against each direction, at the amortised posterior
+        gr = {}
+        for k, dv in corr.items():
+            row = {}
+            for part, gg, dd in (("mu", g_mu[gi], dv[gi, :d]), ("logvar", g_lv[gi], dv[gi, d:]),
+                                 ("both", np.concatenate([g_mu[gi], g_lv[gi]], 1), dv[gi])):
+                dot = (gg * dd).sum(1)
+                cos = dot / np.maximum(np.linalg.norm(gg, axis=1) * np.linalg.norm(dd, axis=1), 1e-30)
+                row[part] = dict(frac_positive=float((dot > 0).mean()), cos_median=float(np.median(cos)),
+                                 cos_mean=civ(np.mean(cos), np.mean(cos[idx], 1)),
+                                 directional_derivative_median=float(np.median(dot)))
+            gr[k] = row
+        res["gradient"][gname] = gr
+    (out / "alpha_scan.json").write_text(json.dumps(clean(res), indent=1))
+    np.savez_compressed(out / "alpha_scan.npz", elbo=elbo, nll=nll, kl=kl, g_mu=g_mu, g_lv=g_lv,
+                        configs=np.array([f"{k}|{m}|{a:g}" for k, m, a in configs]),
+                        shapes=np.stack([E[i] for i in range(len(configs))]))
+    print_alpha_scan(res)
+    fig = plot_alpha_scan(res, out / "alpha_scan.png")
+    fl.to_wandb(f"alpha scan: {res['run']}", {"alpha_scan/figure": fig})
+    note(f"written to {out}")
+    return res
+
+
+def print_alpha_scan(res):
+    print(f"\nPartial corrections (exploratory, no alpha selected): {res['run']}, {res['n']} galaxies; GPU "
+          f"{res['gpu_s']} s")
+    for g, sc in res["scan"].items():
+        print(f"\n  S/N_i {g}: gap recovered (ratio of sums) by alpha; mode mu / logvar / both")
+        print(f"  {'direction':>18s} {'mode':>7s} " + " ".join(f"{a:>7g}" for a in res["alphas"][1:]))
+        for k in res["layers"]:
+            for mode in ("mu", "logvar", "both"):
+                vals = [sc[f"{k}|{mode}|{a:g}"]["gap_recovered"]["value"] for a in res["alphas"][1:]]
+                print(f"  {k:>18s} {mode:>7s} " + " ".join(f"{v:+7.3f}" for v in vals))
+        print(f"  rho2 e1 / e2 (both corrected):")
+        for k in res["layers"]:
+            vals = [f"{sc[f'{k}|both|{a:g}']['rho2_e1']:.2f}/{sc[f'{k}|both|{a:g}']['rho2_e2']:.2f}"
+                    for a in res["alphas"][1:]]
+            print(f"  {k:>18s}         " + " ".join(f"{v:>9s}" for v in vals))
+        n = sc["none|both|0"]
+        print(f"  {'(alpha = 0)':>18s} rho2 e1 / e2 {n['rho2_e1']:.3f} / {n['rho2_e2']:.3f}, m1 {n.get('m_e1', float('nan')):+.3f}"
+              f" m2 {n.get('m_e2', float('nan')):+.3f}")
+        print("  gradient of the ELBO at the amortised posterior against the direction: fraction positive / median "
+              "cosine (mu, logvar, both)")
+        for k, row in res["gradient"][g].items():
+            print(f"  {k:>18s} " + "  ".join(f"{p}: {row[p]['frac_positive']:.2f} / {row[p]['cos_median']:+.3f}"
+                                             for p in ("mu", "logvar", "both")))
+
+
+def plot_alpha_scan(res, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    import flat8_limits as fl
+    al = [a for a in res["alphas"][1:]]
+    sc = res["scan"]["all"]
+    pal = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#3d3d3d", "#9c9c9c"]
+    col = {k: pal[i % len(pal)] for i, k in enumerate(res["layers"])}
+    fig, ax = plt.subplots(2, 3, figsize=(20, 10))
+    for a, mode in zip(ax[0], ("both", "mu", "logvar")):
+        for k in res["layers"]:
+            y = [sc[f"{k}|{mode}|{x:g}"]["gap_recovered"]["value"] for x in al]
+            a.plot(al, y, marker="o", color=col[k], lw=2, ms=5, ls="--" if k == "optimised" else "-", label=k)
+        a.axhline(0, color=fl.INK, lw=0.8)
+        a.set_xscale("log")
+        a.set_ylim(-1.5, 1.05)
+        a.legend(fontsize=7, frameon=False)
+        fl.style(a, f"Gap recovered vs α — correction of {mode} (all 128)", "α", "fraction of the gap")
+    for a, comp in zip(ax[1, :2], ("e1", "e2")):
+        for k in res["layers"]:
+            a.plot(al, [sc[f"{k}|both|{x:g}"][f"rho2_{comp}"] for x in al], marker="o", color=col[k], lw=2, ms=5,
+                   ls="--" if k == "optimised" else "-", label=k)
+        a.axhline(sc["none|both|0"][f"rho2_{comp}"], color=fl.INK, lw=1, ls=":", label="α = 0")
+        a.set_xscale("log")
+        a.legend(fontsize=7, frameon=False)
+        fl.style(a, f"ρ² of {comp} (true PSF) vs α, both corrected", "α", "ρ²")
+    a = ax[1, 2]
+    ks = list(res["gradient"]["all"])
+    x = np.arange(len(ks))
+    for j, (part, mk) in enumerate((("mu", "o"), ("logvar", "s"), ("both", "D"))):
+        for i, k in enumerate(ks):
+            fl.errbar(a, i + (j - 1) * 0.22, res["gradient"]["all"][k][part]["cos_mean"], col[k], mk,
+                      filled=part != "logvar")
+    a.axhline(0, color=fl.INK, lw=0.8)
+    a.set_xticks(x)
+    a.set_xticklabels(ks, fontsize=7, rotation=40, ha="right")
+    fl.style(a, "cos(∇ELBO, Δ) at the amortised posterior: ○ μ, □ logvar, ◇ both (mean, 95 %)")
+    fig.suptitle(f"Partial latent corrections (exploratory) — {res['run']}, {res['n']} val galaxies at S/N_i ≥ 100",
+                 fontsize=12.5, color=fl.INK, x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
 
 
 def clean(v):
@@ -741,7 +978,7 @@ def plot_B(res, path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("step", choices=("extract", "probe"))
+    ap.add_argument("step", choices=("extract", "probe", "alpha_scan"))
     ap.add_argument("--probes-dir")
     ap.add_argument("--out")
     ap.add_argument("--max-gpu-s", type=float, default=300.0)
@@ -750,6 +987,8 @@ def main():
     cfg = MLConfig.load(a.config, [])
     if a.step == "extract":
         extract(cfg, a.probes_dir, max_gpu_s=a.max_gpu_s, out=a.out)
+    elif a.step == "alpha_scan":
+        alpha_scan(cfg, a.out)
     else:
         probe(cfg, a.out)
 
