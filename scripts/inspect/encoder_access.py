@@ -1185,7 +1185,7 @@ def amp_refit(cfg, out=None, k=5, tag="enc", boot=2000, seed=0, chunk=16):
     obs_flux = (x[..., ib] * ap).sum((1, 2))
     psfs = [P["kernel"][i] for i in keep]
     vi = inp["valid"][keep].astype(bool)
-    eo = fl.finite_e(np.array([fl.regauss(inp["img_obs"][i], vi[i], psfs[i])[:2] for i in range(B)]))
+    eo = fl.finite_e(np.array([fl.regauss(inp["img_obs"][keep[i]], vi[i], psfs[i])[:2] for i in range(B)]))   # (keep: rows)
     t0 = time.time()
     meas, imgs = {}, {}
     for name, mu in configs.items():
