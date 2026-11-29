@@ -908,8 +908,21 @@ def to_wandb(name, figs, tables=None):
                          or None, name=name, group="diagnostics", job_type="flat8_limits",
                          dir=os.environ.get("WANDB_DIR") or None)
         log = {k: wandb.Image(str(v)) for k, v in figs.items()}
+
+        def cell(v):
+            # one type per column for W&B: plain str, float (NaN for a missing value), int
+            if isinstance(v, (str, np.str_)):
+                return str(v)
+            if v is None:
+                return float("nan")
+            if isinstance(v, (bool, np.bool_)):
+                return str(bool(v))
+            if isinstance(v, (int, np.integer)):
+                return int(v)
+            return float(v)
+
         for k, (cols, rows) in (tables or {}).items():
-            log[k] = wandb.Table(columns=cols, data=rows)
+            log[k] = wandb.Table(columns=cols, data=[[cell(v) for v in r] for r in rows])
         run.log(log)
         run.finish()
         print(f"[wandb] {name} logged (mode {os.environ.get('WANDB_MODE')})", flush=True)
