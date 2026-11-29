@@ -1417,7 +1417,7 @@ def test_mlp_head_initialised_from_a_linear_head_is_the_same_function():
 
 
 def test_dbl3_flat8_backbones_train_every_stage_and_reload(cfg):
-    # dbl3 (2026-11-29): flat8 backbones for K1 (Euclid, 4 levels, Dense 128 before the head), A, B (Rubin flat8,
+    # dbl3 (2026-11-29): flat backbones for K1 (Euclid flat15: 3 levels + dilated, Dense 128 before the head), A, B (Rubin flat8,
     # Dense 128), C1 (both branches, Dense 128); C2 and C3 inherit C1's / C2's architecture (recorded in their
     # run.json). Every stage trains with its frozen parts, reloads, and the Rubin-only samplers run.
     from dp2_cutouts.deblend import infer, train
@@ -1439,13 +1439,16 @@ def test_dbl3_flat8_backbones_train_every_stage_and_reload(cfg):
             assert json.loads((rd / "frozen_check.json").read_text())["unchanged"], stage
     # architectures, read back from run.json
     k1 = train.load_k1_encoder(c3, train.run_dir(c3, "k1"), d)
-    assert isinstance(k1.embed, FlatEmbedder) and len(k1.embed.blocks) == 4 and k1.embed.dil is None
+    e_side = -(-(-(-(-(-N_E // 2)) // 2)) // 2)                    # 3 stride-2 levels (ceil)
+    assert isinstance(k1.embed, FlatEmbedder) and len(k1.embed.blocks) == 3 and k1.embed.dil is not None
+    assert k1.embed.dense.kernel.shape[0] == e_side * e_side * 128
     assert k1.embed.dense.units == 128 and k1.head.dense.kernel.shape[0] == 128
     for st in ("c2", "c3"):
         assert train.encoder_of(train.run_dir(c3, st)) == "flat8", st
     s_c1 = json.loads((train.run_dir(c3, "c1") / "run.json").read_text())["settings"]
     je = train.load_joint_encoder(c3, train.run_dir(c3, "c1"), d, s_c1)
-    assert len(je.r_embed.blocks) == 3 and je.r_embed.dil is not None and len(je.e_embed.blocks) == 4
+    assert len(je.r_embed.blocks) == 3 and je.r_embed.dil is not None and len(je.e_embed.blocks) == 3
+    assert je.e_embed.dil is not None and je.e_embed.dense.kernel.shape[0] == e_side * e_side * 128
     s_c2 = json.loads((train.run_dir(c3, "c2") / "run.json").read_text())["settings"]
     br = train.load_c2_branches(c3, train.run_dir(c3, "c2"), d, s_c2)
     assert isinstance(br.r_embed, FlatEmbedder) and br.r_embed.dense.units == 128
@@ -1869,3 +1872,41 @@ def test_fact_amortised_compares_the_amortised_reconstructions(cfg, tmp_path):
     assert res["new"]["factorized"] and not res["ref"]["factorized"] and res["new"]["posterior_dim"] == dl + B_R
     assert (tmp_path / "fa" / "fact_amortised.json").exists()
     assert "ref/flux_bias_i" in res["groups"]["all"]
+
+
+def test_dbl3_cost_table_and_the_shared_c2_backbone(cfg):
+    # arch_cost.campaign (2026-11-29, definitive dbl3): the trainable / frozen parameters of the eight stages from
+    # count_params of their parts; C2Branches runs its shared Rubin backbone once and returns what the student and
+    # the teacher give separately.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend.models import C2Branches
+    d = int(cfg["deblend"]["latent_dim"])
+    path = Path(__file__).parents[1] / "scripts" / "inspect" / "arch_cost.py"
+    spec = importlib.util.spec_from_file_location("arch_cost", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["arch_cost"] = mod
+    try:
+        spec.loader.exec_module(mod)
+        res = mod.campaign(cfg, d1_train=1000, d2_train=100)
+    finally:
+        sys.modules.pop("arch_cost", None)
+    st, comp = res["stages"], res["components"]
+    assert set(st) == set(mod.DBL3_STAGES)
+    assert st["k2"]["frozen"] == comp["K1 encoder"]["params"] == st["A"]["frozen"] == st["B"]["frozen"]
+    assert st["k1"]["trainable"] == comp["K1 encoder"]["params"] + comp["VIS decoder"]["params"]
+    assert st["c2"]["frozen"] == comp["C1 encoder"]["params"] + comp["VIS decoder"]["params"]
+    assert st["rubin_vae"]["trainable"] == 0 and st["rubin_vae"]["gpu_hours"] == 0
+    assert all(st[k]["gpu_hours"] > 0 for k in ("k1", "k2", "A", "B", "c1", "c2", "c3"))
+    br = C2Branches(d, 16, (32,), "flat8")
+    rng = np.random.default_rng(0)
+    x = ops.convert_to_tensor(rng.normal(size=(3, N_R, N_R, B_R)).astype(np.float32))
+    e = ops.convert_to_tensor(rng.normal(size=(3, N_E, N_E, 2)).astype(np.float32))
+    c = ops.convert_to_tensor(rng.normal(size=(3, 18)).astype(np.float32))
+    (ms, ls), (mr, lr) = br(x, e, cond=c)
+    ms2, ls2 = br.student(x, cond=c)
+    mr2, lr2 = br.teacher(x, e, cond=c)
+    for a, b in ((ms, ms2), (ls, ls2), (mr, mr2), (lr, lr2)):
+        np.testing.assert_allclose(ops.convert_to_numpy(a), ops.convert_to_numpy(b), rtol=1e-6, atol=1e-6)

@@ -190,44 +190,86 @@ Decided after an external review of the campaign; no dataset or compact copy was
   - Evaluation: `rubin_model.RubinModel` gives one interface (38-D posterior, KL to the conditional prior) to `compare_rubin_vaes.py` and `flat8_limits.py latent`.
   - The dbl3 reference (`deblend.runs.rubin_vae`) is not changed; the run is selected with `--set`.
 
-### dbl3: flat8 backbones for the deblending models (2026-11-29)
+### dbl3: the definitive deblending campaign (2026-11-29)
 
-The flat8 principle, generalised to every model (Anna / GPT). Its benefit on Euclid and on blends is a motivated hypothesis, not a result.
+Decided by Anna:
+- **Rubin VAE:** `dbl2_rubin_vae_flat8_mlphead` is the reference and is not trained again.
+- **Dropped:** ivar input, extra encoder updates, amplitude / morphology factorisation (their runs are kept).
+- **Kept:** β = 1, latent 32, the decoders, the losses, the data and the recipes.
+- **Not used:** shape supervision, attention, PSF convolution, synthetic blends.
 
-**Backbones** (`layers.FLAT8`, `layers.make_embedder`, `deblend.<stage>.encoder: flat8`):
-- Rubin: 3 levels (32, 64, 128: 59 → 8), then a dilated 3×3 convolution (128 filters, dilation 2).
-- Euclid VIS: 4 levels (32, 64, 128, 128: 119 → 8), no dilated convolution; input = flux + validity.
-- Both: flatten 8 × 8 × 128 (8 192). No 1×1 convolution.
-- Where a compact embedding is needed: Dense 128 + PReLU, before the Rubin PSF.
+Approaches:
+- **A:** MC dropout + energy score.
+- **B:** CFM.
+- **C:** C1 → C2 → C3.
+
+**Backbones** (`layers.FLAT8`, `layers.make_embedder`, `deblend.<stage>.encoder: flat8` for both instruments):
+- **Rubin "flat8"** (59 × 59 × 6):
+  - ConvBlocks 32, 64, 128 (59 → 30 → 15 → 8);
+  - a dilated 3×3 convolution (128 filters, dilation 2);
+  - flatten 8 192.
+- **Euclid VIS "flat15"** (119 × 119 × 2, flux + validity):
+  - ConvBlocks 32, 64, 128 (119 → 60 → 30 → 15);
+  - the same dilated convolution;
+  - flatten 28 800.
+  - The aim is to keep the VIS resolution; the benefit is still to be shown. The first dbl3 Euclid definition (4 levels to 8 × 8) never trained.
+- **Both:**
+  - no 1×1 convolution, no other downsampling;
+  - Dense 128 + PReLU after the flatten;
+  - the 18 standardised Rubin PSF parameters after the Rubin embedding (146);
+  - no Euclid PSF conditioning.
 
 **Per model:**
 
 | Model | dbl3 architecture |
 |---|---|
-| K1 | Euclid flat8 → Dense 128 + PReLU (`embed_proj: 128`) → diagonal head; VIS decoder unchanged |
-| K2 | Unchanged; trained on the new K1 |
-| A | Rubin flat8 → Dense 128 + PReLU → dropout masks → PSF → Dense 32 |
-| B | Rubin flat8 → Dense 128 + PReLU → PSF (context 146) → the same velocity field |
-| C1 | Both backbones → Dense 128 + PReLU each (PSF after the Rubin one) → the same fusion, head and decoders |
-| C2 | C1's architecture (`train.inherit_encoder`, recorded in its `run.json`); embedders copied from C1 |
-| C3 | C2's architecture; context started from C2's Rubin backbone |
+| K1 | Euclid flat15 → Dense 128 + PReLU (`embed_proj: 128`) → diagonal head (Dense 64); VIS decoder unchanged; D1, from scratch |
+| K2 | K1 frozen, posterior draws; Rubin decoder (PSF-conditioned) trained alone; no Rubin encoder |
+| A | Rubin flat8 → Dense 128 + PReLU → dropout masks (0.1; 8 draws in training, 32 in validation) → PSF → Dense 32; energy score against one K1 draw; standardisation on train |
+| B | Rubin flat8 → Dense 128 + PReLU → PSF (context 146, computed once per blend) → velocity field (5 × Dense 128 SiLU, time 32, EMA 0.999, Heun 20 steps) |
+| C1 | Rubin flat8 + PSF (146) and Euclid flat15 (128) → fusion Dense 256 SiLU × 2 → diagonal head → both decoders, one draw; NLL_R + NLL_VIS + β KL |
+| C2 | C1's architecture (`train.inherit_encoder`); embedders copied from C1; full-covariance teacher and student (Dense 560, Cholesky); C1 frozen; the shared Rubin backbone runs once per pass for both heads |
+| C3 | C2's architecture; context started from C2's Rubin backbone, trained; CFM as B |
 
-Losses, β = 1, latent 32, data, recipes and budgets are unchanged.
+**The eight models** (`python scripts/inspect/arch_cost.py config/ml_jeanzay.yaml --campaign`, exact `count_params`):
 
-**Parameters / multiply-accumulates per galaxy, dbl2 → dbl3** (`scripts/inspect/arch_cost.py`):
+| Stage | Trainable | Frozen | MMACs / training example | GPUs | Epochs | Estimated wall h | GPU h |
+|---|---|---|---|---|---|---|---|
+| rubin_vae | 0 | 4 329 414 | (done) | – | – | – | 0 |
+| K1 | 10 128 033 | 0 | 1 154 | 4 | 20 | 3.8 | 15.1 |
+| K2 | 2 833 990 | 4 129 792 | 502 | 1 | 20 | 4.2 | 4.2 |
+| A | 1 489 568 | 4 129 792 | 353 | 1 | 60 | 1.1 | 1.1 |
+| B | 1 582 048 | 4 129 792 | 353 | 1 | 60 | 1.1 | 1.1 |
+| C1 | 14 591 271 | 0 | 1 455 | 4 | 20 | 4.8 | 19.1 |
+| C2 | 5 968 832 | 11 757 281 | 968 | 1 | 60 | 4.4 | 4.4 |
+| C3 | 1 582 048 | 11 727 872 | 429 | 1 | 60 | 1.2 | 1.2 |
 
-| Network | Parameters | MACs |
-|---|---|---|
-| K1 encoder | 2.25 M → 1.64 M | 347 M → 284 M |
-| A student, one draw | 1.33 M → 1.49 M | 94 M → 76 M |
-| B / C3 context | 1.32 M → 1.48 M | 94 M → 76 M |
-| C1 encoder | 3.19 M → 3.27 M | 440 M → 360 M |
-| C2 branches | 3.40 M → 3.48 M | 534 M → 436 M |
-| C2 student | 1.40 M → 1.57 M | 94 M → 76 M |
+How the cost is estimated:
+- **Formula:** time per example = (3 T + F + 2 P) / 1.2e12 MAC/s per V100, at autotuning level 0.
+  - T: trained parts. F: frozen parts. P: frozen parts the gradient crosses.
+- **Calibration:** dbl2_rubin_vae_flat8 and dbl2_c1.
+- **Checks:** C2, K2 and C3 agree with the 2026-11-27 bench within 10–20 %.
+- **K1:** dbl2 K1 ran about 2× faster than this model predicts, probably with autotuning level 3.
+- **Epoch sizes:** D1 train 936 704; D2 train ~70 000 plus as many D1 replay examples.
 
-Unchanged: the velocity field (97 k parameters, 0.1 M MACs per evaluation), the Rubin decoder (2.83 M, 225 M) and the VIS decoder (6.00 M, 877 M).
+Totals:
+- teachers (K1, K2, C1, C2): ~43 GPU h;
+- deblenders (A, B, C3): ~3.4 GPU h.
 
-**Clipping thresholds:** the gradient-clipping thresholds are the dbl2 pilot quantiles. With new backbones the gradient norms may differ; watch `clipped_frac` and `grad_norm_q*` (history, W&B) at the first epochs.
+Inference per galaxy:
+- **A:** 76 M MACs + 225 M per sample (K2 decoder).
+- **B and C3:** 76 M + 229 M per sample (40 field evaluations + the decoder).
+
+**Clipping thresholds:**
+- The values in the config are the dbl2 Q95s, measured on the conv architectures.
+- For each new architecture, an unclipped 300-update pilot comes first, on the GPUs of the real run (`--set deblend.run_suffix=_pilot --set deblend.<stage>.train.global_clipnorm=null`). `scripts/inspect/clip_thresholds.py` then gives the steady Q95.
+- K1 and C1 go first; K2, A, B, C2 and C3 get theirs once their dependencies are approved.
+
+**Order:**
+1. K1 and C1 only (pilots, then the runs).
+2. Their scientific evaluation.
+3. A decision on refining the teachers' posteriors.
+4. The rest.
 
 **Runs:** `dbl3_*` (the `dbl2_*` runs stay).
 
@@ -236,7 +278,7 @@ Unchanged: the velocity field (97 k parameters, 0.1 M MACs per evaluation), the 
 ## Data rules
 
 **Inputs.**
-- Every input is tanh(arcsinh(2.5 f / s_b)), with s_b computed on the D1 train split (`deblend-stats`).
+- Every input is arcsinh(2.5 f / s_b) (no tanh since 2026-11-28), with s_b computed on the D1 train split (`deblend-stats`).
 - The Euclid input has a second channel, the validity of each pixel. The K1 / C1 / C2 encoders are therefore
   mask-aware, and a masked neighbour is never taken for sky.
 

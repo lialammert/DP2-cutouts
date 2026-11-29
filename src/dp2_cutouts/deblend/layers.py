@@ -118,7 +118,7 @@ class FlatEmbedder(keras.Model):
     # 3x3 convolution with 128 filters, stride 1, dilation 2, padding same, PReLU; no 1x1 convolution, no dense
     # embedding: flatten (8 x 8 x 128 = 8 192 for the Rubin stamps), then the PSF scalars appended (cond).
     # Generalised to every deblending model (2026-11-29, campaign dbl3): dilated = 0 leaves the dilated convolution
-    # out (Euclid: four levels 32, 64, 128, 128, 119 -> 60 -> 30 -> 15 -> 8, flatten 8 192); proj > 0 adds a compact
+    # out; Euclid VIS (FLAT8["euclid"], "flat15"): 119 -> 60 -> 30 -> 15 + dilated, flatten 28 800; proj > 0 adds a compact
     # embedding Dense(proj) + PReLU after the flatten (students, C1 / C2 branches, K1), before the PSF; dropout as in
     # ConvEmbedder (applied to the embedding, before the PSF; mc_dropout keeps it at inference). The layers that are
     # not used are not created, so the flat8 Rubin VAE checkpoints (proj = 0) load unchanged.
@@ -159,9 +159,14 @@ class FlatEmbedder(keras.Model):
         return with_cond(h, cond)
 
 
-# flat8 backbones of the dbl3 campaign (2026-11-29): Rubin 59 -> 30 -> 15 -> 8 + dilated convolution; Euclid VIS
-# 119 -> 60 -> 30 -> 15 -> 8, no dilated convolution. Both end on an 8 x 8 x 128 map (8 192 values).
-FLAT8 = dict(rubin=dict(filters=(32, 64, 128), dilated=128), euclid=dict(filters=(32, 64, 128, 128), dilated=0))
+# Backbones of the dbl3 campaign (architecture key "flat8"; definitive version 2026-11-29, Anna):
+#   Rubin "flat8": 59 -> 30 -> 15 -> 8 (ConvBlocks 32, 64, 128), dilated 3x3 convolution (128, dilation 2),
+#   flatten 8 x 8 x 128 = 8 192;
+#   Euclid VIS "flat15": 119 -> 60 -> 30 -> 15 (ConvBlocks 32, 64, 128), the same dilated convolution, flatten
+#   15 x 15 x 128 = 28 800 (one level less than Rubin, to keep the spatial resolution of VIS; its benefit is to be
+#   shown). The first dbl3 Euclid definition (four levels to 8 x 8, no dilated convolution) never trained.
+# No 1x1 convolution, no other downsampling; the compact embedding Dense(proj) + PReLU follows the flatten.
+FLAT8 = dict(rubin=dict(filters=(32, 64, 128), dilated=128), euclid=dict(filters=(32, 64, 128), dilated=128))
 
 
 def make_embedder(arch, side, out_dim, proj=None, dropout=0.0, mc_dropout=False, name=None, conv_filters=None):

@@ -517,8 +517,8 @@ class RunBModel(Tracked):
 class JointEncoder(keras.Model):
     # (R, E) -> embeddings (the Rubin one with the PSF) -> fusion MLP -> diagonal Gaussian (C1's q_A).
     # res_hidden > 0: a LatentResBlock between the fusion and the head.
-    # arch "flat8" (dbl3): flat8 Rubin and Euclid backbones, each flatten 8 192 -> Dense(embed) + PReLU (the PSF
-    # after the Rubin one), then the same fusion and head.
+    # arch "flat8" (dbl3): Rubin flat8 (flatten 8 192) and Euclid flat15 (flatten 28 800) backbones, each ->
+    # Dense(embed) + PReLU (the PSF after the Rubin one: 146 + 128), then the same fusion and head.
     def __init__(self, d=32, embed=128, fusion=(256,), res_hidden=0, arch="conv", **kw):
         super().__init__(**kw)
         self.r_embed = make_embedder(arch, "rubin", int(embed), name="r_embed")
@@ -582,13 +582,18 @@ class C2Branches(keras.Model):
     def student(self, x_in, cond=None, training=False):
         return self.s_head(self.r_embed(x_in, cond=cond, training=training))
 
-    def teacher(self, x_in, e_in, cond=None, training=False):
-        h = ops.concatenate([self.r_embed(x_in, cond=cond, training=training),
-                             self.e_embed(e_in, training=training)], -1)
+    def teacher(self, x_in, e_in, cond=None, training=False, h_r=None):
+        # h_r: the shared Rubin embedding (with the PSF) when already computed.
+        if h_r is None:
+            h_r = self.r_embed(x_in, cond=cond, training=training)
+        h = ops.concatenate([h_r, self.e_embed(e_in, training=training)], -1)
         return self.r_head(ops.silu(self.fusion(h)))
 
     def call(self, x_in, e_in, cond=None, training=False):
-        return self.student(x_in, cond, training), self.teacher(x_in, e_in, cond, training)
+        # The shared Rubin backbone runs once for both heads (2026-11-29: it ran twice; same function, same
+        # gradients, one backbone pass fewer).
+        h_r = self.r_embed(x_in, cond=cond, training=training)
+        return self.s_head(h_r), self.teacher(x_in, e_in, cond, training, h_r=h_r)
 
 
 # lambda_D1 protocol of C2 (deblend.c2.lambda_d1 = auto, 2026-11-28), in training updates: lambda_D1 = 1 for `warm`
