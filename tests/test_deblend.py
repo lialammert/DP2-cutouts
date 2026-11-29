@@ -1301,3 +1301,73 @@ def test_true_psf_regauss_export_fetch_helpers_and_compare_with_gaussian_models(
         if k.endswith("true-gauss"):
             assert abs(v["m"]["value"]) < 1e-6 and abs(v["c"]["value"]) < 1e-6
     assert (tmp_path / "true_psf_regauss.png").stat().st_size > 0
+
+
+def test_flat8_limits_latent_probes_and_moments_on_the_tiny_vaes(cfg, tmp_path):
+    # scripts/inspect/flat8_limits.py (2026-11-29): on the tiny conv and flat8 Rubin VAEs, with "full" PSF models
+    # that are the catalogue Gaussians: the latent optimisation of both models (a few steps), the probes of flat8 from
+    # the original's extraction (and z of both), the moments / response-matrix analysis; outputs written.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    import pandas as pd
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.deblend.shapes import gaussian_psf_image
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(raw["deblend"].get("rubin_vae") or {}, encoder="flat8")
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_flat8"
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    for c in (cfg, cfg2):
+        if not (train.run_dir(c, "rubin_vae") / "DONE").exists():
+            train.train(c, "rubin_vae", max_steps=2)
+    mp = cfg.dataset_dir("d1") / "meta.parquet"
+    m = pd.read_parquet(mp)
+    if "x_tract" not in m:
+        m["x_tract"] = 1000.0 + 3.3 * np.arange(len(m))
+        m["y_tract"] = 2000.0 + 1.7 * np.arange(len(m))
+        m.to_parquet(mp)
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    try:
+        mods = {}
+        for name in ("true_psf_regauss", "encoder_probes", "flat8_limits"):
+            spec = importlib.util.spec_from_file_location(name, d / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        tp, ep, fl = mods["true_psf_regauss"], mods["encoder_probes"], mods["flat8_limits"]
+        psf_dir, pr_dir, out = tmp_path / "true_psf", tmp_path / "probes", tmp_path / "limits"
+        tp.export(cfg2, ref="t_rubin_vae", new="t_rubin_vae_flat8", n=12, min_snr=0.0, out=psf_dir)
+        inp = dict(np.load(psf_dir / "inputs.npz"))
+        K = np.stack([gaussian_psf_image(s, a, b, n=35) for s, a, b in zip(inp["sig_px"], inp["psf_e1"],
+                                                                            inp["psf_e2"])])
+        n = len(K)
+        np.savez_compressed(psf_dir / "psf_models_i.npz", object_id=inp["object_id"], x_tract=inp["x_tract"],
+                            y_tract=inp["y_tract"], kernel=K, kernel_shape=np.array([[35, 35]] * n), stellar=K,
+                            stellar_shape=np.array([[35, 35]] * n), stellar_x0=np.full(n, np.nan),
+                            stellar_y0=np.full(n, np.nan), ok=np.ones(n, bool), error=np.array([""] * n),
+                            ref_id=np.array(["x"] * n), meta=json.dumps(dict(test=True)))
+        tp.compare(cfg2, out=psf_dir, boot=20)
+        fl.latent(cfg2, ref="t_rubin_vae", new="t_rubin_vae_flat8", psf_dir=psf_dir, out=out, steps=3,
+                  eval_draws=3, min_steps=2)
+        lat, mom = fl.analyse(cfg2, psf_dir=psf_dir, out=out, boot=20)
+        ep.extract(cfg, pr_dir, run="t_rubin_vae", n_train=16, n_val=8, min_snr=0.0, draws=2, chunk=5)
+        ep.probe(cfg, pr_dir, ks=(8, 4), mlp_kw=dict(epochs=2, batch=8))
+        pres = fl.probes(cfg2, probes_dir=pr_dir, ref="t_rubin_vae", new="t_rubin_vae_flat8", out=out, ks=(8, 4),
+                         mlp_kw=dict(epochs=2, batch=8))
+    finally:
+        sys.path.remove(str(d))
+        for name in ("true_psf_regauss", "encoder_probes", "flat8_limits"):
+            sys.modules.pop(name, None)
+    L = np.load(out / "latent_opt.npz")
+    assert L["original_before_samples"].shape[1] == 3 and L["new_after_dmu"].shape == inp["img_obs"].shape
+    assert set(lat["groups"]) >= {"all"} and np.isfinite(lat["groups"]["all"]["new/gap_median"]["value"])
+    assert set(mom["overall"]["new"]["raw"]) >= {"m11", "m22", "m12", "m21", "c1", "c2", "m11-m22"}
+    assert len(mom["bins"]["R2"]) == 3 and np.isfinite(mom["overall"]["original"]["size_bias_T"]["value"])
+    assert {"z|k8", "dilated|k8", "down3|k8", "mu|k8"} <= set(pres["r2"]["new"]) and "z|k8" in pres["r2"]["original"]
+    for f in ("latent_gap.png", "moments_bias.png", "probes_flat8.png", "flat8_limits.json", "probes_flat8.json",
+              "flat8_limits_measurements.npz"):
+        assert (out / f).stat().st_size > 0
