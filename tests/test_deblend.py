@@ -1354,6 +1354,14 @@ def test_flat8_limits_latent_probes_and_moments_on_the_tiny_vaes(cfg, tmp_path):
         fl.latent(cfg2, ref="t_rubin_vae", new="t_rubin_vae_flat8", psf_dir=psf_dir, out=out, steps=3,
                   eval_draws=3, min_steps=2)
         lat, mom = fl.analyse(cfg2, psf_dir=psf_dir, out=out, boot=20)
+        ares = fl.approx_ivar(cfg2, out=out, psf_dir=psf_dir, boot=20)
+        assert ares['steps'] >= 1 and set(ares['groups']) >= {'all'}
+        assert (out / 'approx_ivar.json').exists() and (out / 'approx_ivar.png').stat().st_size > 0
+        w = np.ones((2, 31, 31, 2), np.float32)
+        w[0, :3] = 0
+        f = np.random.default_rng(0).normal(0, 2.0, w.shape).astype(np.float32)
+        wa, sig = fl.sky_ivar(f, w)
+        assert np.all(wa[0, :3] == 0) and np.allclose(sig, 2.0, rtol=0.25)
         ep.extract(cfg, pr_dir, run="t_rubin_vae", n_train=16, n_val=8, min_snr=0.0, draws=2, chunk=5)
         ep.probe(cfg, pr_dir, ks=(8, 4), mlp_kw=dict(epochs=2, batch=8))
         pres = fl.probes(cfg2, probes_dir=pr_dir, ref="t_rubin_vae", new="t_rubin_vae_flat8", out=out, ks=(8, 4),

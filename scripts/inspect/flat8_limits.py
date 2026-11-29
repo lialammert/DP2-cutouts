@@ -939,6 +939,258 @@ def analyse_tables(lat, mom):
     return t
 
 
+# ============================================================================= 5. approximate inverse variances
+SKY_RADIUS_FRAC = 0.62   # sky pixels: valid pixels beyond this fraction of the half-stamp (18 px on 59 px stamps)
+
+
+def sky_ivar(flux, w, r_min=None):
+    # Per galaxy and band, a constant inverse variance from the background alone: 1 / (1.4826 MAD)^2 of the valid
+    # pixels (w > 0) at r >= r_min px from the centre; on the valid pixels only (the masks kept: 0 elsewhere).
+    B, n, _, C = flux.shape
+    c = (n - 1) / 2.0
+    r_min = SKY_RADIUS_FRAC * c if r_min is None else float(r_min)
+    yy, xx = np.indices((n, n))
+    sky = np.hypot(xx - c, yy - c) >= r_min
+    out = np.zeros_like(w)
+    sig = np.full((B, C), np.nan)
+    for i in range(B):
+        for b in range(C):
+            v = flux[i, ..., b][sky & (w[i, ..., b] > 0)]
+            if len(v) >= 20:
+                s = 1.4826 * np.median(np.abs(v - np.median(v)))
+                if s > 0:
+                    sig[i, b] = s
+                    out[i, ..., b] = np.where(w[i, ..., b] > 0, 1.0 / s ** 2, 0.0)
+    return out.astype(np.float32), sig
+
+
+def approx_ivar(cfg, out=None, psf_dir=None, boot=3000, seed=0, max_gpu_s=240.0):
+    # Does the lack of inverse variances in the flat8 encoder explain part of its amortisation gap? (2026-11-29.) The
+    # latent optimisation of step 1 for flat8 (decoder frozen) repeated with an approximate likelihood: the per-band
+    # constant sky inverse variance (sky_ivar) instead of the true per-pixel one, everything else identical (start at
+    # flat8's encoder posterior, the same draws at every step, beta = 1, the same stopping rule); then evaluated with
+    # the TRUE inverse variances on the same 16 fixed draws, against the true-ivar optimum of step 1 (reused).
+    import jax
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend import data
+    from latent_refine_test import converged, load_rubin_vae
+    out = out_dir(cfg, out)
+    L = dict(np.load(out / "latent_opt.npz"))
+    meta = json.loads(str(L["meta"]))
+    tag = "new"                                   # flat8 in the step-1 file of the original / flat8 pair
+    run = meta[tag]
+    pd_ = true_psf_dir(cfg, psf_dir)
+    inp = dict(np.load(pd_ / "inputs.npz"))
+    P = load_true_psf(pd_, inp)
+    rows = np.asarray(L["rows"])
+    cols = list(dict.fromkeys(list(data.train_columns(cfg, "d1")) + ["snr_i"]))
+    x, _ = data.D1Batches(cfg, "val", len(rows), False, indices=rows, fields=("rubin",), meta_columns=cols)[0]
+    note(f"{len(rows)} galaxies read; decoder of {run} (frozen), start = its encoder posterior of step 1")
+    _, dec, sr = load_rubin_vae(cfg, run)
+    ib = list(cfg["rubin"]["bands"]).index("i")
+    flux_np, w_np = np.asarray(x["r_flux"]), np.asarray(x["r_w"])
+    wa_np, sig = sky_ivar(flux_np, w_np)
+    ok_gal = np.all(np.isfinite(sig), 1)
+    ratio = np.array([[np.median(w_np[i, ..., b][w_np[i, ..., b] > 0]) * sig[i, b] ** 2 if ok_gal[i] else np.nan
+                       for b in range(w_np.shape[-1])] for i in range(len(rows))])
+    c = None if x.get("r_psf") is None else jnp.asarray(x["r_psf"])
+    flux, w_true, w_appx = jnp.asarray(flux_np), jnp.asarray(w_np), jnp.asarray(wa_np)
+    scale = jnp.asarray(sr, jnp.float32)
+    mu0, lv0 = jnp.asarray(L[f"{tag}_mu0"]), jnp.asarray(L[f"{tag}_lv0"])
+    B, d = mu0.shape
+    key = jax.random.PRNGKey(int(meta["seed"]))
+    eps_eval = jax.random.normal(jax.random.fold_in(key, 1), (B, int(meta["eval_draws"]), d))
+
+    def decode(z):
+        K = z.shape[1]
+        cc = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
+        img = dec(z.reshape(B * K, d), cond=cc) * scale
+        return img.reshape(B, K, *img.shape[1:])
+
+    def terms(mu, lv, eps, w):
+        z = mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps
+        img = decode(z)
+        nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
+        kl = 0.5 * jnp.sum(jnp.exp(lv) + mu ** 2 - 1.0 - lv, axis=1)
+        return nll, kl, img[..., ib]
+
+    def loss(p, eps):
+        nll, kl, _ = terms(p[0], p[1], eps, w_appx)
+        return jnp.mean(nll + kl)
+
+    grad = jax.jit(jax.value_and_grad(loss))
+    ev = jax.jit(lambda mu, lv: terms(mu, lv, eps_eval, w_true))
+    dmu = jax.jit(lambda mu: decode(mu[:, None])[:, 0, ..., ib])
+    t0 = time.time()
+    p = [mu0, lv0]
+    m = [jnp.zeros_like(a) for a in p]
+    v = [jnp.zeros_like(a) for a in p]
+    lr, b1, b2, e_ = float(meta["lr"]), 0.9, 0.999, 1e-8
+    curve, done = [], False
+    for t in range(1, int(meta["steps"]) + 1):
+        e = jax.random.normal(jax.random.fold_in(key, 100 + t), (B, int(meta["draws"]), d))     # step 1's draws
+        val, g = grad(p, e)
+        curve.append(float(val))
+        for i in range(2):
+            m[i] = b1 * m[i] + (1 - b1) * g[i]
+            v[i] = b2 * v[i] + (1 - b2) * g[i] ** 2
+            p[i] = p[i] - lr * (m[i] / (1 - b1 ** t)) / (jnp.sqrt(v[i] / (1 - b2 ** t)) + e_)
+        if converged(curve, tol=1e-3, min_steps=50):
+            done = True
+            break
+        if time.time() - t0 > max_gpu_s - 20:
+            break
+    nll_a, kl_a, _ = (np.asarray(a) for a in ev(p[0], p[1]))
+    dmu_a = np.asarray(dmu(p[0])).astype(np.float32)
+    gpu_s = time.time() - t0
+    note(f"approximate-ivar optimisation: {len(curve)} steps, converged {done}, {gpu_s:.0f} s of GPU work")
+    valid = inp["valid"].astype(bool)
+    psfs = [P["kernel"][i] for i in range(B)]
+    eo = finite_e(np.array([regauss(inp["img_obs"][i], valid[i], psfs[i])[:2] for i in range(B)], float))
+    states = dict(encoder=(L[f"{tag}_before_dmu"], L[f"{tag}_before_nll"], L[f"{tag}_before_kl"], L[f"{tag}_lv0"]),
+                  true_ivar_opt=(L[f"{tag}_after_dmu"], L[f"{tag}_after_nll"], L[f"{tag}_after_kl"],
+                                 L[f"{tag}_lv1"]),
+                  approx_ivar_opt=(dmu_a, nll_a, kl_a, np.asarray(p[1])))
+    meas = {}
+    for st_, (im, nl, kl_, lv) in states.items():
+        e_ = finite_e(np.array([regauss(im[i], valid[i], psfs[i])[:2] for i in range(B)], float))
+        meas[st_] = dict(e=e_, elbo=-(np.asarray(nl) + np.asarray(kl_)), nll=np.asarray(nl), kl=np.asarray(kl_),
+                         post_var=np.exp(np.asarray(lv)).mean(1))
+    note("shapes of D(mu) measured (true PSF models)")
+    labels = group_labels(L["snr_i"])
+    rng = np.random.default_rng(seed)
+    res = dict(run=run, n=int(B), steps=len(curve), converged=done, gpu_s=round(gpu_s, 1), sky_radius_px=round(SKY_RADIUS_FRAC * (flux_np.shape[1] - 1) / 2.0, 2),
+               ivar_ratio_true_over_sky=dict(median=float(np.nanmedian(ratio)),
+                                             p16=float(np.nanpercentile(ratio, 16)),
+                                             p84=float(np.nanpercentile(ratio, 84)),
+                                             per_band_median=[float(np.nanmedian(ratio[:, b]))
+                                                              for b in range(ratio.shape[1])]),
+               galaxies_without_sky_estimate=int((~ok_gal).sum()), groups={})
+
+    def shape_stats(a, b_, ii, bi):
+        # m, c, R2_id, rho2 of b_ against a on rows ii, point and bootstrap (bi indexes ii).
+        def one(x, y):
+            xm, ym = x.mean(-1, keepdims=True), y.mean(-1, keepdims=True)
+            sxx = ((x - xm) ** 2).sum(-1)
+            syy = ((y - ym) ** 2).sum(-1)
+            sxy = ((x - xm) * (y - ym)).sum(-1)
+            s = sxy / sxx
+            return np.stack([s - 1, ym[..., 0] - s * xm[..., 0], 1 - ((y - x) ** 2).sum(-1) / sxx,
+                             sxy ** 2 / (sxx * syy)], -1)
+        return one(a[ii], b_[ii]), one(a[ii][bi], b_[ii][bi])
+
+    names = ("m", "c", "R2id", "rho2")
+    for g in list(dict.fromkeys(labels)) + ["all"]:
+        gi = np.flatnonzero(np.ones(B, bool) if g == "all" else labels == g)
+        idx = rng.integers(0, len(gi), (boot, len(gi)))
+        r = dict(n=int(len(gi)))
+        gap_t = meas["true_ivar_opt"]["elbo"][gi] - meas["encoder"]["elbo"][gi]
+        gap_a = meas["approx_ivar_opt"]["elbo"][gi] - meas["encoder"]["elbo"][gi]
+        r["gap_true_median"] = civ(np.median(gap_t), np.median(gap_t[idx], 1))
+        r["gap_approx_median"] = civ(np.median(gap_a), np.median(gap_a[idx], 1))
+        r["gap_fraction_lost_ratio_of_sums"] = civ(1 - gap_a.sum() / gap_t.sum(),
+                                                   1 - gap_a[idx].sum(1) / gap_t[idx].sum(1))
+        r["gap_fraction_lost_median_per_galaxy"] = float(np.nanmedian(1 - gap_a / np.where(gap_t > 0, gap_t, np.nan)))
+        de = meas["approx_ivar_opt"]["elbo"][gi] - meas["true_ivar_opt"]["elbo"][gi]
+        r["elbo_approx_minus_true_median"] = civ(np.median(de), np.median(de[idx], 1))
+        for st_ in states:
+            q = meas[st_]
+            s_ = dict(elbo=float(np.median(q["elbo"][gi])), nll=float(np.median(q["nll"][gi])),
+                      kl=float(np.median(q["kl"][gi])), post_var_median=float(np.median(q["post_var"][gi])))
+            r[st_] = s_
+        dv = np.log(meas["approx_ivar_opt"]["post_var"][gi]) - np.log(meas["true_ivar_opt"]["post_var"][gi])
+        r["log_post_var_approx_minus_true_median"] = civ(np.median(dv), np.median(dv[idx], 1))
+        for j, comp in enumerate(("e1", "e2")):
+            ok = np.isfinite(eo[gi, j])
+            for st_ in states:
+                ok &= np.isfinite(meas[st_]["e"][gi, j])
+            ii = gi[ok]
+            bi = rng.integers(0, len(ii), (boot, len(ii)))
+            pts = {}
+            for st_ in states:
+                pt, bt = shape_stats(eo[:, j], meas[st_]["e"][:, j], ii, bi)
+                pts[st_] = (pt, bt)
+                for k_, nm in enumerate(names):
+                    r[st_][f"{nm}_{comp}"] = civ(pt[k_], bt[:, k_])
+            for k_, nm in enumerate(names):
+                r[f"approx_minus_true_{nm}_{comp}"] = civ(pts["approx_ivar_opt"][0][k_] - pts["true_ivar_opt"][0][k_],
+                                                          pts["approx_ivar_opt"][1][:, k_]
+                                                          - pts["true_ivar_opt"][1][:, k_])
+        res["groups"][g] = r
+    (out / "approx_ivar.json").write_text(json.dumps(strip(res), indent=1))
+    np.savez_compressed(out / "approx_ivar.npz", rows=rows, w_sky_sigma=sig, mu=np.asarray(p[0]),
+                        log_var=np.asarray(p[1]), nll=nll_a, kl=kl_a, dmu=dmu_a, curve=np.asarray(curve),
+                        **{f"e_{k}": v_["e"] for k, v_ in meas.items()})
+    print_approx_ivar(res)
+    fig = plot_approx_ivar(res, meas, out / "approx_ivar.png")
+    to_wandb(f"approximate ivar: {run}", {"approx_ivar/figure": fig})
+    note(f"written to {out}")
+    return res
+
+
+def print_approx_ivar(res):
+    q = res["ivar_ratio_true_over_sky"]
+    print(f"\nApproximate inverse variance (sky MAD, constant per band) against the true one: {res['run']}, "
+          f"{res['n']} galaxies at S/N_i >= 100; {res['steps']} steps, converged {res['converged']}, "
+          f"{res['gpu_s']} s GPU; true / sky ivar median {q['median']:.3f} (16-84 %: {q['p16']:.3f}-{q['p84']:.3f}), "
+          f"per band {', '.join(f'{v:.3f}' for v in q['per_band_median'])}")
+    for g, r in res["groups"].items():
+        print(f"\n  S/N_i {g} (n = {r['n']}): gap true ivar {ci_str(r['gap_true_median'], '{:+.1f}')} nats, approximate "
+              f"ivar (evaluated with the true one) {ci_str(r['gap_approx_median'], '{:+.1f}')}; fraction of the gap "
+              f"lost {ci_str(r['gap_fraction_lost_ratio_of_sums'])} (median per galaxy "
+              f"{r['gap_fraction_lost_median_per_galaxy']:+.3f}); ELBO approx - true "
+              f"{ci_str(r['elbo_approx_minus_true_median'], '{:+.1f}')}; log posterior variance approx - true "
+              f"{ci_str(r['log_post_var_approx_minus_true_median'])}")
+        for st_ in ("encoder", "true_ivar_opt", "approx_ivar_opt"):
+            s = r[st_]
+            print(f"    {st_:16s} ELBO {s['elbo']:9.1f} NLL {s['nll']:9.1f} KL {s['kl']:6.1f} var {s['post_var_median']:.4f}"
+                  + "".join(f" | {comp}: m {ci_str(s.get(f'm_{comp}'))} c {ci_str(s.get(f'c_{comp}'), '{:+.4f}')} "
+                            f"R2id {s[f'R2id_{comp}']['value']:.3f} rho2 {s[f'rho2_{comp}']['value']:.3f}"
+                            for comp in ("e1", "e2") if f"m_{comp}" in s))
+        print("    approx - true: " + "  ".join(f"{k.replace('approx_minus_true_', '')} {ci_str(v, '{:+.4f}')}"
+                                                for k, v in r.items() if k.startswith("approx_minus_true_")))
+
+
+def plot_approx_ivar(res, meas, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    col = dict(encoder=NEW_COLOR, true_ivar_opt=INK, approx_ivar_opt="#00b894")
+    lab = dict(encoder="flat8 encoder", true_ivar_opt="optimised, true ivar", approx_ivar_opt="optimised, sky ivar")
+    fig, ax = plt.subplots(1, 3, figsize=(19, 5.8))
+    a = ax[0]
+    gt = meas["true_ivar_opt"]["elbo"] - meas["encoder"]["elbo"]
+    ga = meas["approx_ivar_opt"]["elbo"] - meas["encoder"]["elbo"]
+    lim = max(float(np.nanpercentile(gt, 99)), 1.0)
+    a.scatter(gt, ga, s=22, color=col["approx_ivar_opt"], edgecolor="white", lw=0.6)
+    a.plot([0, lim], [0, lim], color=INK, lw=0.8)
+    r = res["groups"]["all"]
+    style(a, f"ELBO gain over the encoder (true-ivar evaluation); lost "
+             f"{r['gap_fraction_lost_ratio_of_sums']['value']:.2f}", "true-ivar optimum (nats)", "sky-ivar optimum (nats)")
+    for a, nm in ((ax[1], "m"), (ax[2], "rho2")):
+        xt, xl, x = [], [], 0
+        for comp in ("e1", "e2"):
+            for j, st_ in enumerate(("encoder", "true_ivar_opt", "approx_ivar_opt")):
+                errbar(a, x + (j - 1) * 0.22, r[st_].get(f"{nm}_{comp}"), col[st_], "o",
+                       label=lab[st_] if comp == "e1" else None)
+            xt.append(x)
+            xl.append(comp)
+            x += 1
+        a.set_xticks(xt)
+        a.set_xticklabels(xl)
+        if nm == "m":
+            a.axhline(0, color=INK, lw=0.8)
+        a.legend(fontsize=8, frameon=False)
+        style(a, f"{nm} of D(μ), true PSF models (95 %)")
+    fig.suptitle(f"Approximate inverse variance in the latent optimisation — {res['run']}, {res['n']} galaxies at "
+                 "S/N_i ≥ 100", fontsize=12.5, color=INK, x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
 # ============================================================================= 4. the retrained inference network
 def head_eval(cfg, run=None, psf_dir=None, out=None, boot=3000, seed=0, speed_reps=20):
     import jax
@@ -1185,7 +1437,7 @@ def to_wandb(name, figs, tables=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("step", choices=("latent", "probes", "analyse", "head_eval"))
+    ap.add_argument("step", choices=("latent", "probes", "analyse", "head_eval", "approx_ivar"))
     ap.add_argument("--run", help="head_eval: the retrained run (default deblend.runs.rubin_vae)")
     ap.add_argument("--ref", default="dbl2_rubin_vae")
     ap.add_argument("--new", default="dbl2_rubin_vae_flat8")
@@ -1201,6 +1453,8 @@ def main():
         latent(cfg, a.ref, a.new, psf_dir=a.psf_dir, out=a.out, max_gpu_s=a.max_gpu_s)
     elif a.step == "probes":
         probes(cfg, a.probes_dir, a.ref, a.new, out=a.out)
+    elif a.step == "approx_ivar":
+        approx_ivar(cfg, out=a.out, psf_dir=a.psf_dir, boot=a.boot)
     elif a.step == "head_eval":
         head_eval(cfg, a.run, out=a.out, boot=a.boot)
     else:
