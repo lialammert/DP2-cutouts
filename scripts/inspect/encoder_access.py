@@ -1,0 +1,758 @@
+# encoder_access.py
+# Anna Preto
+# AstroDeep Project
+# What still limits the flat8 + MLP Rubin VAE encoder (dbl2_rubin_vae_flat8_mlphead, frozen)? (2026-11-29, before
+# K1 / C1.) Two tests, every layer of the encoder:
+#   input (normalised pixels), b{1,2,3}_pre (after the stride-1 convolution of level k, before its stride 2),
+#   b{1,2,3}_post (after the stride 2), dil_post (after the dilated convolution = the flatten, 8 192), head_pre /
+#   head_post (Dense 128 before / after PReLU), mu, logvar, mu_logvar.
+# Test A (accessibility of the morphology): probes predicting e1, e2 (REGAUSS, catalogue Gaussian PSF: the only
+#   reference that exists for the 2 000 + 500 galaxies of encoder_probes.py), HSM size, log flux, centroid x, y.
+#   Ridge in the dual (kernel) form on the full features (no PCA), the 18 PSF scalars as unpenalised covariates
+#   (every layer gets them), the penalty chosen by 5-fold CV on the train galaxies only; a one-hidden-layer MLP
+#   (encoder_probes.mlp) on the features (a fixed Gaussian random projection to 4 096 dimensions above that size, a
+#   distance-preserving map, not a truncation) + PSF. R^2 (against the identity) and rho^2 on the 500 val galaxies
+#   and on the 128 val galaxies at S/N_i >= 100 of the latent optimisation, where D(mu) and D(mu_opt) of the same
+#   model are measured with the same estimator (Gaussian PSF) against the same references; bootstrap on the 128.
+# Test B (accessibility of the optimal latent corrections): the latent optimisation of flat8_limits.py (decoder
+#   frozen, beta = 1, true ivar, mu and log sigma^2, same stopping rule) on 512 TRAIN galaxies (256 at S/N_i
+#   100-200, 256 at >= 200); per layer, ridge (and an MLP for three layers) predicting dmu = mu_opt - mu_enc and
+#   dlogvar = logvar_opt - logvar_enc from the layer + the amortised posterior (mu_enc, logvar_enc) + PSF
+#   (unpenalised covariates); baselines: no correction, the mean train correction, the covariates alone. Applied
+#   to the 128 val galaxies already optimised with this model (flat8_limits_ivar/latent_opt.npz, checked: the same
+#   run, the same encoder posteriors), decoded with the frozen decoder: paired fraction of the amortisation gap
+#   recovered, ELBO / NLL / KL on 16 common draws (independent of the optimisation draws; the stored values of
+#   the encoder and of the optimum are reproduced as a check), R^2 / rho^2 / m / c of e1, e2 (REGAUSS with the full
+#   PSF models), centroid and size errors, per S/N_i group with paired bootstrap.
+# Steps: extract (GPU: the 512 optimisations, the activations, their Gram matrices and projections; a few minutes
+#   of GPU work) -> encoder_access_extract.npz; probe (CPU: every probe, the decoding of the corrected latents, the
+#   shape measurements, figures, json, W&B).
+# A failed probe is not a proof that the information is absent (capacity, regularisation, 2 000 or 512 examples);
+# the optimised latents fit the observations, they are not an independent morphological truth.
+# Usage: python scripts/inspect/encoder_access.py config/ml_jeanzay.yaml extract   (GPU job)
+#        JAX_PLATFORMS=cpu python scripts/inspect/encoder_access.py config/ml_jeanzay.yaml probe
+
+import time
+
+T0 = time.time()
+
+import argparse  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import sys  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+RUN = "dbl2_rubin_vae_flat8_mlphead"
+LAYERS = ("input", "b1_pre", "b1_post", "b2_pre", "b2_post", "b3_pre", "b3_post", "dil_post", "head_pre",
+          "head_post", "mu", "logvar", "mu_logvar")
+SHAPES = dict(input="59x59x6", b1_pre="59x59x32", b1_post="30x30x32", b2_pre="30x30x64", b2_post="15x15x64",
+              b3_pre="15x15x128", b3_post="8x8x128", dil_post="8x8x128 (flatten)", head_pre="128", head_post="128",
+              mu="32", logvar="32", mu_logvar="64")
+MLP_B_LAYERS = ("b2_post", "dil_post", "head_post")
+PROJ_DIM = 4096
+TARGETS = ("e1_rg", "e2_rg", "sigma", "log_flux_i", "cx", "cy")
+GROUPS = ((100.0, 200.0), (200.0, 1e9))
+
+
+def note(msg):
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+    except ImportError:
+        rss = float("nan")
+    print(f"[{time.time() - T0:6.1f} s, peak {rss:5.1f} GB] {msg}", flush=True)
+
+
+def diag_dir(cfg, sub):
+    from dp2_cutouts.deblend import data
+    return data.deblend_dir(cfg) / "diagnostics" / sub
+
+
+# ============================================================================= layer-by-layer forward
+def forward(enc, h, cond):
+    # h: normalised input (B, n, n, 6) -> {layer: (B, D)} float32 (jax arrays), and (mu, logvar).
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend.layers import with_cond
+    emb, head = enc.embed, enc.head
+    if not hasattr(head, "d1") or getattr(emb, "dense", None) is not None or emb.dil is None:
+        raise RuntimeError("expected the flat8 + MLP-head Rubin encoder")
+    a = {"input": h}
+    x = h
+    for i, b in enumerate(emb.blocks):
+        p = b.a1(b.c1(x))
+        a[f"b{i + 1}_pre"] = p
+        x = b.a2(b.c2(p))
+        a[f"b{i + 1}_post"] = x
+    x = emb.dil_act(emb.dil(x))
+    a["dil_post"] = x
+    f = with_cond(emb.flat(x), cond)
+    d1 = head.d1(f)
+    a["head_pre"] = d1
+    hp = head.act(d1)
+    a["head_post"] = hp
+    pr = head.d2(hp)
+    d = head.d
+    mu, lv = pr[:, :d], jnp.clip(pr[:, d:], -12.0, 8.0)
+    a["mu"], a["logvar"], a["mu_logvar"] = mu, lv, jnp.concatenate([mu, lv], -1)
+    return {k: jnp.reshape(v, (v.shape[0], -1)).astype(jnp.float32) for k, v in a.items()}, (mu, lv)
+
+
+def gram_and_proj(enc, sets, key, proj_layers=None, chunk=64):
+    # sets: {name: (h, cond)} normalised inputs. For every layer: the Gram matrices between sets (all pairs with
+    # the first set, which is the probes' train set: {name: X_name X_train^T}) and, for MLP probes, the features
+    # (projected to PROJ_DIM when larger). Features stay on the GPU one layer at a time.
+    import jax
+    import jax.numpy as jnp
+    names = list(sets)
+    feats = {nm: {} for nm in names}
+    for nm, (h, cond) in sets.items():
+        for s in range(0, len(h), chunk):
+            a, _ = forward(enc, jnp.asarray(h[s:s + chunk]), None if cond is None else jnp.asarray(cond[s:s + chunk]))
+            for k, v in a.items():
+                feats[nm].setdefault(k, []).append(np.asarray(v, np.float32))
+    gram, proj, dims = {}, {}, {}
+    for li, layer in enumerate(LAYERS):
+        X = {nm: jnp.asarray(np.concatenate(feats[nm][layer])) for nm in names}
+        tr = X[names[0]]
+        dims[layer] = int(tr.shape[1])
+        gram[layer] = {nm: np.asarray(X[nm] @ tr.T, np.float64) for nm in names}
+        if proj_layers is None or layer in proj_layers:
+            D = tr.shape[1]
+            if D > PROJ_DIM:
+                R = jax.random.normal(jax.random.fold_in(key, li), (D, PROJ_DIM), jnp.float32) / np.sqrt(PROJ_DIM)
+                proj[layer] = {nm: np.asarray(X[nm] @ R, np.float32) for nm in names}
+            else:
+                proj[layer] = {nm: np.asarray(X[nm], np.float32) for nm in names}
+        for nm in names:
+            feats[nm][layer] = None
+        del X, tr
+    return gram, proj, dims
+
+
+# ============================================================================= latent optimisation (test B)
+def optimise(dec, sr, x, mu0, lv0, key, steps=500, lr=0.03, draws=2, min_steps=50, tol=1e-3, max_s=240.0):
+    # flat8_limits.latent's protocol, one model, one batch.
+    import jax
+    import jax.numpy as jnp
+
+    from latent_refine_test import converged
+    c = None if x.get("r_psf") is None else jnp.asarray(x["r_psf"])
+    flux, w = jnp.asarray(x["r_flux"]), jnp.asarray(x["r_w"])
+    scale = jnp.asarray(sr, jnp.float32)
+    B, d = mu0.shape
+
+    def loss(p, eps):
+        z = p[0][:, None] + jnp.exp(0.5 * p[1])[:, None] * eps
+        K = z.shape[1]
+        cc = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
+        img = (dec(z.reshape(B * K, d), cond=cc) * scale).reshape(B, K, *flux.shape[1:])
+        nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
+        kl = 0.5 * jnp.sum(jnp.exp(p[1]) + p[0] ** 2 - 1.0 - p[1], axis=1)
+        return jnp.mean(nll + kl)
+
+    grad = jax.jit(jax.value_and_grad(loss))
+    p = [jnp.asarray(mu0), jnp.asarray(lv0)]
+    m = [jnp.zeros_like(a) for a in p]
+    v = [jnp.zeros_like(a) for a in p]
+    b1, b2, e_ = 0.9, 0.999, 1e-8
+    curve, done, t0 = [], False, time.time()
+    for t in range(1, steps + 1):
+        e = jax.random.normal(jax.random.fold_in(key, 100 + t), (B, draws, d))
+        val, g = grad(p, e)
+        curve.append(float(val))
+        for i in range(2):
+            m[i] = b1 * m[i] + (1 - b1) * g[i]
+            v[i] = b2 * v[i] + (1 - b2) * g[i] ** 2
+            p[i] = p[i] - lr * (m[i] / (1 - b1 ** t)) / (jnp.sqrt(v[i] / (1 - b2 ** t)) + e_)
+        if converged(curve, tol=tol, min_steps=min_steps):
+            done = True
+            break
+        if time.time() - t0 > max_s:
+            break
+    return np.asarray(p[0]), np.asarray(p[1]), np.asarray(curve), done
+
+
+# ============================================================================= extract (GPU)
+def extract(cfg, probes_dir=None, n_per_group=256, seed=0, max_gpu_s=300.0, out=None, run=RUN,
+            lat_sub="flat8_limits_ivar", groups=GROUPS):
+    import jax
+    import jax.numpy as jnp
+    from keras import ops
+
+    from dp2_cutouts.deblend import data
+    from dp2_cutouts.deblend.layers import normalise_input
+    from latent_refine_test import load_rubin_vae, select_rows
+    out = Path(out or diag_dir(cfg, "encoder_access"))
+    out.mkdir(parents=True, exist_ok=True)
+    enc, dec, sr = load_rubin_vae(cfg, run)
+    note(f"{run} loaded (frozen)")
+    pdir = Path(probes_dir or os.path.join(os.environ.get("SCRATCH", "."), "encoder_probes"))
+    zA = {sp: dict(np.load(pdir / f"features_{sp}.npz")) for sp in ("train", "val")}
+    lat_dir = diag_dir(cfg, lat_sub)
+    L = dict(np.load(lat_dir / "latent_opt.npz"))
+    lmeta = json.loads(str(L["meta"]))
+    if lmeta["ref"] != run:
+        raise RuntimeError(f"{lat_dir}/latent_opt.npz optimised {lmeta['ref']}, not {run}")
+    rows128 = np.asarray(L["rows"])
+    cols = list(dict.fromkeys(list(data.train_columns(cfg, "d1")) + ["snr_i"]))
+    st = data.Store(cfg.dataset_dir("d1"), cols, shared=True)
+    keep, _ = data.d1_keep(cfg, st.meta)
+    meta = st.meta.copy()
+    meta["split"] = np.where(meta["split"] == "train", "val", "_")      # select_rows draws from "val": use train
+    rowsB, _ = select_rows(meta, keep, groups, int(n_per_group), seed + 11)
+    xB, _ = data.D1Batches(cfg, "train", len(rowsB), False, indices=rowsB, fields=("rubin",), meta_columns=cols)[0]
+    x128, _ = data.D1Batches(cfg, "val", len(rows128), False, indices=rows128, fields=("rubin",),
+                             meta_columns=cols)[0]
+    note(f"{len(rowsB)} train galaxies (test B) and the {len(rows128)} evaluation galaxies read")
+    t_gpu = time.time()
+    hB, h128 = (np.asarray(normalise_input(jnp.asarray(x["r_in"]))) for x in (xB, x128))
+    cB, c128 = (None if x.get("r_psf") is None else np.asarray(x["r_psf"]) for x in (xB, x128))
+    mu0B, lv0B = (np.asarray(ops.convert_to_numpy(a)) for a in enc(jnp.asarray(xB["r_in"]), cond=cB))
+    mu128, lv128 = (np.asarray(ops.convert_to_numpy(a)) for a in enc(jnp.asarray(x128["r_in"]), cond=c128))
+    dev128 = float(np.max(np.abs(mu128 - L["original_mu0"])))
+    # the layer-by-layer forward against the encoder
+    a, (mu_f, _) = forward(enc, jnp.asarray(h128[:32]), None if c128 is None else jnp.asarray(c128[:32]))
+    devf = float(np.max(np.abs(np.asarray(mu_f) - mu128[:32])))
+    if dev128 > 1e-3 or devf > 1e-3:
+        raise RuntimeError(f"posteriors differ: stored {dev128:.2e}, layer-by-layer {devf:.2e}")
+    note(f"encoder posteriors reproduced (stored 128: {dev128:.1e}; layer-by-layer forward: {devf:.1e})")
+    key = jax.random.PRNGKey(int(lmeta["seed"]) + 1000)
+    mu1B, lv1B, curve, done = optimise(dec, sr, xB, mu0B, lv0B, key, steps=int(lmeta["steps"]), lr=float(lmeta["lr"]),
+                                       draws=int(lmeta["draws"]), max_s=max_gpu_s - 90)
+    note(f"test B: {len(rowsB)} train posteriors optimised ({len(curve)} steps, converged {done})")
+    kA = jax.random.PRNGKey(seed + 3)
+    gA, pA, dims = gram_and_proj(enc, dict(train=(zA["train"]["act_input"].reshape(-1, *hB.shape[1:]),
+                                                  zA["train"]["psf"]),
+                                           val=(zA["val"]["act_input"].reshape(-1, *hB.shape[1:]), zA["val"]["psf"]),
+                                           eval=(h128, c128)), kA)
+    note("test A: Gram matrices and projections of every layer")
+    gB, pB, _ = gram_and_proj(enc, dict(train=(hB, cB), eval=(h128, c128)), jax.random.PRNGKey(seed + 5),
+                              proj_layers=MLP_B_LAYERS)
+    gpu_s = time.time() - t_gpu
+    note(f"test B: Gram matrices and projections; {gpu_s:.0f} s of GPU work in all")
+    if gpu_s > max_gpu_s * 1.5:
+        print(f"WARNING: GPU work {gpu_s:.0f} s above the planned {max_gpu_s:.0f} s")
+    arrays = dict(rowsB=rowsB, snrB=st.meta["snr_i"].to_numpy(float)[rowsB], mu0B=mu0B, lv0B=lv0B, mu1B=mu1B,
+                  lv1B=lv1B, curveB=curve, convergedB=np.asarray(done), psfB=cB if cB is not None else np.zeros(0),
+                  rows128=rows128, psf128=c128 if c128 is not None else np.zeros(0), mu0_128=mu128, lv0_128=lv128,
+                  flux128=np.asarray(x128["r_flux"], np.float32), w128=np.asarray(x128["r_w"], np.float32),
+                  dims=json.dumps(dims), meta=json.dumps(dict(run=run, latent=str(lat_dir), probes=str(pdir),
+                                                             gpu_s=round(gpu_s, 1), stored_mu_dev=dev128,
+                                                             forward_dev=devf, n_B=int(len(rowsB)))))
+    for layer in LAYERS:
+        for nm, g in gA[layer].items():
+            arrays[f"A_gram_{layer}_{nm}"] = g
+        for nm, p in pA[layer].items():
+            arrays[f"A_proj_{layer}_{nm}"] = p
+        for nm, g in gB[layer].items():
+            arrays[f"B_gram_{layer}_{nm}"] = g
+        for nm, p in pB.get(layer, {}).items():
+            arrays[f"B_proj_{layer}_{nm}"] = p
+    np.savez(out / "encoder_access_extract.npz", **arrays)
+    note(f"written {out / 'encoder_access_extract.npz'}")
+
+
+# ============================================================================= dual ridge with unpenalised covariates
+REL_LAMBDAS = (1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)
+
+
+def _resid(K, C):
+    # M K M with M = I - C (C^T C)^+ C^T, and the projector pieces.
+    G = np.linalg.pinv(C.T @ C)
+    P = C @ G @ C.T
+    M = np.eye(len(C)) - P
+    return M, G
+
+
+def ridge_fit_predict(K, C, Y, Ks, Cs, lam_rel):
+    # Ridge with unpenalised covariates C (intercept included by the caller), dual form. Y (n, t); Ks (m, n) the
+    # cross-Gram of the test rows with the train rows, Cs (m, q). lam_rel (t,) relative to trace(M K M) / n.
+    M, G = _resid(K, C)
+    Kr = M @ K @ M
+    sc = max(np.trace(Kr) / len(K), 1e-30)
+    w_, U = np.linalg.eigh((Kr + Kr.T) / 2)
+    w_ = np.clip(w_, 0, None)
+    beta0 = G @ C.T @ Y
+    Yr = M @ Y
+    Ksr = (Ks - Cs @ G @ C.T @ K) @ M
+    UtY = U.T @ Yr
+    out = np.empty((len(Ks), Y.shape[1]))
+    for j in range(Y.shape[1]):
+        alpha = U @ (UtY[:, j] / (w_ + lam_rel[j] * sc))
+        out[:, j] = Cs @ beta0[:, j] + Ksr @ alpha
+    return out
+
+
+def ridge_cv(K, C, Y, folds=5, seed=0, lams=REL_LAMBDAS):
+    # Per target, the relative penalty with the best mean CV R^2 on the train rows (rows with that target).
+    n, t = Y.shape
+    fold = np.random.default_rng(seed).permutation(n) % folds
+    score = np.zeros((len(lams), t))
+    for f in range(folds):
+        tr, te = fold != f, fold == f
+        for i, lam in enumerate(lams):
+            p = ridge_fit_predict(K[np.ix_(tr, tr)], C[tr], Y[tr], K[np.ix_(te, tr)], C[te], np.full(t, lam))
+            ss = ((Y[te] - Y[te].mean(0)) ** 2).sum(0)
+            score[i] += 1 - ((Y[te] - p) ** 2).sum(0) / np.where(ss > 0, ss, np.nan)
+    return np.asarray(lams)[np.nanargmax(np.nan_to_num(score, nan=-np.inf), 0)]
+
+
+def ridge_probe(K, C, Y, Ks_list, Cs_list, seed=0, min_rows=10):
+    # Targets with missing values (NaN) fitted on their own rows; returns predictions for every test set.
+    outs = [np.full((len(k), Y.shape[1]), np.nan) for k in Ks_list]
+    groups = {}
+    for j in range(Y.shape[1]):
+        groups.setdefault(tuple(np.isfinite(Y[:, j])), []).append(j)
+    for mask, cols in groups.items():
+        r = np.asarray(mask)
+        if r.sum() < min_rows:
+            continue
+        lam = ridge_cv(K[np.ix_(r, r)], C[r], Y[np.ix_(r, cols)], seed=seed)
+        for o, Ks, Cs in zip(outs, Ks_list, Cs_list):
+            o[:, cols] = ridge_fit_predict(K[np.ix_(r, r)], C[r], Y[np.ix_(r, cols)], Ks[:, r], Cs, lam)
+    return outs
+
+
+def with_intercept(*blocks):
+    n = len(blocks[0])
+    return np.concatenate([np.ones((n, 1))] + [np.asarray(b, float).reshape(n, -1) for b in blocks], 1)
+
+
+def mlp_probe(xtr, ytr, xte_list, seed=0, **kw):
+    import encoder_probes as ep
+    mu, sd = xtr.mean(0), xtr.std(0)
+    sd = np.where(sd > 0, sd, 1.0)
+    xs = [(a - mu) / sd for a in [xtr] + list(xte_list)]
+    p = ep.mlp(xs[0], ytr, np.concatenate(xs[1:]), seed=seed, **kw)
+    out, s = [], 0
+    for a in xte_list:
+        out.append(p[s:s + len(a)])
+        s += len(a)
+    return out
+
+
+# ============================================================================= metrics
+def r2_rho(y, p):
+    ok = np.isfinite(y) & np.isfinite(p)
+    y, p = y[ok], p[ok]
+    if len(y) < 5:
+        return np.nan, np.nan
+    ss = ((y - y.mean()) ** 2).sum()
+    return float(1 - ((p - y) ** 2).sum() / ss), float(np.corrcoef(y, p)[0, 1] ** 2)
+
+
+def boot_r2(y, p, idx):
+    # Paired bootstrap (idx (B, n) over the rows where both are finite) of R^2 and rho^2.
+    ok = np.isfinite(y) & np.isfinite(p)
+    y, p = y[ok], p[ok]
+    if len(y) < 5:
+        return np.full(len(idx), np.nan), np.full(len(idx), np.nan)
+    ii = idx[:, :len(y)] % len(y)
+    yb, pb = y[ii], p[ii]
+    ss = ((yb - yb.mean(1, keepdims=True)) ** 2).sum(1)
+    r2 = 1 - ((pb - yb) ** 2).sum(1) / ss
+    yc, pc = yb - yb.mean(1, keepdims=True), pb - pb.mean(1, keepdims=True)
+    rho2 = (yc * pc).sum(1) ** 2 / ((yc ** 2).sum(1) * (pc ** 2).sum(1))
+    return r2, rho2
+
+
+def civ(point, boots):
+    lo, hi = np.nanpercentile(boots, [2.5, 97.5])
+    return dict(value=float(point), ci=[float(lo), float(hi)])
+
+
+# ============================================================================= probe (CPU)
+def probe(cfg, out=None, boot=2000, seed=0, mlp_kw=None):
+    import encoder_probes as ep
+    import flat8_limits as fl
+    out = Path(out or diag_dir(cfg, "encoder_access"))
+    Z = dict(np.load(out / "encoder_access_extract.npz"))
+    meta = json.loads(str(Z["meta"]))
+    dims = json.loads(str(Z["dims"]))
+    zA = {sp: dict(np.load(Path(meta["probes"]) / f"features_{sp}.npz")) for sp in ("train", "val")}
+    L = dict(np.load(Path(meta["latent"]) / "latent_opt.npz"))
+    lmeta = json.loads(str(L["meta"]))
+    pd_ = fl.true_psf_dir(cfg)
+    inp = dict(np.load(pd_ / "inputs.npz"))
+    if not np.array_equal(inp["rows"], Z["rows128"]):
+        raise RuntimeError("the 128 galaxies of the extraction and of the true-PSF export differ")
+    P = fl.load_true_psf(pd_, inp)
+    rng = np.random.default_rng(seed)
+    res = dict(run=meta["run"], dims=dims, layers=list(LAYERS), shapes=SHAPES, meta=meta, A={}, B={})
+
+    # ---------------------------------------------------------------- test A
+    yA = {sp: ep.targets(cfg, zA[sp])[0] for sp in ("train", "val")}
+    valid = inp["valid"].astype(bool)
+    from dp2_cutouts.pairs import common
+    z128 = dict(flux=Z["flux128"], valid=Z["w128"] > 0, psf_sigma_i=inp["sig_px"] * common.RUBIN_SCALE,
+                psf_e1_i=inp["psf_e1"], psf_e2_i=inp["psf_e2"], g_mu=np.zeros((len(valid), 1)),
+                g_lv=np.zeros((len(valid), 1)))
+    y128 = ep.targets(cfg, z128)[0]
+    # D(mu), D(mu_opt) of the same model with the same estimator (Gaussian PSF) against the same references
+    from dp2_cutouts.deblend.shapes import gaussian_psf_image
+    gpsf = [gaussian_psf_image(s, a, b) for s, a, b in zip(inp["sig_px"], inp["psf_e1"], inp["psf_e2"])]
+    ref_gauss = {}
+    for st_, key in (("encoder", "original_before_dmu"), ("optimised", "original_after_dmu")):
+        im = L[key]
+        ref_gauss[st_] = fl.finite_e(np.array([fl.regauss(im[i], valid[i], gpsf[i])[:2] for i in range(len(im))]))
+    CA = {sp: with_intercept(zA[sp]["psf"]) for sp in ("train", "val")}
+    C128 = with_intercept(Z["psf128"]) if Z["psf128"].size else np.ones((len(valid), 1))
+    idx128 = rng.integers(0, 1 << 30, (boot, len(valid)))
+    preds = {}
+    for layer in LAYERS:
+        K = Z[f"A_gram_{layer}_train"]
+        pr = ridge_probe(K, CA["train"], yA["train"], [Z[f"A_gram_{layer}_val"], Z[f"A_gram_{layer}_eval"]],
+                         [CA["val"], C128], seed=seed)
+        xtr = np.concatenate([Z[f"A_proj_{layer}_train"], zA["train"]["psf"]], 1)
+        pm = mlp_probe(xtr, yA["train"], [np.concatenate([Z[f"A_proj_{layer}_val"], zA["val"]["psf"]], 1),
+                                          np.concatenate([Z[f"A_proj_{layer}_eval"], Z["psf128"]], 1)],
+                       seed=seed, **(mlp_kw or {}))
+        preds[layer] = dict(ridge=pr, mlp=pm)
+        row = {}
+        for pname, (pv, p128) in (("ridge", pr), ("mlp", pm)):
+            for j, tg in enumerate(TARGETS):
+                r2v, rhov = r2_rho(yA["val"][:, j], pv[:, j])
+                r2e, rhoe = r2_rho(y128[:, j], p128[:, j])
+                d = dict(val_R2id=r2v, val_rho2=rhov, eval_R2id=r2e, eval_rho2=rhoe)
+                if tg in ("e1_rg", "e2_rg"):
+                    br, bh = boot_r2(y128[:, j], p128[:, j], idx128)
+                    d["eval_R2id_ci"] = list(np.nanpercentile(br, [2.5, 97.5]))
+                    d["eval_rho2_ci"] = list(np.nanpercentile(bh, [2.5, 97.5]))
+                row[f"{pname}/{tg}"] = d
+        res["A"][layer] = row
+        note(f"test A: {layer} ({dims[layer]} dims) probed")
+    res["A_refs"] = {}
+    for st_, e in ref_gauss.items():
+        for j, comp in enumerate(("e1", "e2")):
+            r2v, rho = r2_rho(y128[:, j], e[:, j])
+            br, bh = boot_r2(y128[:, j], e[:, j], idx128)
+            res["A_refs"][f"{st_}/{comp}"] = dict(R2id=r2v, rho2=rho, R2id_ci=list(np.nanpercentile(br, [2.5, 97.5])),
+                                                  rho2_ci=list(np.nanpercentile(bh, [2.5, 97.5])))
+    res["A_reference_check"] = dict(
+        estimator="REGAUSS with the catalogue Gaussian PSF (encoder_probes.targets) for the probe targets and the "
+                  "128 references; the D(mu) shapes measured the same way",
+        e_obs_128_vs_export_max_abs=float(np.nanmax(np.abs(y128[:, :2] - fl.finite_e(inp["gauss_obs_e"])))))
+
+    # ---------------------------------------------------------------- test B
+    dmuB, dlvB = Z["mu1B"] - Z["mu0B"], Z["lv1B"] - Z["lv0B"]
+    YB = np.concatenate([dmuB, dlvB], 1)
+    d = dmuB.shape[1]
+    psfB = Z["psfB"] if Z["psfB"].size else np.zeros((len(YB), 0))
+    CB = with_intercept(Z["mu0B"], Z["lv0B"], psfB)
+    C128B = with_intercept(Z["mu0_128"], Z["lv0_128"], Z["psf128"] if Z["psf128"].size else np.zeros((len(valid), 0)))
+    corr = {"none": np.zeros((len(valid), 2 * d)), "mean": np.tile(YB.mean(0), (len(valid), 1))}
+    beta = np.linalg.lstsq(CB, YB, rcond=None)[0]
+    corr["posterior+PSF"] = C128B @ beta
+    for layer in LAYERS:
+        corr[f"ridge:{layer}"] = ridge_probe(Z[f"B_gram_{layer}_train"], CB, YB, [Z[f"B_gram_{layer}_eval"]],
+                                             [C128B], seed=seed)[0]
+    for layer in MLP_B_LAYERS:
+        xtr = np.concatenate([Z[f"B_proj_{layer}_train"], Z["mu0B"], Z["lv0B"], psfB], 1)
+        xte = np.concatenate([Z[f"B_proj_{layer}_eval"], Z["mu0_128"], Z["lv0_128"],
+                              Z["psf128"] if Z["psf128"].size else np.zeros((len(valid), 0))], 1)
+        corr[f"mlp:{layer}"] = mlp_probe(xtr, YB, [xte], seed=seed, **(mlp_kw or {}))[0]
+    true_d = np.concatenate([L["original_mu1"] - L["original_mu0"], L["original_lv1"] - L["original_lv0"]], 1)
+    note("test B: corrections predicted")
+    res["B"] = evaluate_corrections(cfg, Z, L, lmeta, inp, P, corr, true_d, d, boot, rng)
+    res["B_train"] = dict(n=int(len(YB)), converged=bool(Z["convergedB"]), steps=int(len(Z["curveB"])),
+                          dmu_rms=float(np.sqrt((dmuB ** 2).mean())), dlv_rms=float(np.sqrt((dlvB ** 2).mean())))
+    # direct accuracy of the predicted corrections against the optimised ones (R^2 over all dimensions)
+    for k, v in corr.items():
+        ss = ((true_d - true_d.mean(0)) ** 2).sum()
+        res["B"]["methods"][k]["correction_R2"] = float(1 - ((v - true_d) ** 2).sum() / ss)
+    (out / "encoder_access.json").write_text(json.dumps(clean(res), indent=1))
+    figs = {"A/figure": plot_A(res, out / "encoder_access_A.png"), "B/figure": plot_B(res, out / "encoder_access_B.png")}
+    print_tables(res)
+    fl.to_wandb(f"encoder access: {meta['run']}", figs, tables=tables(res))
+    note(f"written to {out}")
+    return res
+
+
+def evaluate_corrections(cfg, Z, L, lmeta, inp, P, corr, true_d, d, boot, rng):
+    # Decode every corrected posterior of the 128 galaxies with the frozen decoder, the same 16 draws as the stored
+    # evaluation of the latent optimisation (independent of its optimisation draws).
+    import jax
+    import jax.numpy as jnp
+
+    import flat8_limits as fl
+    from latent_refine_test import load_rubin_vae
+    _, dec, sr = load_rubin_vae(cfg, lmeta["ref"])
+    ib = list(cfg["rubin"]["bands"]).index("i")
+    flux, w = jnp.asarray(Z["flux128"]), jnp.asarray(Z["w128"])
+    c = jnp.asarray(Z["psf128"]) if Z["psf128"].size else None
+    scale = jnp.asarray(sr, jnp.float32)
+    mu0, lv0 = Z["mu0_128"], Z["lv0_128"]
+    B = len(mu0)
+    eps = jax.random.normal(jax.random.fold_in(jax.random.PRNGKey(int(lmeta["seed"])), 1),
+                            (B, int(lmeta["eval_draws"]), d))
+
+    def terms(mu, lv):
+        K = eps.shape[1]
+        z = mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps
+        cc = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
+        img = (dec(z.reshape(B * K, d), cond=cc) * scale).reshape(B, K, *flux.shape[1:])
+        nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
+        kl = 0.5 * jnp.sum(jnp.exp(lv) + mu ** 2 - 1.0 - lv, axis=1)
+        return nll, kl
+
+    tj = jax.jit(terms)
+    dj = jax.jit(lambda mu: dec(mu, cond=c)[..., ib] * scale[ib])
+    valid = inp["valid"].astype(bool)
+    psfs = [P["kernel"][i] for i in range(B)]
+    eo = fl.finite_e(np.array([fl.regauss(inp["img_obs"][i], valid[i], psfs[i])[:2] for i in range(B)]))
+    obs_m = fl.moments_table(inp["img_obs"], valid)
+    methods = dict(corr, optimised=true_d)
+    meas = {}
+    for k, dv in methods.items():
+        mu = jnp.asarray(mu0 + dv[:, :d], jnp.float32)
+        lv = jnp.asarray(np.clip(lv0 + dv[:, d:], -12.0, 8.0), jnp.float32)
+        nll, kl = (np.asarray(a) for a in tj(mu, lv))
+        im = np.asarray(dj(mu)).astype(np.float32)
+        e = fl.finite_e(np.array([fl.regauss(im[i], valid[i], psfs[i])[:2] for i in range(B)]))
+        mom = fl.moments_table(im, valid)
+        meas[k] = dict(elbo=-(nll + kl), nll=nll, kl=kl, e=e,
+                       centroid=np.hypot(mom["x"] - obs_m["x"], mom["y"] - obs_m["y"]),
+                       size=mom["sigma"] / obs_m["sigma"] - 1)
+    chk = dict(none=float(np.max(np.abs(meas["none"]["elbo"] + L["original_before_nll"] + L["original_before_kl"]))),
+               optimised=float(np.max(np.abs(meas["optimised"]["elbo"] + L["original_after_nll"]
+                                             + L["original_after_kl"]))))
+    note(f"corrected posteriors decoded ({len(methods)} methods); stored ELBO reproduced within {chk}")
+    snr = L["snr_i"]
+    labels = np.array([("100-200" if s < 200 else ">=200") for s in snr])
+    out = dict(check_stored_elbo=chk, methods={}, groups=["100-200", ">=200", "all"])
+    for k in methods:
+        out["methods"][k] = {}
+    for g in out["groups"]:
+        gi = np.flatnonzero(np.ones(B, bool) if g == "all" else labels == g)
+        idx = rng.integers(0, len(gi), (boot, len(gi)))
+        gap_opt = meas["optimised"]["elbo"][gi] - meas["none"]["elbo"][gi]
+        for k in methods:
+            q = meas[k]
+            gain = q["elbo"][gi] - meas["none"]["elbo"][gi]
+            r = dict(n=int(len(gi)), elbo=float(np.median(q["elbo"][gi])), nll=float(np.median(q["nll"][gi])),
+                     kl=float(np.median(q["kl"][gi])),
+                     gap_recovered=civ(gain.sum() / gap_opt.sum(), gain[idx].sum(1) / gap_opt[idx].sum(1)),
+                     elbo_gain_median=civ(np.median(gain), np.median(gain[idx], 1)),
+                     centroid_median_px=float(np.nanmedian(q["centroid"][gi])),
+                     size_bias_median=float(np.nanmedian(q["size"][gi])))
+            for j, comp in enumerate(("e1", "e2")):
+                ok = np.isfinite(eo[gi, j]) & np.isfinite(q["e"][gi, j]) & np.isfinite(meas["none"]["e"][gi, j])
+                ii = gi[ok]
+                if len(ii) < 5:
+                    nanc = dict(value=float("nan"), ci=[float("nan"), float("nan")])
+                    for nm in ("m", "c", "R2id", "rho2"):
+                        r[f"{nm}_{comp}"] = nanc
+                    continue
+                bi = rng.integers(0, len(ii), (boot, len(ii)))
+                x, y = eo[ii, j], q["e"][ii, j]
+                pt, bt = fl.mc_boot(x, y, bi)
+                r[f"m_{comp}"], r[f"c_{comp}"] = civ(pt[0], bt[:, 0]), civ(pt[1], bt[:, 1])
+                r2, rho = r2_rho(x, y)
+                br, bh = boot_r2(x, y, rng.integers(0, 1 << 30, (boot, len(x))))
+                r[f"R2id_{comp}"], r[f"rho2_{comp}"] = dict(value=r2, ci=list(np.nanpercentile(br, [2.5, 97.5]))), \
+                    dict(value=rho, ci=list(np.nanpercentile(bh, [2.5, 97.5])))
+            out["methods"][k][g] = r
+    return out
+
+
+def clean(v):
+    if isinstance(v, dict):
+        return {str(k): clean(u) for k, u in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [clean(u) for u in v]
+    if isinstance(v, (np.floating, float)):
+        return None if not np.isfinite(v) else float(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, np.ndarray):
+        return clean(v.tolist())
+    return v
+
+
+# ============================================================================= report
+def print_tables(res):
+    print(f"\nTest A: probes of {res['run']} (R^2 against the identity / rho^2), val = 500 val galaxies at S/N_i >= 80,"
+          " eval = the 128 at S/N_i >= 100; references REGAUSS with the Gaussian PSF")
+    print(f"{'layer':>10s} {'shape':>18s} {'dims':>7s} | {'e1 ridge val':>13s} {'e1 MLP val':>12s} {'e2 ridge val':>13s} "
+          f"{'e2 MLP val':>12s} | {'e1 ridge 128':>13s} {'e2 ridge 128':>13s} | {'cx':>5s} {'cy':>5s} {'sigma':>6s}")
+    for la in res["layers"]:
+        a = res["A"][la]
+
+        def f(k, s="val"):
+            d = a[k]
+            return f"{d[f'{s}_R2id']:+.2f}/{d[f'{s}_rho2']:.2f}"
+        print(f"{la:>10s} {res['shapes'][la]:>18s} {res['dims'][la]:7d} | {f('ridge/e1_rg'):>13s} {f('mlp/e1_rg'):>12s} "
+              f"{f('ridge/e2_rg'):>13s} {f('mlp/e2_rg'):>12s} | {f('ridge/e1_rg', 'eval'):>13s} "
+              f"{f('ridge/e2_rg', 'eval'):>13s} | {a['ridge/cx']['val_rho2']:5.2f} {a['ridge/cy']['val_rho2']:5.2f} "
+              f"{a['ridge/sigma']['val_rho2']:6.2f}")
+    for k, v in res["A_refs"].items():
+        print(f"  reference {k:14s} on the 128: R2id {v['R2id']:+.3f} [{v['R2id_ci'][0]:+.3f}, {v['R2id_ci'][1]:+.3f}],"
+              f" rho2 {v['rho2']:.3f} [{v['rho2_ci'][0]:.3f}, {v['rho2_ci'][1]:.3f}]")
+    print(f"  reference check: {res['A_reference_check']}")
+    b = res["B"]
+    print(f"\nTest B: predicted latent corrections applied to the 128 val galaxies (train: {res['B_train']}); stored "
+          f"ELBO reproduced within {b['check_stored_elbo']}")
+    for g in b["groups"]:
+        print(f"\n  S/N_i {g}")
+        print(f"  {'method':>18s} {'gap recovered':>24s} {'ELBO':>10s} {'R2id/rho2 e1':>14s} {'R2id/rho2 e2':>14s} "
+              f"{'m1':>7s} {'m2':>7s} {'c1':>8s} {'c2':>8s} {'cen px':>7s} {'size':>7s} {'corr R2':>8s}")
+        for k, mv in b["methods"].items():
+            r = mv[g]
+            gr = r["gap_recovered"]
+            print(f"  {k:>18s} {gr['value']:+.3f} [{gr['ci'][0]:+.3f}, {gr['ci'][1]:+.3f}] {r['elbo']:10.1f} "
+                  f"{r['R2id_e1']['value']:+.3f}/{r['rho2_e1']['value']:.3f} {r['R2id_e2']['value']:+.3f}/"
+                  f"{r['rho2_e2']['value']:.3f} {r['m_e1']['value']:+.3f} {r['m_e2']['value']:+.3f} "
+                  f"{r['c_e1']['value']:+.4f} {r['c_e2']['value']:+.4f} {r['centroid_median_px']:7.3f} "
+                  f"{r['size_bias_median']:+.3f} {mv.get('correction_R2', float('nan')):+8.3f}")
+
+
+def tables(res):
+    rows = []
+    for la in res["layers"]:
+        for k, d in res["A"][la].items():
+            rows.append([la, k, d["val_R2id"], d["val_rho2"], d["eval_R2id"], d["eval_rho2"]])
+    rowsB = []
+    for k, mv in res["B"]["methods"].items():
+        for g in res["B"]["groups"]:
+            r = mv[g]
+            rowsB.append([k, g, r["gap_recovered"]["value"], r["elbo"], r["R2id_e1"]["value"], r["rho2_e1"]["value"],
+                          r["R2id_e2"]["value"], r["rho2_e2"]["value"], r["m_e1"]["value"], r["m_e2"]["value"],
+                          r["c_e1"]["value"], r["c_e2"]["value"]])
+    return {"A/probes": (["layer", "probe/target", "val_R2id", "val_rho2", "eval128_R2id", "eval128_rho2"], rows),
+            "B/corrections": (["method", "snr", "gap_recovered", "elbo", "R2id_e1", "rho2_e1", "R2id_e2", "rho2_e2",
+                               "m1", "m2", "c1", "c2"], rowsB)}
+
+
+def plot_A(res, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    import flat8_limits as fl
+    fig, ax = plt.subplots(2, 3, figsize=(20, 10))
+    x = np.arange(len(res["layers"]))
+    lab = [f"{la}\n{res['shapes'][la]}" for la in res["layers"]]
+    for col, comp in enumerate(("e1", "e2")):
+        for row, (ds, what) in enumerate((("val", "rho2"), ("eval", "rho2"))):
+            a = ax[row, col]
+            for pname, color, ls in (("ridge", fl.ORIGINAL_COLOR, "-"), ("mlp", fl.NEW_COLOR, "--")):
+                for metric, mk, alpha in (("rho2", "o", 1.0), ("R2id", "s", 0.45)):
+                    y = [res["A"][la][f"{pname}/{comp}_rg"][f"{ds}_{metric}"] for la in res["layers"]]
+                    a.plot(x, y, ls=ls, marker=mk, color=color, alpha=alpha, lw=2, ms=6,
+                           label=f"{pname} {('ρ²' if metric == 'rho2' else 'R²_id')}")
+            if ds == "eval":
+                for st_, color in (("encoder", fl.INK), ("optimised", "#00b894")):
+                    v = res["A_refs"][f"{st_}/{comp}"]
+                    a.axhline(v["rho2"], color=color, lw=1.5, ls=":", label=f"D(μ) {st_} ρ²")
+                    a.axhspan(v["rho2_ci"][0], v["rho2_ci"][1], color=color, alpha=0.08)
+            a.set_xticks(x)
+            a.set_xticklabels(lab, fontsize=6.5, rotation=45, ha="right")
+            a.set_ylim(-0.1, 1.02)
+            a.legend(fontsize=7, frameon=False, ncol=2)
+            fl.style(a, f"{comp}: probes {'on the 500 val galaxies (S/N ≥ 80)' if ds == 'val' else 'on the 128 (S/N ≥ 100) with D(μ) references'}")
+    # before / after each stride 2 and the dilated convolution, rho2 of e1, e2 (ridge, val)
+    a = ax[0, 2]
+    pairs = (("input", "b1_pre"), ("b1_pre", "b1_post"), ("b2_pre", "b2_post"), ("b3_pre", "b3_post"),
+             ("b3_post", "dil_post"), ("dil_post", "head_pre"), ("head_pre", "head_post"), ("head_post", "mu_logvar"))
+    for k, comp in enumerate(("e1", "e2")):
+        before = [res["A"][p][f"ridge/{comp}_rg"]["val_rho2"] for p, _ in pairs]
+        after = [res["A"][q][f"ridge/{comp}_rg"]["val_rho2"] for _, q in pairs]
+        xs = np.arange(len(pairs)) + (k - 0.5) * 0.36
+        a.bar(xs - 0.08, before, width=0.16, color=fl.SOFT, label="before" if k == 0 else None)
+        a.bar(xs + 0.08, after, width=0.16, color=fl.ORIGINAL_COLOR if comp == "e1" else fl.NEW_COLOR,
+              label=f"after ({comp})")
+    a.set_xticks(np.arange(len(pairs)))
+    a.set_xticklabels([f"{p}→{q}" for p, q in pairs], fontsize=7, rotation=40, ha="right")
+    a.legend(fontsize=7, frameon=False)
+    fl.style(a, "ρ² of e1 (left) / e2 (right) before → after each operation (ridge, val)")
+    a = ax[1, 2]
+    for tg, color in (("cx", fl.INK), ("cy", fl.SOFT), ("sigma", fl.ORIGINAL_COLOR), ("log_flux_i", fl.NEW_COLOR)):
+        a.plot(x, [res["A"][la][f"ridge/{tg}"]["val_rho2"] for la in res["layers"]], marker="o", color=color, lw=2,
+               label=tg)
+    a.set_xticks(x)
+    a.set_xticklabels(res["layers"], fontsize=7, rotation=45, ha="right")
+    a.set_ylim(-0.1, 1.02)
+    a.legend(fontsize=8, frameon=False)
+    fl.style(a, "Other targets, ridge ρ² on val")
+    fig.suptitle(f"Test A — accessibility of the morphology in {res['run']} (frozen); ridge in the dual form on the "
+                 "full features + PSF, MLP on ≤ 4 096 features + PSF", fontsize=12.5, color=fl.INK, x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
+def plot_B(res, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    import flat8_limits as fl
+    b = res["B"]
+    meths = [m for m in b["methods"] if m not in ("optimised",)]
+    fig, ax = plt.subplots(2, 3, figsize=(21, 10))
+    x = np.arange(len(meths))
+    colors = [fl.SOFT if not m.startswith(("ridge", "mlp")) else (fl.NEW_COLOR if m.startswith("mlp")
+                                                                   else fl.ORIGINAL_COLOR) for m in meths]
+    for a, (g, title) in zip((ax[0, 0], ax[1, 0]), (("all", "all 128"), ("100-200", "S/N 100–200"))):
+        for i, m in enumerate(meths):
+            fl.errbar(a, i, b["methods"][m][g]["gap_recovered"], colors[i], "o")
+        if g == "100-200":
+            for i, m in enumerate(meths):
+                fl.errbar(a, i + 0.25, b["methods"][m][">=200"]["gap_recovered"], colors[i], "s", filled=False)
+        a.axhline(0, color=fl.INK, lw=0.8)
+        a.axhline(1, color="#00b894", lw=1.2, ls=":")
+        a.set_xticks(x)
+        a.set_xticklabels(meths, fontsize=7, rotation=50, ha="right")
+        fl.style(a, f"Fraction of the gap recovered, {title}" + (" (○ S/N 100–200, □ ≥ 200)" if g == "100-200" else ""))
+    for a, comp in ((ax[0, 1], "e1"), (ax[0, 2], "e2")):
+        for i, m in enumerate(meths):
+            fl.errbar(a, i, b["methods"][m]["all"][f"rho2_{comp}"], colors[i], "o")
+            fl.errbar(a, i + 0.25, b["methods"][m]["all"][f"R2id_{comp}"], colors[i], "s", filled=False)
+        v = b["methods"]["optimised"]["all"][f"rho2_{comp}"]
+        a.axhline(v["value"], color="#00b894", lw=1.2, ls=":", label="optimised ρ²")
+        a.set_xticks(x)
+        a.set_xticklabels(meths, fontsize=7, rotation=50, ha="right")
+        a.legend(fontsize=8, frameon=False)
+        fl.style(a, f"{comp} of the decoded corrected posterior: ρ² (●), R²_id (○), true PSF")
+    for a, nm in ((ax[1, 1], "m"), (ax[1, 2], "c")):
+        for i, m in enumerate(meths):
+            fl.errbar(a, i - 0.12, b["methods"][m]["all"][f"{nm}_e1"], colors[i], "o")
+            fl.errbar(a, i + 0.12, b["methods"][m]["all"][f"{nm}_e2"], colors[i], "s", filled=False)
+        a.axhline(b["methods"]["optimised"]["all"][f"{nm}_e2"]["value"], color="#00b894", lw=1.2, ls=":")
+        a.axhline(0, color=fl.INK, lw=0.8)
+        a.set_xticks(x)
+        a.set_xticklabels(meths, fontsize=7, rotation=50, ha="right")
+        fl.style(a, f"{nm}1 (●) and {nm}2 (○) after correction")
+    fig.suptitle(f"Test B — latent corrections predicted from each layer of {res['run']}, applied to 128 val galaxies "
+                 "(trained on 512 optimised train galaxies); 95 % paired bootstrap", fontsize=12.5, color=fl.INK,
+                 x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("config")
+    ap.add_argument("step", choices=("extract", "probe"))
+    ap.add_argument("--probes-dir")
+    ap.add_argument("--out")
+    ap.add_argument("--max-gpu-s", type=float, default=300.0)
+    a = ap.parse_args()
+    from dp2_cutouts.mlconfig import MLConfig
+    cfg = MLConfig.load(a.config, [])
+    if a.step == "extract":
+        extract(cfg, a.probes_dir, max_gpu_s=a.max_gpu_s, out=a.out)
+    else:
+        probe(cfg, a.out)
+
+
+if __name__ == "__main__":
+    main()

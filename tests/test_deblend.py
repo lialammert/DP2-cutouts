@@ -1572,3 +1572,90 @@ def test_ivar_channels_warm_start_from_a_flat8_mlp_run_with_the_same_function(cf
     assert "extra_updates" in head
     with pytest.raises(ValueError):
         train.expand_input_channels([np.zeros((3, 3, 6, 4))], [np.zeros((3, 3, 12, 5))])
+
+
+def test_encoder_access_extract_and_probe_on_the_tiny_vaes(cfg, tmp_path):
+    # scripts/inspect/encoder_access.py (2026-11-29) on a tiny flat8 + MLP Rubin VAE: the layer-by-layer forward
+    # reproduces the encoder, the Gram matrices and projections of every layer, the train latent optimisation,
+    # dual ridge probes with unpenalised covariates (checked against an explicit primal fit), the corrections
+    # decoded on the evaluation galaxies with the stored ELBO of the encoder and of the optimum reproduced.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    import pandas as pd
+
+    from dp2_cutouts.deblend import data, train
+    from dp2_cutouts.deblend.shapes import gaussian_psf_image
+    from dp2_cutouts.mlconfig import MLConfig
+    dl = int(cfg["deblend"]["latent_dim"])
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.1, encoder="flat8", head_hidden=4 * dl)
+    raw["deblend"]["runs"]["rubin_vae"] = "t_ea_mlp"
+    c2 = MLConfig(raw=raw, path=cfg.path)
+    if not (train.run_dir(c2, "rubin_vae") / "DONE").exists():
+        train.train(c2, "rubin_vae", max_steps=2)
+    if not (train.run_dir(cfg, "rubin_vae") / "DONE").exists():
+        train.train(cfg, "rubin_vae", max_steps=2)
+    mp = cfg.dataset_dir("d1") / "meta.parquet"
+    m = pd.read_parquet(mp)
+    if "x_tract" not in m:
+        m["x_tract"] = 1000.0 + 3.3 * np.arange(len(m))
+        m["y_tract"] = 2000.0 + 1.7 * np.arange(len(m))
+        m.to_parquet(mp)
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    try:
+        mods = {}
+        for name in ("true_psf_regauss", "encoder_probes", "flat8_limits", "encoder_access"):
+            spec = importlib.util.spec_from_file_location(name, d / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        tp, ep, fl, ea = (mods[k] for k in ("true_psf_regauss", "encoder_probes", "flat8_limits", "encoder_access"))
+        # dual ridge with unpenalised covariates = the primal solution
+        rng = np.random.default_rng(0)
+        X, Cv = rng.normal(size=(40, 7)), rng.normal(size=(40, 2))
+        Y = X @ rng.normal(size=(7, 2)) + Cv @ rng.normal(size=(2, 2)) + 0.1 * rng.normal(size=(40, 2))
+        C = ea.with_intercept(Cv)
+        Xt, Ct = rng.normal(size=(5, 7)), ea.with_intercept(rng.normal(size=(5, 2)))
+        lam = 0.3
+        pd_ = ea.ridge_fit_predict(X @ X.T, C, Y, Xt @ X.T, Ct, np.full(2, lam / (np.trace(
+            (np.eye(40) - C @ np.linalg.pinv(C.T @ C) @ C.T) @ X @ X.T @ (np.eye(40) - C @ np.linalg.pinv(C.T @ C) @ C.T))
+            / 40)))
+        A = np.concatenate([X, C], 1)
+        pen = np.diag([lam] * 7 + [0.0] * 3)
+        coef = np.linalg.solve(A.T @ A + pen, A.T @ Y)
+        assert np.allclose(pd_, np.concatenate([Xt, Ct], 1) @ coef, atol=1e-6)
+        psf_dir = data.deblend_dir(c2) / "diagnostics" / "true_psf"
+        pr_dir = tmp_path / "probes"
+        tp.export(c2, ref="t_ea_mlp", new="t_rubin_vae", n=12, min_snr=0.0, out=psf_dir)
+        inp = dict(np.load(psf_dir / "inputs.npz"))
+        K = np.stack([gaussian_psf_image(s, a, b, n=35) for s, a, b in zip(inp["sig_px"], inp["psf_e1"],
+                                                                            inp["psf_e2"])])
+        n = len(K)
+        np.savez_compressed(psf_dir / "psf_models_i.npz", object_id=inp["object_id"], x_tract=inp["x_tract"],
+                            y_tract=inp["y_tract"], kernel=K, kernel_shape=np.array([[35, 35]] * n), stellar=K,
+                            stellar_shape=np.array([[35, 35]] * n), stellar_x0=np.full(n, np.nan),
+                            stellar_y0=np.full(n, np.nan), ok=np.ones(n, bool), error=np.array([""] * n),
+                            ref_id=np.array(["x"] * n), meta=json.dumps(dict(test=True)))
+        fl.latent(c2, ref="t_ea_mlp", new="t_rubin_vae", psf_dir=psf_dir,
+                  out=data.deblend_dir(c2) / "diagnostics" / "flat8_limits_ivar", steps=3, eval_draws=3, min_steps=2)
+        ep.extract(cfg, pr_dir, run="t_rubin_vae", n_train=16, n_val=8, min_snr=0.0, draws=2, chunk=5)
+        out = tmp_path / "access"
+        ea.extract(c2, probes_dir=pr_dir, run="t_ea_mlp", n_per_group=6, groups=((0.0, 40.0), (40.0, 1e9)),
+                   out=out)
+        res = ea.probe(c2, out=out, boot=20, mlp_kw=dict(epochs=2, batch=8))
+    finally:
+        sys.path.remove(str(d))
+        for name in ("true_psf_regauss", "encoder_probes", "flat8_limits", "encoder_access"):
+            sys.modules.pop(name, None)
+    assert set(res["A"]) == set(ea.LAYERS) and res["dims"]["mu_logvar"] == 2 * dl
+    chk = res["B"]["check_stored_elbo"]
+    tol = 1e-6 * abs(res["B"]["methods"]["none"]["all"]["elbo"]) + 1e-3      # float32 rounding of the ELBO
+    assert chk["none"] < tol and chk["optimised"] < tol
+    assert {"none", "mean", "posterior+PSF", "ridge:dil_post", "mlp:head_post", "optimised"} <= set(res["B"]["methods"])
+    assert res["B"]["methods"]["none"]["all"]["gap_recovered"]["value"] == 0.0
+    assert abs(res["B"]["methods"]["optimised"]["all"]["gap_recovered"]["value"] - 1.0) < 1e-6
+    for f in ("encoder_access.json", "encoder_access_A.png", "encoder_access_B.png"):
+        assert (out / f).stat().st_size > 0
