@@ -275,6 +275,11 @@ Inference per galaxy:
 
 **Without a campaign:** `DEBLEND_RESUBMIT=1` + `DEBLEND_SBATCH_OPTS` in `deblend.slurm` resubmit a training only when it stopped on its time budget without DONE. The run folder checked includes the `--set` overrides of `DEBLEND_SET`.
 
+**After a chain of resubmissions:** `scripts/jeanzay/ml/after_done.slurm` is a 1-core watcher on `prepost`.
+- A Slurm `afterok` would fire after the first 2 h job of a chain, so it watches the runs' DONE files instead.
+- Every `AFTER_DONE_EVERY` minutes it checks that every run in `AFTER_DONE_RUNS` has its `DONE`, then runs `AFTER_DONE_SUBMIT` (e.g. the `check_vaes` evaluation).
+- It gives up without submitting anything when a run has no `DONE` and none of the `AFTER_DONE_JOBS` is left in the queue.
+
 ## Data rules
 
 **Inputs.**
