@@ -441,10 +441,11 @@ deblend:
                       epochs: 5, early_stopping_patience: 2}}
   # K1 dbl3: Euclid flat15 (encoder key flat8: 119 -> 60 -> 30 -> 15, dilated convolution, flatten 28 800) ->
   # Dense 128 + PReLU (embed_proj) -> diagonal head Dense 64; VIS decoder unchanged; from scratch on D1.
-  # (dbl2_k1: the conv encoder, ConvEmbedder 256.) global_clipnorm: to be replaced by the Q95 of the dbl3 pilot
-  # (300 unclipped updates, 4 V100, scripts/inspect/clip_thresholds.py); 6.68e4 was the conv encoder's.
+  # (dbl2_k1: the conv encoder, ConvEmbedder 256.) global_clipnorm: steady Q95 of the dbl3 pilot (2026-11-29, job
+  # 979877: 300 unclipped updates on 4 V100, scripts/inspect/clip_thresholds.py; 520 ms per update with compilation
+  # and validation); the conv encoder's was 6.68e4.
   k1: {beta: 1.0, kl_warmup_frac: 0.1, mask_augment_prob: 0.0, mask_pool_size: 5000, encoder: flat8, embed_proj: 128,
-       train: {gpus: 4, global_clipnorm: 6.68e+4}}           # dbl2: Q50 1.5e4, Q99 1.1e5; 1 360 ex/s on 4 V100
+       train: {gpus: 4, global_clipnorm: 5.96e+4}}           # pilot: Q50 1.5e4, Q99 9.4e4, max 1.5e5
   k2: {train: {gpus: 1, global_clipnorm: 3.76e+5}}           # Q50 5.3e4, Q99 1.9e6, measured at B = 128. 1 GPU
                                                              # (2026-11-28): 4 V100 on one node waited ~10 h behind
                                                              # the single-GPU jobs of the queue
@@ -461,9 +462,10 @@ deblend:
   # the same fusion (Dense 256 + SiLU x 2), diagonal head and decoders (one latent draw for both); from scratch on
   # D1; NLL_Rubin + NLL_VIS + beta KL, unweighted. C2 and C3 take the architecture of the run they start from
   # (train.inherit_encoder): C2 copies C1's embedders, C3 starts its context from C2's Rubin backbone.
-  # global_clipnorm: to be replaced by the Q95 of the dbl3 pilot (as K1); 7.5e5 was the conv encoders'.
+  # global_clipnorm: steady Q95 of the dbl3 pilot (job 979878, as K1; 636 ms per update with compilation and
+  # validation); the conv encoders' was 7.5e5.
   c1: {embed: 128, fusion: [256], beta: 1.0, kl_warmup_frac: 0.1, weight_r: 1.0, weight_e: 1.0, encoder: flat8,
-       train: {gpus: 4, global_clipnorm: 7.50e+5}}           # dbl2: Q50 1.3e5, Q99 9.4e5
+       train: {gpus: 4, global_clipnorm: 6.68e+5}}           # pilot: Q50 1.3e5, Q99 1.9e6, max 2.3e6
   # lambda_d1 auto: 1 for 500 updates, gradient norms measured over the next 200, ramp to their median ratio over
   # 200, then fixed (models.LAMBDA_PROTOCOL; <run>/lambda_d1.json); checkpoints counted from then on.
   c2: {embed: 128, fusion: [256], lambda_d1: auto,
