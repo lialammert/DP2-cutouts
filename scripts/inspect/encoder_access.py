@@ -1012,7 +1012,10 @@ def stiff_split(cfg, out=None, k=5, tag="enc", boot=2000, seed=0):
     from latent_refine_test import load_rubin_vae
     out = Path(out or diag_dir(cfg, "encoder_access"))
     Zg = dict(np.load(out / "latent_geometry.npz"))
-    Z = dict(np.load(out / "encoder_access_extract.npz"))
+    # only the few arrays used here (the extraction file holds ~1 GB of Gram matrices and projections; reading it
+    # whole got the process killed on the login node)
+    with np.load(out / "encoder_access_extract.npz") as zf:
+        Z = {key: zf[key] for key in ("meta", "flux128", "w128", "psf128")}
     meta = json.loads(str(Z["meta"]))
     L = dict(np.load(Path(meta["latent"]) / "latent_opt.npz"))
     lmeta = json.loads(str(L["meta"]))
@@ -1044,17 +1047,28 @@ def stiff_split(cfg, out=None, k=5, tag="enc", boot=2000, seed=0):
                             (n128, int(lmeta["eval_draws"]), d))[keep]
     K = eps.shape[1]
     lvj = jnp.asarray(lv0, jnp.float32)
+    chunk = 8                                    # galaxies per decoding call (x 16 draws: bounded CPU memory)
 
-    def terms(mu):
-        z = mu[:, None] + jnp.exp(0.5 * lvj)[:, None] * eps
-        cK = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
-        img = (dec(z.reshape(B * K, d), cond=cK) * scale).reshape(B, K, *flux.shape[1:])
-        nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
-        kl = 0.5 * jnp.sum(jnp.exp(lvj) + mu ** 2 - 1.0 - lvj, axis=1)
+    def terms_chunk(mu, lv, ep, fl_, w_, c_):
+        b = mu.shape[0]
+        z = mu[:, None] + jnp.exp(0.5 * lv)[:, None] * ep
+        cK = None if c_ is None else jnp.repeat(c_[:, None], K, 1).reshape(b * K, -1)
+        img = (dec(z.reshape(b * K, d), cond=cK) * scale).reshape(b, K, *fl_.shape[1:])
+        nll = 0.5 * jnp.sum(w_[:, None] * (fl_[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
+        kl = 0.5 * jnp.sum(jnp.exp(lv) + mu ** 2 - 1.0 - lv, axis=1)
         return nll, kl
 
-    tj = jax.jit(terms)
-    dj = jax.jit(lambda mu: dec(mu, cond=c)[..., ib] * scale[ib])
+    tjc = jax.jit(terms_chunk)
+    djc = jax.jit(lambda mu, c_: dec(mu, cond=c_)[..., ib] * scale[ib])
+
+    def tj(mu):
+        out_ = [tjc(mu[s:s + chunk], lvj[s:s + chunk], eps[s:s + chunk], flux[s:s + chunk], w[s:s + chunk],
+                    None if c is None else c[s:s + chunk]) for s in range(0, B, chunk)]
+        return np.concatenate([np.asarray(a) for a, _ in out_]), np.concatenate([np.asarray(b) for _, b in out_])
+
+    def dj(mu):
+        return np.concatenate([np.asarray(djc(mu[s:s + chunk], None if c is None else c[s:s + chunk]))
+                               for s in range(0, B, chunk)])
     t0 = time.time()
     meas = {}
     valid = inp["valid"][keep].astype(bool)
