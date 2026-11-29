@@ -797,6 +797,204 @@ def plot_alpha_scan(res, path):
     return path
 
 
+# ============================================================================= local geometry of the latent
+STEP_SCALES = (0.25, 0.5, 1.0, 2.0)
+
+
+def geometry(cfg, out=None, n_per_group=8, seed=2026):
+    # Is the latent badly conditioned where the encoder lands? (2026-11-29.) 16 of the 128 evaluation galaxies, 8 per
+    # S/N_i group, drawn at random (not on their results). G = J^T W J + I (Gauss-Newton of -ELBO in mu at z = mu: J
+    # the Jacobian of the decoded image in physical units w.r.t. mu, forward mode, W the true ivar on the valid
+    # pixels, I from the KL) at mu_enc and mu_opt: eigenvalues, condition number raw and after diagonal scaling,
+    # the error mu_enc - mu_opt on the eigenvectors (plain and G-weighted shares), and the quadratic model of the gap
+    # 0.5 e^T G e against the measured one. One step in mu at fixed logvar: along the ELBO gradient (step s x the
+    # exact quadratic line search g^T g / g^T G g) against the Gauss-Newton step s x G^-1 g, s in STEP_SCALES, on the
+    # stored evaluation draws. G is a local approximation of the curvature, not the Hessian of the ELBO.
+    import jax
+    import jax.numpy as jnp
+
+    import flat8_limits as fl
+    from latent_refine_test import load_rubin_vae
+    out = Path(out or diag_dir(cfg, "encoder_access"))
+    Z = dict(np.load(out / "encoder_access_extract.npz"))
+    meta = json.loads(str(Z["meta"]))
+    L = dict(np.load(Path(meta["latent"]) / "latent_opt.npz"))
+    lmeta = json.loads(str(L["meta"]))
+    snr = L["snr_i"]
+    rng = np.random.default_rng(seed)
+    pick = np.sort(np.concatenate([rng.choice(np.flatnonzero(m), min(n_per_group, int(m.sum())), replace=False)
+                                   for m in (snr < 200, snr >= 200) if m.sum()]))
+    _, dec, sr = load_rubin_vae(cfg, lmeta["ref"])
+    d = Z["mu0_128"].shape[1]
+    B = len(pick)
+    flux, w = jnp.asarray(Z["flux128"][pick]), jnp.asarray(Z["w128"][pick])
+    c = jnp.asarray(Z["psf128"][pick]) if Z["psf128"].size else None
+    scale = jnp.asarray(sr, jnp.float32)
+    mu0 = jnp.asarray(L["original_mu0"][pick])
+    lv0 = jnp.asarray(L["original_lv0"][pick])
+    mu1, lv1 = jnp.asarray(L["original_mu1"][pick]), jnp.asarray(L["original_lv1"][pick])
+    eps_all = jax.random.normal(jax.random.fold_in(jax.random.PRNGKey(int(lmeta["seed"])), 1),
+                                (len(snr), int(lmeta["eval_draws"]), d))
+    eps = eps_all[pick]
+    K = eps.shape[1]
+    t0 = time.time()
+
+    def image(m, ci):                               # one galaxy: mu (d,) -> decoded image (n, n, C), physical units
+        return dec(m[None], cond=None if ci is None else ci[None])[0] * scale
+
+    def gn(m, wi, ci):
+        J = jax.jacfwd(lambda q: image(q, ci))(m).reshape(-1, d)
+        return J.T @ (wi.reshape(-1)[:, None] * J) + jnp.eye(d)
+
+    Gf = jax.jit(jax.vmap(gn, in_axes=(0, 0, None if c is None else 0)))
+
+    def terms(mu, lv):
+        z = mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps
+        cK = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
+        img = (dec(z.reshape(B * K, d), cond=cK) * scale).reshape(B, K, *flux.shape[1:])
+        nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
+        kl = 0.5 * jnp.sum(jnp.exp(lv) + mu ** 2 - 1.0 - lv, axis=1)
+        return nll, kl
+
+    tj = jax.jit(terms)
+    elbo = lambda m, v: -np.asarray(sum(tj(m, v)))                                  # noqa: E731
+    gfun = jax.jit(jax.grad(lambda m: -jnp.sum(sum(terms(m, lv0)))))
+    G0, G1 = np.asarray(Gf(mu0, w, c), np.float64), np.asarray(Gf(mu1, w, c), np.float64)
+    g = np.asarray(gfun(mu0), np.float64)                                          # d ELBO / d mu at (mu0, lv0)
+    e0, e1 = elbo(mu0, lv0), elbo(mu1, lv1)
+    chk = float(np.max(np.abs(e0 + L["original_before_nll"][pick] + L["original_before_kl"][pick])))
+    gap = e1 - e0
+    err = np.asarray(mu0 - mu1, np.float64)
+    res = dict(run=lmeta["ref"], rows=pick.tolist(), snr=snr[pick].tolist(), n=int(B), stored_elbo_check=chk,
+               per_galaxy=[], step_scales=list(STEP_SCALES))
+    steps_grad, steps_gn = [], []
+    for i in range(B):
+        r = dict(snr=float(snr[pick[i]]), gap=float(gap[i]))
+        for tag, G in (("enc", G0[i]), ("opt", G1[i])):
+            lam, V = np.linalg.eigh(G)
+            lam, V = lam[::-1], V[:, ::-1]
+            dg = np.sqrt(np.diag(G))
+            lam_n = np.linalg.eigvalsh(G / np.outer(dg, dg))
+            proj = V.T @ err[i]
+            wsh = lam * proj ** 2
+            r[tag] = dict(eig=lam.tolist(), cond=float(lam[0] / lam[-1]), cond_diag_scaled=float(lam_n[-1] / lam_n[0]),
+                          err_share_plain=(proj ** 2 / max((proj ** 2).sum(), 1e-30)).tolist(),
+                          err_share_G=(wsh / max(wsh.sum(), 1e-30)).tolist(),
+                          quad_gap=float(0.5 * err[i] @ G @ err[i]))
+        p = np.linalg.solve(G0[i], g[i])
+        eta = float(g[i] @ g[i] / max(g[i] @ G0[i] @ g[i], 1e-30))
+        r["cos_grad_vs_opt"] = float(g[i] @ -err[i] / (np.linalg.norm(g[i]) * np.linalg.norm(err[i]) + 1e-30))
+        r["cos_gn_vs_opt"] = float(p @ -err[i] / (np.linalg.norm(p) * np.linalg.norm(err[i]) + 1e-30))
+        steps_grad.append([eta * s * g[i] for s in STEP_SCALES])
+        steps_gn.append([s * p for s in STEP_SCALES])
+        res["per_galaxy"].append(r)
+    for name, steps in (("gradient", steps_grad), ("gauss_newton", steps_gn)):
+        vals = []
+        for k in range(len(STEP_SCALES)):
+            m = mu0 + jnp.asarray(np.stack([st[k] for st in steps]), jnp.float32)
+            vals.append(elbo(m, lv0))
+        for i in range(B):
+            res["per_galaxy"][i][name] = [float((vals[k][i] - e0[i]) / gap[i]) for k in range(len(STEP_SCALES))]
+    note(f"geometry of {B} galaxies ({time.time() - t0:.0f} s); stored ELBO reproduced within {chk:.2e}")
+    # summaries per S/N group
+    lab = np.where(snr[pick] < 200, "100-200", ">=200")
+    res["summary"] = {}
+    for gname in ("100-200", ">=200", "all"):
+        ii = [i for i in range(B) if gname == "all" or lab[i] == gname]
+        if not ii:
+            continue
+        pg = [res["per_galaxy"][i] for i in ii]
+        s = dict(n=len(ii))
+        for tag in ("enc", "opt"):
+            s[f"cond_{tag}_median"] = float(np.median([p[tag]["cond"] for p in pg]))
+            s[f"cond_diag_scaled_{tag}_median"] = float(np.median([p[tag]["cond_diag_scaled"] for p in pg]))
+            sh = np.array([p[tag]["err_share_G"] for p in pg])
+            s[f"G_err_share_top1_{tag}_median"] = float(np.median(sh[:, 0]))
+            s[f"G_err_share_top3_{tag}_median"] = float(np.median(sh[:, :3].sum(1)))
+            s[f"G_err_share_top5_{tag}_median"] = float(np.median(sh[:, :5].sum(1)))
+            shp = np.array([p[tag]["err_share_plain"] for p in pg])
+            s[f"plain_err_share_top5_{tag}_median"] = float(np.median(shp[:, :5].sum(1)))
+            s[f"plain_err_share_bottom16_{tag}_median"] = float(np.median(shp[:, 16:].sum(1)))
+            s[f"quad_gap_over_gap_{tag}_median"] = float(np.median([p[tag]["quad_gap"] / p["gap"] for p in pg]))
+        s["cos_grad_vs_opt_median"] = float(np.median([p["cos_grad_vs_opt"] for p in pg]))
+        s["cos_gn_vs_opt_median"] = float(np.median([p["cos_gn_vs_opt"] for p in pg]))
+        for name in ("gradient", "gauss_newton"):
+            arr = np.array([p[name] for p in pg])
+            s[f"{name}_gap_recovered_median"] = np.median(arr, 0).tolist()
+            s[f"{name}_gap_recovered_min"] = arr.min(0).tolist()
+            s[f"{name}_gap_recovered_max"] = arr.max(0).tolist()
+        res["summary"][gname] = s
+    (out / "latent_geometry.json").write_text(json.dumps(clean(res), indent=1))
+    print_geometry(res)
+    fig = plot_geometry(res, out / "latent_geometry.png")
+    fl.to_wandb(f"latent geometry: {res['run']}", {"geometry/figure": fig})
+    note(f"written to {out}")
+    return res
+
+
+def print_geometry(res):
+    print(f"\nLocal geometry of the latent (Gauss-Newton G = J^T W J + I; a local approximation of the curvature): "
+          f"{res['run']}, {res['n']} galaxies (8 per S/N_i group, at random); stored ELBO check "
+          f"{res['stored_elbo_check']:.2e}")
+    for g, s in res["summary"].items():
+        print(f"\n  S/N_i {g} (n = {s['n']}), medians")
+        for tag, name in (("enc", "at mu_enc"), ("opt", "at mu_opt")):
+            print(f"    {name}: condition number {s[f'cond_{tag}_median']:.3g} (after diagonal scaling "
+                  f"{s[f'cond_diag_scaled_{tag}_median']:.3g}); share of the G-weighted error in the top 1 / 3 / 5 "
+                  f"eigendirections {s[f'G_err_share_top1_{tag}_median']:.2f} / {s[f'G_err_share_top3_{tag}_median']:.2f}"
+                  f" / {s[f'G_err_share_top5_{tag}_median']:.2f}; plain squared error in the top 5 "
+                  f"{s[f'plain_err_share_top5_{tag}_median']:.2f}, in the 16 flattest "
+                  f"{s[f'plain_err_share_bottom16_{tag}_median']:.2f}; quadratic model / measured gap "
+                  f"{s[f'quad_gap_over_gap_{tag}_median']:.2f}")
+        print(f"    cos(direction, mu_opt - mu_enc): gradient {s['cos_grad_vs_opt_median']:+.3f}, Gauss-Newton "
+              f"{s['cos_gn_vs_opt_median']:+.3f}")
+        for name in ("gradient", "gauss_newton"):
+            print(f"    one {name} step, gap recovered (median [min, max]) for s = "
+                  + ", ".join(f"{sc:g}: {m:+.3f} [{lo:+.2f}, {hi:+.2f}]" for sc, m, lo, hi in
+                              zip(res["step_scales"], s[f"{name}_gap_recovered_median"],
+                                  s[f"{name}_gap_recovered_min"], s[f"{name}_gap_recovered_max"])))
+
+
+def plot_geometry(res, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    import flat8_limits as fl
+    fig, ax = plt.subplots(1, 3, figsize=(20, 6))
+    a = ax[0]
+    for p in res["per_galaxy"]:
+        color = fl.ORIGINAL_COLOR if p["snr"] < 200 else fl.NEW_COLOR
+        a.semilogy(np.arange(1, 33), p["enc"]["eig"], color=color, lw=1.2, alpha=0.7)
+        a.semilogy(np.arange(1, 33), p["opt"]["eig"], color=color, lw=1.0, ls=":", alpha=0.7)
+    a.axhline(1, color=fl.INK, lw=0.8)
+    fl.style(a, "Eigenvalues of G (solid: μ_enc, dotted: μ_opt; blue S/N 100–200, orange ≥ 200)", "rank", "eigenvalue")
+    a = ax[1]
+    for p in res["per_galaxy"]:
+        color = fl.ORIGINAL_COLOR if p["snr"] < 200 else fl.NEW_COLOR
+        a.plot(np.arange(1, 33), np.cumsum(p["enc"]["err_share_G"]), color=color, lw=1.5, alpha=0.8)
+        a.plot(np.arange(1, 33), np.cumsum(p["enc"]["err_share_plain"]), color=color, lw=1.0, ls="--", alpha=0.6)
+    fl.style(a, "Cumulative share of μ_enc − μ_opt on the eigendirections (solid: G-weighted, dashed: plain)",
+             "eigendirections, stiffest first", "cumulative share")
+    a = ax[2]
+    s = res["summary"]["all"]
+    xs = np.asarray(res["step_scales"])
+    for name, color in (("gradient", fl.SOFT), ("gauss_newton", fl.ORIGINAL_COLOR)):
+        a.plot(xs, s[f"{name}_gap_recovered_median"], marker="o", color=color, lw=2, label=f"{name} (median)")
+        a.fill_between(xs, s[f"{name}_gap_recovered_min"], s[f"{name}_gap_recovered_max"], color=color, alpha=0.15)
+    a.axhline(0, color=fl.INK, lw=0.8)
+    a.axhline(1, color="#00b894", lw=1, ls=":")
+    a.set_xscale("log")
+    a.legend(fontsize=8, frameon=False)
+    fl.style(a, "One step in μ at fixed logvar: gap recovered (band: min–max)", "step scale s", "fraction of the gap")
+    fig.suptitle(f"Latent geometry of {res['run']} — {res['n']} galaxies; G = JᵀWJ + I (local approximation)",
+                 fontsize=12.5, color=fl.INK, x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
 def clean(v):
     if isinstance(v, dict):
         return {str(k): clean(u) for k, u in v.items()}
@@ -978,7 +1176,7 @@ def plot_B(res, path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("step", choices=("extract", "probe", "alpha_scan"))
+    ap.add_argument("step", choices=("extract", "probe", "alpha_scan", "geometry"))
     ap.add_argument("--probes-dir")
     ap.add_argument("--out")
     ap.add_argument("--max-gpu-s", type=float, default=300.0)
@@ -989,6 +1187,8 @@ def main():
         extract(cfg, a.probes_dir, max_gpu_s=a.max_gpu_s, out=a.out)
     elif a.step == "alpha_scan":
         alpha_scan(cfg, a.out)
+    elif a.step == "geometry":
+        geometry(cfg, a.out)
     else:
         probe(cfg, a.out)
 
