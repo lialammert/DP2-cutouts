@@ -1803,3 +1803,69 @@ def test_latent_optimisation_of_the_factorized_vae(cfg, tmp_path):
     L = np.load(tmp_path / "lat" / "latent_opt.npz")
     assert L["new_mu0"].shape[1] == dl + B_R and L["original_mu0"].shape[1] == dl
     assert np.all(L["original_kla_before"] == 0) and np.all(np.isfinite(L["new_kla_after"]))
+
+
+def test_fact_amortised_compares_the_amortised_reconstructions(cfg, tmp_path):
+    # fact_amortised.py: D(mu) of a factorised and a standard VAE on the true-PSF galaxies, shapes / flux / size.
+    import importlib.util
+
+    from dp2_cutouts.deblend.shapes import gaussian_psf_image
+    import sys
+    from pathlib import Path
+
+    import pandas as pd
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    dl = int(cfg["deblend"]["latent_dim"])
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.1, encoder="flat8", head_hidden=4 * dl)
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_mlp_src"
+    src_cfg = MLConfig(raw=raw, path=cfg.path)
+    if not (train.run_dir(src_cfg, "rubin_vae") / "DONE").exists():
+        train.train(src_cfg, "rubin_vae", max_steps=2)
+    raw2 = json.loads(json.dumps(raw))
+    raw2["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.0, encoder="flat8", head_hidden=4 * dl,
+                                        factorized=True, amp_bands=B_R, amp_init_batches=2,
+                                        init_from="t_rubin_vae_mlp_src", keep_start_if_best=True)
+    raw2["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_fact"
+    c2 = MLConfig(raw=raw2, path=cfg.path)
+    if not (train.run_dir(c2, "rubin_vae") / "DONE").exists():
+        train.train(c2, "rubin_vae", max_steps=3)
+    mp = cfg.dataset_dir("d1") / "meta.parquet"
+    m = pd.read_parquet(mp)
+    if "x_tract" not in m:
+        m["x_tract"] = 1000.0 + 3.3 * np.arange(len(m))
+        m["y_tract"] = 2000.0 + 1.7 * np.arange(len(m))
+        m.to_parquet(mp)
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    names = ("true_psf_regauss", "flat8_limits", "fact_amortised")
+    try:
+        mods = {}
+        for name in names:
+            spec = importlib.util.spec_from_file_location(name, d / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        psf_dir = tmp_path / "true_psf"
+        mods["true_psf_regauss"].export(c2, ref="t_rubin_vae_mlp_src", new="t_rubin_vae_mlp_src", n=8, min_snr=0.0,
+                                        out=psf_dir)
+        inp = dict(np.load(psf_dir / "inputs.npz"))
+        K = np.stack([gaussian_psf_image(s, a, b, n=35) for s, a, b in zip(inp["sig_px"], inp["psf_e1"],
+                                                                            inp["psf_e2"])])
+        n = len(K)
+        np.savez_compressed(psf_dir / "psf_models_i.npz", object_id=inp["object_id"], x_tract=inp["x_tract"],
+                            y_tract=inp["y_tract"], kernel=K, kernel_shape=np.array([[35, 35]] * n), stellar=K,
+                            stellar_shape=np.array([[35, 35]] * n), stellar_x0=np.full(n, np.nan),
+                            stellar_y0=np.full(n, np.nan), ok=np.ones(n, bool), error=np.array([""] * n),
+                            ref_id=np.array(["x"] * n), meta=json.dumps(dict(test=True)))
+        res = mods["fact_amortised"].run(c2, ref="t_rubin_vae_mlp_src", new="t_rubin_vae_fact", psf_dir=psf_dir,
+                                         out=tmp_path / "fa", boot=50)
+    finally:
+        sys.path.remove(str(d))
+        for name in names:
+            sys.modules.pop(name, None)
+    assert res["new"]["factorized"] and not res["ref"]["factorized"] and res["new"]["posterior_dim"] == dl + B_R
+    assert (tmp_path / "fa" / "fact_amortised.json").exists()
+    assert "ref/flux_bias_i" in res["groups"]["all"]
