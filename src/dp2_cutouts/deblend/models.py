@@ -39,7 +39,8 @@ from keras import layers, ops
 from . import cfm
 from .layers import (MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, FlatEmbedder, LatentResBlock,  # noqa: F401
                      MLPDiagGaussianHead, TriLGaussianHead, make_embedder, sample_diag, sample_tril, with_cond)
-from .likelihood import chi2_per_pixel, diag_to_tril, energy_score, gaussian_nll, kl_diag_std, kl_tril_tril
+from .likelihood import (chi2_per_pixel, diag_to_tril, energy_score, gaussian_nll, kl_diag_diag, kl_diag_std,
+                         kl_tril_tril)
 
 
 def _t(a):
@@ -251,6 +252,96 @@ class ImageVAE(Tracked):
         tv, ov = jax.lax.cond(do, lambda a, b: self._encoder_only_update(a, ntv, b, mv, x, y, sw),
                               lambda a, b: (list(a), list(b)), list(tv), list(ov))
         return super().train_step((tv, ntv, ov, mv), data)
+
+
+# ----------------------------------------------------------------------------- factorised amplitude / morphology
+class AmpHead(keras.Model):
+    # Shared encoder features -> (mu_a, log var_a) of the per-band log-amplitudes; one Dense (2 bands).
+    def __init__(self, bands, **kw):
+        super().__init__(**kw)
+        self.nb = int(bands)
+        self.dense = layers.Dense(2 * self.nb)
+
+    def call(self, h):
+        p = self.dense(h)
+        return p[:, :self.nb], ops.clip(p[:, self.nb:], -12.0, 8.0)
+
+
+class AmpPrior(keras.Model):
+    # Conditional prior p(a | z_m, PSF): concat(z_m, PSF) -> Dense 64 + PReLU -> Dense (2 bands): (mu_p, log var_p).
+    def __init__(self, bands, hidden=64, **kw):
+        super().__init__(**kw)
+        self.nb = int(bands)
+        self.d1 = layers.Dense(int(hidden))
+        self.act = layers.PReLU()
+        self.d2 = layers.Dense(2 * self.nb, kernel_initializer="zeros")
+
+    def call(self, z, cond=None):
+        p = self.d2(self.act(self.d1(with_cond(z, cond))))
+        return p[:, :self.nb], ops.clip(p[:, self.nb:], -12.0, 8.0)
+
+
+class FactorizedRubinVAE(Tracked):
+    # Hierarchical Rubin VAE with an amplitude / morphology factorised decoder (2026-11-29, after the latent-geometry
+    # diagnostics: the stiff latent directions that fix the shapes also move the per-band fluxes).
+    #   q(z_m | x, PSF): the flat8 + MLP-head encoder (32-D); q(a | x, PSF): AmpHead on the same features (6-D
+    #   log-amplitudes); p(z_m) = N(0, I); p(a | z_m, PSF) = AmpPrior.
+    #   T_b = decoder_b(z_m, PSF) in physical units (after the crop), S_b = T_b / sqrt(||T_b||^2 + (eps A_ref,b)^2),
+    #   D_b = A_ref,b exp(a_b) S_b; A_ref (per band, positive) fixed from the train split (train.build).
+    #   Loss: NLL(x | D) + KL(q(z_m) || N(0, I)) + KL(q(a) || p(a | z_m, PSF)), the last at the sampled z_m
+    #   (one draw in training; the fixed eps_z / eps_a in validation), beta = 1 throughout.
+    def __init__(self, n, bands, scale, a_ref, d=32, seed=0, head_hidden=128, prior_hidden=64, eps_rel=1e-6, **kw):
+        super().__init__(**kw)
+        self.side, self.k = "rubin", "r"
+        self.nb, self.d = int(bands), int(d)
+        self.encoder = ImageEncoder(d, arch="flat8", head_hidden=head_hidden, side="rubin", name="encoder")
+        self.amp_head = AmpHead(bands, name="amp_head")
+        self.amp_prior = AmpPrior(bands, prior_hidden, name="amp_prior")
+        self.decoder = ConvDecoder(n, bands, name="decoder")
+        self.scale = _t(scale)
+        self.a_ref = _t(a_ref)
+        self.eps_rel = float(eps_rel)
+        self.beta = 1.0
+        self.kl_warmup = 0
+        self.encoder_extra_every = 0
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "nll", "kl", "kl_m", "kl_a", "chi2", "active_dims", "amp_mu_mean",
+                             "amp_mu_std", "amp_logsig_mean", "prior_logsig_mean", "log_profile_norm"])
+
+    def encode(self, x_in, cond=None, training=False):
+        h = self.encoder.embed(x_in, cond=cond, training=training)
+        mu, lv = self.encoder.head(h)
+        mu_a, lv_a = self.amp_head(h)
+        return mu, lv, mu_a, lv_a, h
+
+    def profiles(self, z_m, cond=None):
+        T = self.decoder(z_m, cond=cond) * self.scale
+        nrm = ops.sqrt(ops.sum(T * T, axis=(1, 2)) + (self.eps_rel * self.a_ref) ** 2)
+        return T / nrm[:, None, None, :], nrm
+
+    def render(self, z_m, a, cond=None):
+        S, nrm = self.profiles(z_m, cond)
+        return S * (self.a_ref * ops.exp(a))[:, None, None, :], nrm
+
+    def call(self, x, training=False):
+        c = x.get("r_psf")
+        mu, lv, mu_a, lv_a, _ = self.encode(x["r_in"], c, training)
+        eps, eps_a = x.get("eps_z"), x.get("eps_a")
+        z = draw_diag(mu, lv, eps, self.seed_gen, training) if (training or eps is not None) else mu
+        a = draw_diag(mu_a, lv_a, eps_a, self.seed_gen, training) if (training or eps_a is not None) else mu_a
+        D, nrm = self.render(z, a, c)
+        mu_p, lv_p = self.amp_prior(z, cond=c)
+        return dict(mu=mu, log_var=lv, mu_a=mu_a, lv_a=lv_a, mu_p=mu_p, lv_p=lv_p, mean=D, log_norm=ops.log(nrm))
+
+    def loss_terms(self, x, out, training=False):
+        nll = ops.mean(gaussian_nll(x["r_flux"], out["mean"], x["r_w"]))
+        kl_m = ops.mean(kl_diag_std(out["mu"], out["log_var"]))
+        kl_a = ops.mean(kl_diag_diag(out["mu_a"], out["lv_a"], out["mu_p"], out["lv_p"]))
+        return dict(total_loss=nll + kl_m + kl_a, nll=nll, kl=kl_m + kl_a, kl_m=kl_m, kl_a=kl_a,
+                    chi2=ops.mean(chi2_per_pixel(x["r_flux"], out["mean"], x["r_w"])),
+                    active_dims=active_dims(out["mu"]), amp_mu_mean=ops.mean(out["mu_a"]),
+                    amp_mu_std=ops.mean(ops.std(out["mu_a"], axis=0)), amp_logsig_mean=0.5 * ops.mean(out["lv_a"]),
+                    prior_logsig_mean=0.5 * ops.mean(out["lv_p"]), log_profile_norm=ops.mean(out["log_norm"]))
 
 
 class K2Model(Tracked):

@@ -67,7 +67,9 @@ trap on_walltime USR1
 resubmit() {
     [[ "${DEBLEND_RESUBMIT:-}" == 1 && -z "${DEBLEND_CAMPAIGN:-}" && "${1:-}" == deblend-train ]] || return 0
     local stage="${2:-}" rd n="${DEBLEND_RESUBMIT_N:-1}"
-    rd="$(python -c 'import sys; from dp2_cutouts.mlconfig import MLConfig; from dp2_cutouts.deblend.campaign import run_dir; print(run_dir(MLConfig.load(sys.argv[1], []), sys.argv[2]))' "$DP2_ML_CONFIG" "$stage")" \
+    # (with the --set overrides of DEBLEND_SET: a run selected by --set deblend.runs.<stage>=... is the one checked)
+    # shellcheck disable=SC2086
+    rd="$(python -c 'import sys; from dp2_cutouts.mlconfig import MLConfig; from dp2_cutouts.deblend.campaign import run_dir; a = sys.argv[3:]; print(run_dir(MLConfig.load(sys.argv[1], [v for k, v in zip(a, a[1:]) if k == "--set"]), sys.argv[2]))' "$DP2_ML_CONFIG" "$stage" ${DEBLEND_SET:-})" \
         || { echo "[deblend] resubmission: run folder of $stage not found" >&2; return 0; }
     if [[ -f "$rd/DONE" ]]; then echo "[deblend] $stage finished (DONE): no resubmission" >&2; return 0; fi
     if (( n >= ${DEBLEND_RESUBMIT_MAX:-8} )); then echo "[deblend] $stage: $n submissions, giving up" >&2; return 0; fi

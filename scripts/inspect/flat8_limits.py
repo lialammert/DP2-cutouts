@@ -126,7 +126,8 @@ def latent(cfg, ref="dbl2_rubin_vae", new="dbl2_rubin_vae_flat8", psf_dir=None, 
     from keras import ops
 
     from dp2_cutouts.deblend import data
-    from latent_refine_test import converged, load_rubin_vae
+    from dp2_cutouts.deblend.rubin_model import load_rubin_model
+    from latent_refine_test import converged
     out = out_dir(cfg, out)
     set_labels(ref, new)
     inp = np.load(true_psf_dir(cfg, psf_dir) / "inputs.npz")
@@ -145,28 +146,28 @@ def latent(cfg, ref="dbl2_rubin_vae", new="dbl2_rubin_vae_flat8", psf_dir=None, 
     saved = dict(rows=rows, snr_i=st.meta["snr_i"].to_numpy(float)[rows])
     gpu = 0.0
     for tag, run_ in zip(TAGS, (ref, new)):
-        enc, dec, sr = load_rubin_vae(cfg, run_)
-        scale = jnp.asarray(sr, jnp.float32)
+        # rubin_model.RubinModel: the whole variational posterior (32-D, or 32 + 6 for the factorised VAE, whose
+        # amplitude KL is to its conditional prior at the drawn z_m)
+        rm = load_rubin_model(cfg, run_)
         t_start = time.time()
-        mu0, lv0 = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc(jnp.asarray(x["r_in"]), cond=c,
-                                                                         **enc_w(enc, w)))
+        mu0, lv0 = (jnp.asarray(ops.convert_to_numpy(a)) for a in rm.posterior(jnp.asarray(x["r_in"]), c, w))
         B, d = mu0.shape
 
-        def decode(z, dec=dec, scale=scale):
+        def decode(z, rm=rm):
             K = z.shape[1]
             cc = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
-            img = dec(z.reshape(B * K, d), cond=cc) * scale
+            img = rm.decode(z.reshape(B * K, d), cc)
             return img.reshape(B, K, *img.shape[1:])
 
-        def terms(mu, lv, eps, decode=decode):
+        def terms(mu, lv, eps, decode=decode, rm=rm):
             z = mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps
             img = decode(z)
             nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
-            kl = 0.5 * jnp.sum(jnp.exp(lv) + mu ** 2 - 1.0 - lv, axis=1)
-            return nll, kl, img[..., ib]
+            kl_m, kl_a = rm.kl_terms(mu, lv, z, c)
+            return nll, kl_m + kl_a, img[..., ib], kl_a
 
         def loss(p, eps, terms=terms):
-            nll, kl, _ = terms(p[0], p[1], eps)
+            nll, kl, _, _ = terms(p[0], p[1], eps)
             return jnp.mean(nll + kl)
 
         grad = jax.jit(jax.value_and_grad(loss))
@@ -175,7 +176,8 @@ def latent(cfg, ref="dbl2_rubin_vae", new="dbl2_rubin_vae_flat8", psf_dir=None, 
         eps_eval = jax.random.normal(jax.random.fold_in(key, 1), (B, eval_draws, d))   # as latent_refine_test
 
         def summary(mu, lv):
-            nll, kl, smp = (np.asarray(a) for a in ev(mu, lv, eps_eval))
+            nll, kl, smp, kla = (np.asarray(a) for a in ev(mu, lv, eps_eval))
+            saved[f"{tag}_kla_{'after' if mu is not mu0 else 'before'}"] = kla
             return nll, kl, smp.astype(np.float32), np.asarray(dmu(mu)).astype(np.float32)
 
         before = summary(mu0, lv0)

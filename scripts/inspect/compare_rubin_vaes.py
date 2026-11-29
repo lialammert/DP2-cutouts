@@ -109,15 +109,16 @@ def run(cfg, ref="dbl2_rubin_vae", new=None, n_per_bin=300, draws=16, seed=0, ch
     import jax.numpy as jnp
 
     from dp2_cutouts.deblend import data, evaluate, train
-    from latent_refine_test import load_rubin_vae
+    from dp2_cutouts.deblend.rubin_model import load_rubin_model
     new = new or train.run_name(cfg, "rubin_vae")
     edges = [float(e) for e in ((cfg["deblend"].get("eval") or {}).get("snr_bins") or evaluate.SNR_BINS)]
     models = {}
     for tag, run_ in (("original", ref), ("new", new)):
         rd = data.deblend_dir(cfg) / "runs" / run_
-        enc, dec, sr = load_rubin_vae(cfg, run_)
-        models[tag] = (enc, dec, run_, train.encoder_of(rd), sr)
-    note(f"Rubin VAEs loaded: original {ref} ({models['original'][3]}), new {new} ({models['new'][3]})")
+        rm = load_rubin_model(cfg, run_)
+        arch = train.encoder_of(rd) + (" factorised" if rm.factorized else "")
+        models[tag] = (rm, run_, arch)
+    note(f"Rubin VAEs loaded: original {ref} ({models['original'][2]}), new {new} ({models['new'][2]})")
     cols = list(dict.fromkeys(list(data.train_columns(cfg, "d1")) + ["snr_i", "psf_sigma_i", "psf_e1_i", "psf_e2_i"]))
     st = data.Store(cfg.dataset_dir("d1"), cols, shared=True)
     keep, _ = data.d1_keep(cfg, st.meta)
@@ -134,44 +135,47 @@ def run(cfg, ref="dbl2_rubin_vae", new=None, n_per_bin=300, draws=16, seed=0, ch
     mrows = st.meta.iloc[rows].reset_index(drop=True)
     note(f"{len(rows)} val galaxies read ({n_per_bin} per S/N_i bin at most)")
 
-    d = int(cfg["deblend"]["latent_dim"])
-    eps_all = np.asarray(jax.random.normal(jax.random.PRNGKey(seed), (len(rows), int(draws), d)))
-    res = dict(original=ref, new=new, n=int(len(rows)), draws=int(draws), cost={}, speed={}, bins={}, overall={})
+    res = dict(original=ref, new=new, n=int(len(rows)), draws=int(draws), cost={}, speed={}, bins={}, overall={},
+               params={})
     decoded, terms = {}, {}
     n_r, b_r, _ = train.sizes(cfg)
     nc = data.n_cond(cfg)
-    for tag, (enc, dec, run_, arch, sr) in models.items():
-        scale = jnp.asarray(sr, jnp.float32)
-        res["cost"][tag] = encoder_cost(enc, n_r, b_r, nc)
+    for tag, (rm, run_, arch) in models.items():
+        # rubin_model.RubinModel: the same code for a standard and a factorised VAE (its 6 log-amplitudes in the
+        # posterior, their KL to the conditional prior); the draws depend on the posterior's size (32 or 38)
+        enc_ = rm.fact.encoder if rm.factorized else rm.enc
+        res["cost"][tag] = encoder_cost(enc_, n_r, b_r, nc)
+        res["params"][tag] = rm.n_params()
+        eps_all = np.asarray(jax.random.normal(jax.random.PRNGKey(seed), (len(rows), int(draws), rm.d)))
 
-        def post(x_in, cond, w, enc=enc):
-            # w: the likelihood weights, read by an encoder with inverse-variance input channels
-            return enc(x_in, cond=cond, **({} if getattr(enc, "ivar_scale", None) is None else dict(w=w)))
+        def post(x_in, cond, w, rm=rm):
+            return rm.posterior(x_in, cond, w)
 
-        def dec_mu(mu, cond, dec=dec, scale=scale):
-            return dec(mu, cond=cond) * scale
+        def dec_mu(mu, cond, rm=rm):
+            return rm.decode(mu, cond)
 
-        def elbo_terms(mu, lv, eps, flux, w, cond, dec=dec, scale=scale):
+        def elbo_terms(mu, lv, eps, flux, w, cond, rm=rm):
             B, K, _ = eps.shape
-            z = (mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps).reshape(B * K, -1)
+            zz = mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps
             cc = None if cond is None else jnp.repeat(cond[:, None], K, 1).reshape(B * K, -1)
-            img = (dec(z, cond=cc) * scale).reshape(B, K, *flux.shape[1:])
+            img = rm.decode(zz.reshape(B * K, -1), cc).reshape(B, K, *flux.shape[1:])
             nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
-            kl = 0.5 * jnp.sum(jnp.exp(lv) + mu ** 2 - 1.0 - lv, axis=1)
-            return nll, kl
+            kl_m, kl_a = rm.kl_terms(mu, lv, zz, cond)
+            return nll, kl_m + kl_a, kl_a
 
         post_j, dec_j, terms_j = jax.jit(post), jax.jit(dec_mu), jax.jit(elbo_terms)
-        nll, kl, imgs = [], [], []
+        nll, kl, kla, imgs = [], [], [], []
         for s in range(0, len(rows), chunk):
             xi = jnp.asarray(x["r_in"][s:s + chunk])
             c = None if x.get("r_psf") is None else jnp.asarray(x["r_psf"][s:s + chunk])
             mu, lv = post_j(xi, c, jnp.asarray(x["r_w"][s:s + chunk]))
-            a, b = terms_j(mu, lv, jnp.asarray(eps_all[s:s + chunk]), jnp.asarray(x["r_flux"][s:s + chunk]),
-                           jnp.asarray(x["r_w"][s:s + chunk]), c)
+            a, b, ka = terms_j(mu, lv, jnp.asarray(eps_all[s:s + chunk]), jnp.asarray(x["r_flux"][s:s + chunk]),
+                               jnp.asarray(x["r_w"][s:s + chunk]), c)
             nll.append(np.asarray(a))
             kl.append(np.asarray(b))
+            kla.append(np.asarray(ka))
             imgs.append(np.asarray(dec_j(mu, c)))
-        terms[tag] = (np.concatenate(nll), np.concatenate(kl))
+        terms[tag] = (np.concatenate(nll), np.concatenate(kl), np.concatenate(kla))
         decoded[tag] = np.concatenate(imgs)
         # Inference speed: one compiled batch, timed over speed_reps repetitions.
         B = min(int(speed_batch), len(rows))
@@ -207,11 +211,15 @@ def run(cfg, ref="dbl2_rubin_vae", new=None, n_per_bin=300, draws=16, seed=0, ch
     def summary(sel):
         out = dict(n=int(sel.sum()))
         for tag in models:
-            nll, kl = terms[tag]
+            nll, kl, kla = terms[tag]
             m = meas[tag]
             r = dict(elbo_median=float(np.median(-(nll + kl)[sel])), elbo_mean=float(np.mean(-(nll + kl)[sel])),
                      nll_median=float(np.median(nll[sel])), kl_median=float(np.median(kl[sel])),
-                     chi2_median=float(np.median(chi2[tag][sel])))
+                     kl_amp_median=float(np.median(kla[sel])), chi2_median=float(np.median(chi2[tag][sel])))
+            for b in cfg["rubin"]["bands"]:                 # per-band aperture flux (2026-11-29)
+                fo_b, fm_b = obs[f"o_flux_{b}"].to_numpy(float), m[f"s_flux_{b}"].to_numpy(float)
+                ok_b = sel & (fo_b > 0)
+                r[f"flux_bias_{b}_median"] = float(np.median(fm_b[ok_b] / fo_b[ok_b] - 1)) if ok_b.any() else None
             for q in ("e1", "e2"):
                 sm = evaluate.shape_metrics(m[f"s_{q}_rg"].to_numpy(float)[sel], obs[f"o_{q}_rg"].to_numpy(float)[sel])
                 r[f"m_{q}"], r[f"c_{q}"], r[f"R2_{q}"], r[f"n_{q}"] = sm.get("m"), sm.get("c"), sm.get("R2"), sm["n"]
@@ -236,11 +244,12 @@ def run(cfg, ref="dbl2_rubin_vae", new=None, n_per_bin=300, draws=16, seed=0, ch
 
 
 ROWS = (("ELBO (median)", "elbo_median", "{:.1f}"), ("NLL (median)", "nll_median", "{:.1f}"),
-        ("KL (median)", "kl_median", "{:.1f}"), ("chi2/pixel (median)", "chi2_median", "{:.3f}"),
+        ("KL (median)", "kl_median", "{:.1f}"), ("  of which KL amplitudes", "kl_amp_median", "{:.1f}"), ("chi2/pixel (median)", "chi2_median", "{:.3f}"),
         ("m e1", "m_e1", "{:+.3f}"), ("m e2", "m_e2", "{:+.3f}"), ("c e1", "c_e1", "{:+.4f}"),
         ("c e2", "c_e2", "{:+.4f}"), ("R2 e1", "R2_e1", "{:.3f}"), ("R2 e2", "R2_e2", "{:.3f}"),
         ("rho2 e1", "rho2_e1", "{:.3f}"), ("rho2 e2", "rho2_e2", "{:.3f}"),
-        ("size bias (median)", "size_bias_median", "{:+.3f}"), ("flux bias (median)", "flux_bias_median", "{:+.3f}"))
+        ("size bias (median)", "size_bias_median", "{:+.3f}"), ("flux bias (median)", "flux_bias_median", "{:+.3f}"),
+        ) + tuple((f"flux bias {b} (median)", f"flux_bias_{b}_median", "{:+.3f}") for b in "ugrizy")
 
 
 def fmt(f, v):
@@ -250,6 +259,8 @@ def fmt(f, v):
 def print_table(res):
     print(f"\noriginal = {res['original']}, new = {res['new']}; {res['n']} val galaxies, {res['draws']} fixed draws")
     print_cost(res["cost"])
+    for tag, p in res.get("params", {}).items():
+        print(f"parameters {tag}: " + ", ".join(f"{k} {v:,}" for k, v in p.items()) + f" (total {sum(p.values()):,})")
     for tag, s in res["speed"].items():
         print(f"speed {tag} ({s['device']}, batch {s['batch']}): encoder {s['encoder_gal_per_s']:,.0f} gal/s, "
               f"encoder + decoder {s['encoder_decoder_gal_per_s']:,.0f} gal/s")

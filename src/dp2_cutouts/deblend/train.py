@@ -53,8 +53,8 @@ from ..ml.training import (FrozenGuard, callbacks, environment, prepare_run_dir,
 from . import data
 from .campaign import DEPENDS, STAGES, run_dir, run_name  # noqa: F401  (names shared with the campaign)
 from .layers import ConvDecoder
-from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, ImageEncoder, ImageVAE,
-                     JointEncoder, JointVAE, K2Model, RubinBlendRegressor, RunAModel, RunBModel)
+from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, FactorizedRubinVAE, ImageEncoder,
+                     ImageVAE, JointEncoder, JointVAE, K2Model, RubinBlendRegressor, RunAModel, RunBModel)
 from .optim import DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule
 from .tracking import WandbLogger, images_enabled
 
@@ -401,6 +401,8 @@ def val_noise(stage, s):
     # Draws of the validation batches, fixed per object (data.fixed_draws), by half of a batch: {"d2": spec,
     # "d1": spec} (a D1-only stage uses "d1").
     d, m = s["d"], s["model"]
+    if stage == "rubin_vae" and m.get("factorized"):
+        return dict(d1=dict(eps_z=("normal", (d,)), eps_a=("normal", (int(m.get("amp_bands", 6)),))))
     if stage in ("rubin_vae", "k1", "k2", "c1"):
         return dict(d1=dict(eps_z=("normal", (d,))))
     if stage == "A":
@@ -503,7 +505,22 @@ def build(cfg, stage, s, seed, deps):
     frozen, subs = {}, {}
     noise = val_noise(stage, s)
     replay = "mixed" if m.get("replay", True) else "d2"
-    if stage == "rubin_vae":
+    if stage == "rubin_vae" and m.get("factorized"):
+        # Factorised amplitude / morphology Rubin VAE (2026-11-29): A_ref and the amplitude head from the source
+        # run (deblend.rubin_vae.init_from) on the first train batches; see factorized_amp_init.
+        s["fields"] = ("rubin",)
+        loaders = _loaders(cfg, s, "d1", seed, noise=noise)
+        src = init_dir(cfg, stage, s)
+        if src is None:
+            raise RuntimeError("deblend.rubin_vae.factorized needs init_from (the flat8 + MLP run)")
+        a_ref, amp_init = factorized_amp_init(cfg, src, loaders[0], int(m.get("amp_init_batches", 16)))
+        m["amp_ref"] = [float(v) for v in a_ref]
+        s["amp_init"] = {k: v for k, v in amp_init.items() if not k.startswith("_")}
+        model = FactorizedRubinVAE(n_r, b_r, sr, a_ref, d, seed, head_hidden=int(m.get("head_hidden") or 128),
+                                   prior_hidden=int(m.get("prior_hidden", 64)), name="rubin_vae")
+        subs = dict(encoder=model.encoder, decoder=model.decoder, amp_head=model.amp_head, amp_prior=model.amp_prior)
+        s["_amp_init"] = amp_init
+    elif stage == "rubin_vae":
         s["fields"] = ("rubin",)
         if m.get("ivar_input"):
             m["ivar_scale"] = data.load_ivar_stats(cfg)["scale"]      # recorded in run.json for the reloads
@@ -601,7 +618,68 @@ def build(cfg, stage, s, seed, deps):
         if m.get("freeze_decoders"):
             frozen = dict(frozen, **decs)        # still saved with the run (subs): later stages read them there
         s["init_from_run"] = str(src)
+    if s.get("_amp_init") is not None:
+        ai = s.pop("_amp_init")
+        model.amp_head.dense.set_weights([ai["_kernel"].astype(np.float32), ai["_bias"].astype(np.float32)])
+        k2, b2 = model.amp_prior.d2.get_weights()
+        model.amp_prior.d2.set_weights([np.zeros_like(k2), ai["_prior_bias"].astype(np.float32)])
+        print(f"deblend {stage}: amplitude head from a ridge on {ai['n']} train galaxies (held-out R^2 per band "
+              + ", ".join(f"{v:.3f}" for v in ai["holdout_R2"]) + f"), A_ref {np.round(ai['a_ref'], 3).tolist()}, "
+              f"prior at the marginal amplitude distribution", flush=True)
     return model, loaders, frozen, subs
+
+
+def factorized_amp_init(cfg, src, loader, n_batches=16, lam_rel=1e-2, holdout=0.2, lv_a0=-6.0, seed=0):
+    # From the source flat8 + MLP run on the first n_batches train batches: the encoder features h (flatten + PSF),
+    # the reconstruction D = decoder(mu) in physical units and its per-band L2 norm. A_ref,b = exp(median log
+    # ||D_b||); the amplitude head predicts y_b = log ||D_b|| - log A_ref,b by ridge (dual form, penalty lam_rel x
+    # mean of the centred Gram diagonal; R^2 on a held-out fraction, then refitted on all), log variance lv_a0
+    # (sigma 0.05); the prior bias at the mean and log variance of y (its kernel at zero). With these, the
+    # factorised decoder reproduces the source's reconstructions only approximately (the ridge is not exact).
+    d = int(cfg["deblend"]["latent_dim"])
+    n_r, b_r, _ = sizes(cfg)
+    enc = load_rubin_encoder(cfg, src, d)
+    dec = load_decoder(src / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+    sr = np.asarray(data.load_norm_stats(cfg)["rubin"]["scale"], np.float32)
+    H, LN = [], []
+    for i in range(min(int(n_batches), len(loader))):
+        x, _ = loader[i]
+        c = x.get("r_psf")
+        h = enc.embed(x["r_in"], cond=c)
+        mu, _ = enc.head(h)
+        D = _n(dec(mu, cond=c)) * sr
+        H.append(_n(h).astype(np.float64))
+        LN.append(np.log(np.sqrt((D.astype(np.float64) ** 2).sum((1, 2))) + 1e-30))
+    H, LN = np.concatenate(H), np.concatenate(LN)
+    a_ref = np.exp(np.median(LN, 0))
+    Y = LN - np.log(a_ref)
+    n = len(H)
+    perm = np.random.default_rng(seed).permutation(n)
+    nte = max(1, int(holdout * n))
+    te, tr = perm[:nte], perm[nte:]
+
+    def fit(rows):
+        hm, ym = H[rows].mean(0), Y[rows].mean(0)
+        Hc = H[rows] - hm
+        K = Hc @ Hc.T
+        lam = lam_rel * np.trace(K) / len(rows)
+        alpha = np.linalg.solve(K + lam * np.eye(len(rows)), Y[rows] - ym)
+        W = Hc.T @ alpha
+        return W, ym - hm @ W
+
+    W, b = fit(tr)
+    P = H[te] @ W + b
+    ss = ((Y[te] - Y[te].mean(0)) ** 2).sum(0)
+    r2 = 1 - ((Y[te] - P) ** 2).sum(0) / np.where(ss > 0, ss, np.nan)
+    W, b = fit(np.arange(n))
+    nb = Y.shape[1]
+    kernel = np.zeros((H.shape[1], 2 * nb))
+    kernel[:, :nb] = W
+    bias = np.concatenate([b, np.full(nb, float(lv_a0))])
+    prior_bias = np.concatenate([Y.mean(0), np.log(np.maximum(Y.var(0), 1e-6))])
+    return a_ref, dict(n=int(n), lam_rel=lam_rel, holdout_R2=[float(v) for v in r2], a_ref=a_ref.tolist(),
+                       y_mean=Y.mean(0).tolist(), y_std=Y.std(0).tolist(), lv_a0=lv_a0, _kernel=kernel, _bias=bias,
+                       _prior_bias=prior_bias)
 
 
 def _selection(loader):

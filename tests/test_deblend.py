@@ -1681,3 +1681,125 @@ def test_encoder_access_extract_and_probe_on_the_tiny_vaes(cfg, tmp_path):
     for f in ("encoder_access.json", "encoder_access_A.png", "encoder_access_B.png", "alpha_scan.png", "alpha_scan.json",
               "encoder_access_corrections.npz"):
         assert (out / f).stat().st_size > 0
+
+
+def test_factorized_amplitude_morphology_vae_trains_reloads_and_compares(cfg):
+    # models.FactorizedRubinVAE (2026-11-29): warm start from a flat8 + MLP run, A_ref and the amplitude head from a
+    # ridge on train batches, the prior at the marginal amplitudes; profiles normalised per band; hierarchical ELBO;
+    # reloaded by rubin_model.load_rubin_model (38-D posterior, conditional KL) and compared by compare_rubin_vaes.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    import jax
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend import data, train
+    from dp2_cutouts.deblend.likelihood import kl_diag_diag
+    from dp2_cutouts.deblend.rubin_model import load_rubin_model
+    from dp2_cutouts.mlconfig import MLConfig
+    dl = int(cfg["deblend"]["latent_dim"])
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.1, encoder="flat8", head_hidden=4 * dl)
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_mlp_src"
+    src_cfg = MLConfig(raw=raw, path=cfg.path)
+    if not (train.run_dir(src_cfg, "rubin_vae") / "DONE").exists():
+        train.train(src_cfg, "rubin_vae", max_steps=2)
+    raw2 = json.loads(json.dumps(raw))
+    raw2["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.0, encoder="flat8", head_hidden=4 * dl,
+                                        factorized=True, amp_bands=B_R, amp_init_batches=2,
+                                        init_from="t_rubin_vae_mlp_src", keep_start_if_best=True)
+    raw2["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_fact"
+    c2 = MLConfig(raw=raw2, path=cfg.path)
+    rd = train.train(c2, "rubin_vae", max_steps=3)
+    assert (rd / "DONE").exists()
+    s = json.loads((rd / "run.json").read_text())["settings"]
+    assert len(s["model"]["amp_ref"]) == B_R and all(v > 0 for v in s["model"]["amp_ref"])
+    assert s["warm_start_check"]["max_abs_mu"] < 1e-5 and len(s["amp_init"]["holdout_R2"]) == B_R
+    head = (rd / "history.csv").read_text().splitlines()[0].split(",")
+    assert {"kl_m", "kl_a", "amp_mu_mean", "log_profile_norm"} <= set(head)
+    for k in ("encoder", "decoder", "amp_head", "amp_prior"):
+        assert (rd / f"{k}_best.weights.h5").exists()
+    rm = load_rubin_model(c2, "t_rubin_vae_fact")
+    assert rm.factorized and rm.d == dl + B_R
+    x, _ = data.D1Batches(c2, "val", 3, False, fields=("rubin",))[0]
+    c = jnp.asarray(x["r_psf"])
+    mu, lv = rm.posterior(jnp.asarray(x["r_in"]), c)
+    img = np.asarray(rm.decode(mu, c))
+    assert img.shape == (3, N_R, N_R, B_R) and np.all(np.isfinite(img))
+    # the per-band L2 norm of the decoded image is A_ref exp(a) (up to the numerical protection)
+    nrm = np.sqrt((img.astype(np.float64) ** 2).sum((1, 2)))
+    assert np.allclose(nrm, np.asarray(s["model"]["amp_ref"]) * np.exp(np.asarray(mu)[:, dl:]), rtol=1e-3)
+    z = np.asarray(mu)[:, None] + 0.0 * jax.random.normal(jax.random.PRNGKey(0), (3, 2, rm.d))
+    km, ka = rm.kl_terms(mu, lv, jnp.asarray(z), c)
+    assert np.all(np.asarray(ka) >= -1e-5) and np.all(np.isfinite(np.asarray(km)))
+    mp, lp = rm.fact.amp_prior(jnp.asarray(z[:, 0, :dl]), cond=c)
+    assert np.allclose(np.asarray(ka), np.asarray(kl_diag_diag(mu[:, dl:], lv[:, dl:], mp, lp)), rtol=1e-4, atol=1e-4)
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    try:
+        spec = importlib.util.spec_from_file_location("compare_rubin_vaes", d / "compare_rubin_vaes.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        res = mod.run(c2, ref="t_rubin_vae_mlp_src", new="t_rubin_vae_fact", n_per_bin=3, draws=2, chunk=4,
+                      speed_batch=4, speed_reps=2)
+        mod.print_table(res)
+    finally:
+        sys.path.remove(str(d))
+    assert np.isfinite(res["overall"]["new"]["kl_amp_median"]) and res["overall"]["original"]["kl_amp_median"] == 0
+    assert set(res["params"]["new"]) == {"encoder", "amp_head", "amp_prior", "decoder"}
+
+
+def test_latent_optimisation_of_the_factorized_vae(cfg, tmp_path):
+    # flat8_limits.latent through rubin_model.RubinModel: the 38-D posterior of the factorised VAE (morphology and
+    # log-amplitudes) optimised on the hierarchical ELBO next to a standard VAE; the amplitude KL is stored.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    import pandas as pd
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    dl = int(cfg["deblend"]["latent_dim"])
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.1, encoder="flat8", head_hidden=4 * dl)
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_mlp_src"
+    src_cfg = MLConfig(raw=raw, path=cfg.path)
+    if not (train.run_dir(src_cfg, "rubin_vae") / "DONE").exists():
+        train.train(src_cfg, "rubin_vae", max_steps=2)
+    raw2 = json.loads(json.dumps(raw))
+    raw2["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.0, encoder="flat8", head_hidden=4 * dl,
+                                        factorized=True, amp_bands=B_R, amp_init_batches=2,
+                                        init_from="t_rubin_vae_mlp_src", keep_start_if_best=True)
+    raw2["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_fact"
+    c2 = MLConfig(raw=raw2, path=cfg.path)
+    if not (train.run_dir(c2, "rubin_vae") / "DONE").exists():
+        train.train(c2, "rubin_vae", max_steps=3)
+    mp = cfg.dataset_dir("d1") / "meta.parquet"
+    m = pd.read_parquet(mp)
+    if "x_tract" not in m:
+        m["x_tract"] = 1000.0 + 3.3 * np.arange(len(m))
+        m["y_tract"] = 2000.0 + 1.7 * np.arange(len(m))
+        m.to_parquet(mp)
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    try:
+        mods = {}
+        for name in ("true_psf_regauss", "flat8_limits"):
+            spec = importlib.util.spec_from_file_location(name, d / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        psf_dir = tmp_path / "true_psf"
+        mods["true_psf_regauss"].export(c2, ref="t_rubin_vae_mlp_src", new="t_rubin_vae_mlp_src", n=8, min_snr=0.0,
+                                        out=psf_dir)
+        mods["flat8_limits"].latent(c2, ref="t_rubin_vae_mlp_src", new="t_rubin_vae_fact", psf_dir=psf_dir,
+                                    out=tmp_path / "lat", steps=3, eval_draws=3, min_steps=2)
+    finally:
+        sys.path.remove(str(d))
+        for name in ("true_psf_regauss", "flat8_limits"):
+            sys.modules.pop(name, None)
+    L = np.load(tmp_path / "lat" / "latent_opt.npz")
+    assert L["new_mu0"].shape[1] == dl + B_R and L["original_mu0"].shape[1] == dl
+    assert np.all(L["original_kla_before"] == 0) and np.all(np.isfinite(L["new_kla_after"]))

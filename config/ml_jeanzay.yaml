@@ -419,11 +419,23 @@ deblend:
   # start); encoder and decoder trained jointly with the extra encoder updates; Adam reset, peak lr 3e-5 without
   # warm-up, cosine to 3e-6; beta = 1 without KL warm-up; 3 epochs; the starting point competes for the best
   # checkpoint. No other run.
-  rubin_vae: {beta: 1.0, kl_warmup_frac: 0.0, encoder: flat8, head_hidden: 128, ivar_input: true,
-              encoder_extra_every: 4, init_from: dbl2_rubin_vae_flat8_mlphead, freeze_decoders: false,
-              keep_start_if_best: true,
+  # (dbl2_rubin_vae_mlphead_ivar_lag: {beta: 1.0, kl_warmup_frac: 0.0, encoder: flat8, head_hidden: 128,
+  # ivar_input: true, encoder_extra_every: 4, init_from: dbl2_rubin_vae_flat8_mlphead, freeze_decoders: false,
+  # keep_start_if_best: true, train: {..., learning_rate: 3.0e-5, epochs: 3}}; the ivar idea dropped afterwards.)
+  # Factorised amplitude / morphology Rubin VAE (2026-11-29, Anna / GPT, one run; models.FactorizedRubinVAE):
+  # q(z_m) 32-D from the flat8 + MLP encoder, q(a) 6-D log-amplitudes from a head on the same features, the decoder's
+  # output normalised in L2 per band (after the crop, physical units) times A_ref exp(a), p(a | z_m, PSF) a small
+  # MLP; the hierarchical ELBO, beta = 1, no KL warm-up. From dbl2_rubin_vae_flat8_mlphead (encoder, decoder); the
+  # amplitude head from a ridge on train batches (train.factorized_amp_init), its log variance -6, the prior at the
+  # marginal amplitude distribution. Adam reset, lr 3e-5 cosine to 3e-6, 4 epochs (5 would exceed the 75 min GPU
+  # budget with the evaluation), no extra encoder updates, no ivar input. Run name given at launch
+  # (--set deblend.runs.rubin_vae=dbl2_rubin_vae_factorized) so that deblend.runs.rubin_vae (the dbl3 reference)
+  # is not changed.
+  rubin_vae: {beta: 1.0, kl_warmup_frac: 0.0, encoder: flat8, head_hidden: 128, factorized: true, amp_bands: 6,
+              prior_hidden: 64, amp_init_batches: 16, init_from: dbl2_rubin_vae_flat8_mlphead,
+              freeze_decoders: false, keep_start_if_best: true,
               train: {global_clipnorm: 1.06e+6, learning_rate: 3.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1,
-                      epochs: 3}}
+                      epochs: 4}}
   # K1 dbl3: Euclid flat8 (4 levels) -> flatten 8 192 -> Dense 128 + PReLU (embed_proj) -> diagonal head; decoder
   # unchanged; from scratch. (dbl2_k1: the conv encoder, ConvEmbedder 256.)
   k1: {beta: 1.0, kl_warmup_frac: 0.1, mask_augment_prob: 0.0, mask_pool_size: 5000, encoder: flat8, embed_proj: 128,

@@ -174,6 +174,21 @@ Decided after an external review of the campaign; no dataset or compact copy was
     - the update counter, hence the learning rate and the KL warm-up, counts the joint updates only;
     - their own counters are logged (`extra_updates`, `extra_clipped_frac`, `extra_grad_norm_mean`).
   - Cost: +1 728 parameters (first convolution 12 channels) and +6.0 M multiply-accumulates.
+- **Factorised amplitude / morphology VAE (2026-11-29, run `dbl2_rubin_vae_factorized`, `models.FactorizedRubinVAE`, `deblend.rubin_vae.factorized`):**
+  - Motivation: the stiff latent subspace couples ellipticity and amplitude (encoder_access `stiff_split` / `amp_refit`).
+  - Posterior: q(z_m) 32-D (the flat8 + MLP 128 head) and q(a) 6 log-amplitudes (`AmpHead`, Dense 12 on the same features).
+  - Decoder: the same CNN gives T_b in physical units; S_b = T_b / sqrt(‖T_b‖² + (1e-6 A_ref,b)²) after the crop; D_b = A_ref,b exp(a_b) S_b.
+    - A_ref,b = exp(median log ‖D_b‖) of the source run's reconstructions on 16 train batches; fixed, stored in `run.json` (`amp_ref`).
+  - Priors: p(z_m) = N(0, I); p(a | z_m, PSF) diagonal Gaussian from concat(z_m, PSF) → Dense 64 + PReLU → Dense 12 (`AmpPrior`).
+  - Loss: the hierarchical ELBO, NLL + KL(q(z_m) ‖ N(0, I)) + E_{z_m ~ q} KL(q(a) ‖ p(a | z_m)) on one draw, β = 1, no warm-up, no auxiliary loss.
+  - Initialisation (`train.factorized_amp_init`) from `dbl2_rubin_vae_flat8_mlphead`:
+    - encoder and decoder copied;
+    - amplitude head: ridge of log ‖D_b‖ − log A_ref,b on the encoder features (held-out R² in `run.json`, `amp_init`), log variance −6;
+    - prior: zero kernel, bias at the mean and log variance of those log-amplitudes.
+  - Training: everything jointly, new Adam, lr 3e-5 cosine to 3e-6, 4 epochs (the 75 GPU-minute budget), `keep_start_if_best`.
+  - Logged: `kl_m`, `kl_a`, `amp_mu_mean`, `amp_mu_std`, `amp_logsig_mean`, `prior_logsig_mean`, `log_profile_norm`, gradient norms.
+  - Evaluation: `rubin_model.RubinModel` gives one interface (38-D posterior, KL to the conditional prior) to `compare_rubin_vaes.py` and `flat8_limits.py latent`.
+  - The dbl3 reference (`deblend.runs.rubin_vae`) is not changed; the run is selected with `--set`.
 
 ### dbl3: flat8 backbones for the deblending models (2026-11-29)
 
@@ -216,7 +231,7 @@ Unchanged: the velocity field (97 k parameters, 0.1 M MACs per evaluation), the 
 
 **Runs:** `dbl3_*` (the `dbl2_*` runs stay).
 
-**Without a campaign:** `DEBLEND_RESUBMIT=1` + `DEBLEND_SBATCH_OPTS` in `deblend.slurm` resubmit a training only when it stopped on its time budget without DONE.
+**Without a campaign:** `DEBLEND_RESUBMIT=1` + `DEBLEND_SBATCH_OPTS` in `deblend.slurm` resubmit a training only when it stopped on its time budget without DONE. The run folder checked includes the `--set` overrides of `DEBLEND_SET`.
 
 ## Data rules
 

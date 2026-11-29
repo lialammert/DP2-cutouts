@@ -36,6 +36,11 @@ def kl_diag_std(mu, log_var):
     return 0.5 * ops.sum(ops.exp(log_var) + mu * mu - 1.0 - log_var, axis=-1)
 
 
+def kl_diag_diag(mu_q, lv_q, mu_p, lv_p):
+    # KL(N(mu_q, diag exp(lv_q)) || N(mu_p, diag exp(lv_p))), (B,).
+    return 0.5 * ops.sum(lv_p - lv_q + (ops.exp(lv_q) + (mu_q - mu_p) ** 2) / ops.exp(lv_p) - 1.0, axis=-1)
+
+
 def logdet_tril(L):
     d = ops.diagonal(L, axis1=-2, axis2=-1)
     return 2.0 * ops.sum(ops.log(d), axis=-1)
