@@ -1202,3 +1202,102 @@ def test_psf_leakage_fit_recovers_known_coefficients_and_runs_on_two_rubin_vaes(
         assert c["models"]["new"]["alpha"]["value"] == res2["components"][q]["models"]["new"]["alpha"]["value"]
     for f in ("psf_leakage.npz", "psf_leakage.json", "psf_leakage.png"):
         assert (tmp_path / f).stat().st_size > 0
+
+
+def test_true_psf_regauss_export_fetch_helpers_and_compare_with_gaussian_models(cfg, tmp_path):
+    # scripts/inspect/true_psf_regauss.py and scripts/rsp/fetch_psf_models.py (2026-11-29): export writes the
+    # reconstructions and targets.csv; the platform helpers evaluate a PSF of the cell interface (kernel, stellar image
+    # and its origin); compare, given "true" PSF models that ARE the catalogue Gaussians, finds the same shapes as the
+    # Gaussian path (differences 0), slopes +1 against the catalogue and the stellar images where the objects are.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    import pandas as pd
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.deblend.shapes import gaussian_psf_image
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(raw["deblend"].get("rubin_vae") or {}, encoder="flat8")
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_flat8"
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    for c in (cfg, cfg2):
+        if not (train.run_dir(c, "rubin_vae") / "DONE").exists():
+            train.train(c, "rubin_vae", max_steps=2)
+    mp = cfg.dataset_dir("d1") / "meta.parquet"
+    m = pd.read_parquet(mp)
+    if "x_tract" not in m:
+        m["x_tract"] = 1000.0 + 3.3 * np.arange(len(m))
+        m["y_tract"] = 2000.0 + 1.7 * np.arange(len(m))
+        m.to_parquet(mp)
+    d = Path(__file__).parents[1] / "scripts"
+    sys.path.insert(0, str(d / "inspect"))
+    try:
+        mods = {}
+        for name, f in (("true_psf_regauss", d / "inspect" / "true_psf_regauss.py"),
+                        ("fetch_psf_models", d / "rsp" / "fetch_psf_models.py")):
+            spec = importlib.util.spec_from_file_location(name, f)
+            mods[name] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mods[name])
+        tp, fp = mods["true_psf_regauss"], mods["fetch_psf_models"]
+        tp.export(cfg2, ref="t_rubin_vae", new="t_rubin_vae_flat8", n=12, min_snr=0.0, out=tmp_path)
+        t = pd.read_csv(tmp_path / "targets.csv")
+        inp = dict(np.load(tmp_path / "inputs.npz"))
+        assert len(t) == len(inp["object_id"]) > 0 and {"tract", "patch", "x_tract", "stamp_x0"} <= set(t.columns)
+
+        class Interval:
+            def __init__(self, start):
+                self.start = start
+
+        class Box:
+            def __init__(self, x0, y0):
+                self.x, self.y = Interval(x0), Interval(y0)
+
+        class Img:
+            def __init__(self, a):
+                self.array = a
+
+        class CellPsf:   # the cell interface, Gaussian of the catalogue moments of galaxy i
+            def __init__(self, i):
+                self.i = i
+
+            def compute_kernel_image(self, x, y):
+                return Img(gaussian_psf_image(inp["sig_px"][self.i], inp["psf_e1"][self.i], inp["psf_e2"][self.i]))
+
+            def compute_stellar_bbox(self, x, y):
+                return Box(int(np.floor(x + 0.5)) - 12, int(np.floor(y + 0.5)) - 12)
+
+            def compute_stellar_image(self, x, y):
+                import galsim
+                i = self.i
+                g = galsim.Gaussian(sigma=max(float(inp["sig_px"][i]), 0.3)).shear(e1=float(inp["psf_e1"][i]),
+                                                                                    e2=float(inp["psf_e2"][i]))
+                dx, dy = x - np.floor(x + 0.5), y - np.floor(y + 0.5)
+                return Img(g.drawImage(nx=25, ny=25, scale=1.0, offset=(dx, dy)).array)
+
+        K, S, X0, Y0 = [], [], [], []
+        for i, r in enumerate(t.itertuples()):
+            k, s, x0, y0, api = fp.evaluate(CellPsf(i), r.x_tract, r.y_tract)
+            K.append(fp.pad_to(k, 35))
+            S.append(s)
+            X0.append(x0)
+            Y0.append(y0)
+        assert api.startswith("cell")
+        np.savez_compressed(tmp_path / "psf_models_i.npz", object_id=inp["object_id"], x_tract=inp["x_tract"],
+                            y_tract=inp["y_tract"], kernel=np.stack(K), kernel_shape=np.array([[25, 25]] * len(K)),
+                            stellar=np.stack(S), stellar_shape=np.array([s.shape for s in S]),
+                            stellar_x0=np.array(X0, float), stellar_y0=np.array(Y0, float), ok=np.ones(len(K), bool),
+                            error=np.array([""] * len(K)), ref_id=np.array(["x"] * len(K)),
+                            meta=json.dumps(dict(api=api, test=True)))
+        res = tp.compare(cfg2, out=tmp_path, boot=50)
+        tp.print_tables(res)
+    finally:
+        sys.path.remove(str(d / "inspect"))
+    pc = res["psf_checks"]
+    assert abs(pc["stellar_position_offset_px"]["max_abs"]) < 0.05
+    assert abs(pc["e1_true_vs_catalogue"]["slope"] - 1) < 0.1 and abs(pc["e2_true_vs_catalogue"]["slope"] - 1) < 0.1
+    for k, v in res["diffs"].items():
+        if k.endswith("true-gauss"):
+            assert abs(v["m"]["value"]) < 1e-6 and abs(v["c"]["value"]) < 1e-6
+    assert (tmp_path / "true_psf_regauss.png").stat().st_size > 0
