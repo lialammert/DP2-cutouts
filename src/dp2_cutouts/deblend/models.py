@@ -114,31 +114,46 @@ class ImageEncoder(keras.Model):
     # Dense(2 d)) instead of the linear one.
     # side ("rubin" / "euclid") and proj (dbl3, 2026-11-29): the flat8 backbone of that instrument (layers.FLAT8)
     # and its compact embedding Dense(proj) + PReLU (0: none, as the flat8 Rubin VAE; K1 of dbl3: 128).
+    # ivar_scale (per band, 2026-11-29): the inverse variances of the likelihood (w: ivar on the observed pixels
+    # of the target, 0 elsewhere; augmented with the image) enter as extra channels log1p(w / ivar_scale_b) after the
+    # normalised flux (flat8 only); call(..., w=) then required.
     def __init__(self, d, embed=256, filters=(32, 64, 128, 256), res_hidden=0, arch="conv", head_hidden=0,
-                 side="rubin", proj=0, **kw):
+                 side="rubin", proj=0, ivar_scale=None, **kw):
         super().__init__(**kw)
         if arch not in ("conv", "flat8"):
             raise ValueError(f"encoder architecture {arch!r}: conv or flat8")
+        if ivar_scale is not None and arch != "flat8":
+            raise ValueError("inverse-variance input channels need the flat8 encoder")
         self.arch = arch
+        self.ivar_scale = None if ivar_scale is None else np.asarray(ivar_scale, np.float32)
         self.embed = make_embedder(arch, side, embed if arch == "conv" else int(proj), name="embed",
                                    conv_filters=filters)
         self.res = LatentResBlock(int(res_hidden), name="res") if res_hidden else None
         self.head = (MLPDiagGaussianHead(d, int(head_hidden), name="head") if head_hidden
                      else DiagGaussianHead(d, name="head"))
 
-    def call(self, x, cond=None, training=False):
-        h = self.embed(x, cond=cond, training=training)
+    def call(self, x, cond=None, training=False, w=None):
+        if self.ivar_scale is None:
+            h = self.embed(x, cond=cond, training=training)
+        else:
+            if w is None:
+                raise ValueError("this encoder reads the inverse variances: call it with w= (the likelihood weights)")
+            aux = ops.log1p(ops.maximum(ops.cast(w, "float32"), 0.0) / ops.convert_to_tensor(self.ivar_scale))
+            h = self.embed(x, cond=cond, training=training, aux=aux)
         return self.head(h if self.res is None else self.res(h))
 
 
 class ImageVAE(Tracked):
+    # encoder_extra_every = k > 0 (2026-11-29, after He et al. 2019, "Lagging inference networks"): before every
+    # k-th joint update, one extra update of the encoder alone on the same batch and the same ELBO (train_step).
     def __init__(self, side, n, out_channels, scale, d=32, beta=1.0, seed=0, res_hidden=0, arch="conv",
-                 head_hidden=0, proj=0, **kw):
+                 head_hidden=0, proj=0, ivar_scale=None, encoder_extra_every=0, **kw):
         super().__init__(**kw)
         self.side = side                          # "rubin" (keys r_*) or "euclid" (keys e_*)
         self.k = "r" if side == "rubin" else "e"
         self.encoder = ImageEncoder(d, res_hidden=res_hidden, arch=arch, head_hidden=head_hidden, side=side,
-                                    proj=proj, name="encoder")
+                                    proj=proj, ivar_scale=ivar_scale, name="encoder")
+        self.encoder_extra_every = int(encoder_extra_every or 0)
         self.decoder = ConvDecoder(n, out_channels, name="decoder")
         self.scale = _t(scale)
         self.beta = float(beta)
@@ -148,7 +163,8 @@ class ImageVAE(Tracked):
 
     def call(self, x, training=False):
         c = x.get("r_psf") if self.k == "r" else None
-        mu, lv = self.encoder(x[f"{self.k}_in"], cond=c, training=training)
+        kw = {} if self.encoder.ivar_scale is None else dict(w=x[f"{self.k}_w"])
+        mu, lv = self.encoder(x[f"{self.k}_in"], cond=c, training=training, **kw)
         eps = x.get("eps_z")
         z = draw_diag(mu, lv, eps, self.seed_gen, training) if (training or eps is not None) else mu
         return dict(mu=mu, log_var=lv, mean=self.decoder(z, cond=c) * self.scale)
@@ -161,6 +177,80 @@ class ImageVAE(Tracked):
         return dict(total_loss=nll + beta * kl, nll=nll, kl=kl, beta_eff=ops.convert_to_tensor(beta, "float32"),
                     chi2=ops.mean(chi2_per_pixel(x[f"{self.k}_flux"], out["mean"], x[f"{self.k}_w"])),
                     active_dims=active_dims(out["mu"]))
+
+
+    # ----------------------------------------------------------------- encoder-only extra updates (JAX backend)
+    def _extra_maps(self):
+        # Built once at trace time: which trainable variables are the encoder's, and which optimizer variables an
+        # encoder-only update must leave untouched (the update counter, the decoder's Adam moments, the gradient-norm
+        # statistics of the joint updates). Positions follow the optimizer's own variable list.
+        if getattr(self, "_extra_cache", None) is not None:
+            return self._extra_cache
+        opt = self.optimizer
+        enc_ids = {id(v) for v in self.encoder.trainable_variables}
+        tv = list(opt._trainable_variables)
+        enc_mask = [id(v) in enc_ids for v in tv]
+        pos = {id(v): i for i, v in enumerate(opt.variables)}
+        keep = set()
+        keep.add(pos[id(opt.iterations)])
+        for slots in (getattr(opt, "_momentums", []), getattr(opt, "_velocities", [])):
+            for i, sv in enumerate(slots):
+                if sv is not None and not enc_mask[i]:
+                    keep.add(pos[id(sv)])
+        for name in ("gn_sum", "gn_max", "gn_count", "gn_clipped", "gn_nonfinite", "gn_hist_epoch", "gn_hist_all",
+                     "gn_hist_steady"):
+            v = getattr(opt, name, None)
+            if v is not None:
+                keep.add(pos[id(v)])
+        extra_vars = {k: pos[id(getattr(opt, k))] for k in ("extra_count", "extra_clipped", "extra_norm_sum")
+                      if getattr(opt, k, None) is not None}
+        self._extra_cache = (enc_mask, [i in keep for i in range(len(opt.variables))], pos[id(opt.iterations)],
+                             extra_vars, float(getattr(opt, "clip_threshold", 0.0) or 0.0))
+        return self._extra_cache
+
+    def _encoder_only_update(self, tv, ntv, ov, mv, x, y=None, sw=None):
+        # One update of the encoder alone (stateless, JAX): the same ELBO, the decoder's gradients set to zero (the
+        # loss is still back-propagated through the decoder), Adam applied, then every variable such an update must
+        # not move restored (_extra_maps). The non-trainable state (KL warm-up counter, seeds) and the metrics are
+        # not returned: the joint update that follows sees them unchanged, on the same batch. -> (tv, ov).
+        import jax
+        import jax.numpy as jnp
+        enc_mask, keep, it_pos, extra_vars, thr = self._extra_maps()
+        grad_fn = jax.value_and_grad(self.compute_loss_and_updates, has_aux=True)
+        _, g = grad_fn(list(tv), list(ntv), list(mv), x, y, sw, training=True, optimizer_variables=list(ov))
+        g = [gi if m else jnp.zeros_like(gi) for gi, m in zip(g, enc_mask)]
+        n = jnp.sqrt(sum(jnp.sum(jnp.square(gi.astype("float32"))) for gi in g))
+        tv2, ov2 = self.optimizer.stateless_apply(list(ov), g, list(tv))
+        tv2 = [a if m else b for a, b, m in zip(tv2, tv, enc_mask)]
+        ov2 = [b if kp else a for a, b, kp in zip(ov2, ov, keep)]
+        if extra_vars:
+            fin = jnp.isfinite(n).astype("float32")
+            ov2[extra_vars["extra_count"]] = ov[extra_vars["extra_count"]] + 1.0
+            ov2[extra_vars["extra_norm_sum"]] = ov[extra_vars["extra_norm_sum"]] + jnp.where(fin > 0, n, 0.0)
+            if thr > 0:
+                ov2[extra_vars["extra_clipped"]] = ov[extra_vars["extra_clipped"]] + fin * (n > thr).astype("float32")
+        return list(tv2), list(ov2)
+
+    def train_step(self, *args):
+        # encoder_extra_every = k: before the joint updates number k, 2k, ... (optimizer iterations k - 1, 2k - 1, ...
+        # counted from 0, i.e. joint updates only), one encoder-only update on the same batch. The learning rate and
+        # the KL warm-up are indexed on the joint updates (the encoder-only update leaves both counters as they are).
+        k = int(getattr(self, "encoder_extra_every", 0) or 0)
+        if not k:
+            return super().train_step(*args)
+        if keras.backend.backend() != "jax":
+            raise NotImplementedError("encoder_extra_every needs the JAX backend")
+        import jax
+        import jax.numpy as jnp
+        from keras.src.trainers.data_adapters import data_adapter_utils
+        state, data = args
+        tv, ntv, ov, mv = state
+        x, y, sw = data_adapter_utils.unpack_x_y_sample_weight(data)
+        it_pos = self._extra_maps()[2]
+        do = jnp.equal(jnp.mod(ov[it_pos], k), k - 1)
+        tv, ov = jax.lax.cond(do, lambda a, b: self._encoder_only_update(a, ntv, b, mv, x, y, sw),
+                              lambda a, b: (list(a), list(b)), list(tv), list(ov))
+        return super().train_step((tv, ntv, ov, mv), data)
 
 
 class K2Model(Tracked):

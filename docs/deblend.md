@@ -158,6 +158,23 @@ Decided after an external review of the campaign; no dataset or compact copy was
   - The starting point competes for the best checkpoint (`keep_start_if_best`).
   - Evaluated by `flat8_limits.py head_eval`: fraction of the gap recovered against the optimised latents, m / c / centroids with the full PSF models, inference time.
 
+- **Result of the non-linear head (jobs 960267, 960269):**
+  - Best epoch 5: validation loss 11 537 → 11 510.
+  - Only 4.6 % of the amortisation gap recovered (+12 nats, against +233 for the optimised latents).
+  - Gains: m2 +0.036 and c2 −0.036 → −0.020 (both significant); ρ² of e2 0.765 → 0.794.
+- **Inverse-variance input and extra encoder updates (2026-11-29, run `dbl2_rubin_vae_ivar_lag`, one training from scratch):**
+  - Architecture: flat8 + MLP head 128.
+  - Input: the six Rubin inverse variances as extra channels, log1p(w / s_b) after the normalised flux (`deblend.rubin_vae.ivar_input`, `ImageEncoder.ivar_scale`).
+    - w are the likelihood weights: ivar on the observed target pixels, 0 elsewhere, augmented with the image and the PSF.
+    - s_b is the median positive train w of band b (`data.load_ivar_stats`, `deblend/ivar_stats.json`, recorded in `run.json`).
+    - The likelihood is unchanged.
+  - Extra updates (`encoder_extra_every: 4`, `ImageVAE.train_step` / `_encoder_only_update`, JAX), after He et al. 2019:
+    - before every 4th joint update, one update of the encoder alone, on the same batch and the same ELBO;
+    - in it, the decoder's gradients are zero (still back-propagated through), and its weights and Adam moments are restored;
+    - the update counter, hence the learning rate and the KL warm-up, counts the joint updates only;
+    - their own counters are logged (`extra_updates`, `extra_clipped_frac`, `extra_grad_norm_mean`).
+  - Cost: +1 728 parameters (first convolution 12 channels) and +6.0 M multiply-accumulates.
+
 ### dbl3: flat8 backbones for the deblending models (2026-11-29)
 
 The flat8 principle, generalised to every model (Anna / GPT). Its benefit on Euclid and on blends is a motivated hypothesis, not a result.

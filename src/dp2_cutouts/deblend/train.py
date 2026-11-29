@@ -161,6 +161,12 @@ def encoder_of(d_run):
     return str(model_setting(d_run, "encoder", "conv"))
 
 
+def ivar_scale_of(d_run):
+    # Per-band scales of the inverse-variance input channels of a Rubin VAE run (None: no such input).
+    v = model_setting(d_run, "ivar_scale", None)
+    return None if v is None else [float(a) for a in v]
+
+
 def embed_proj_of(d_run):
     # Compact embedding after the flat8 flatten of a VAE run (0: none, as the flat8 Rubin VAE; K1 of dbl3: 128).
     return int(model_setting(d_run, "embed_proj", 0) or 0)
@@ -178,8 +184,9 @@ def load_rubin_encoder(cfg, d_run, d):
     n_r, b_r, _ = sizes(cfg)
     return _load(ImageEncoder(d, res_hidden=res_hidden_of(d_run), arch=encoder_of(d_run),
                               head_hidden=head_hidden_of(d_run), side="rubin", proj=embed_proj_of(d_run),
-                              name="encoder"),
-                 d_run / "encoder_best.weights.h5", (1, n_r, n_r, b_r), cond=_c0(cfg))
+                              ivar_scale=ivar_scale_of(d_run), name="encoder"),
+                 d_run / "encoder_best.weights.h5", (1, n_r, n_r, b_r), cond=_c0(cfg),
+                 **({} if ivar_scale_of(d_run) is None else dict(w=ops.ones((1, n_r, n_r, b_r)))))
 
 
 def load_decoder(path, n, channels, d, cfg=None):
@@ -473,10 +480,13 @@ def build(cfg, stage, s, seed, deps):
     replay = "mixed" if m.get("replay", True) else "d2"
     if stage == "rubin_vae":
         s["fields"] = ("rubin",)
+        if m.get("ivar_input"):
+            m["ivar_scale"] = data.load_ivar_stats(cfg)["scale"]      # recorded in run.json for the reloads
         model = ImageVAE("rubin", n_r, b_r, sr, d, float(m.get("beta", 1.0)), seed,
                          int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"),
                          head_hidden=int(m.get("head_hidden") or 0), proj=int(m.get("embed_proj") or 0),
-                         name="rubin_vae")
+                         ivar_scale=m.get("ivar_scale") if m.get("ivar_input") else None,
+                         encoder_extra_every=int(m.get("encoder_extra_every") or 0), name="rubin_vae")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "k1":

@@ -1460,3 +1460,75 @@ def test_dbl3_flat8_backbones_train_every_stage_and_reload(cfg):
     # C2 refuses an architecture different from C1's
     with pytest.raises(RuntimeError):
         train.inherit_encoder("c2", dict(encoder="conv"), s_c1, "c1")
+
+
+def test_encoder_only_update_moves_the_encoder_and_its_moments_only(cfg):
+    # models.ImageVAE._encoder_only_update (2026-11-29, after He et al. 2019): Adam on the encoder alone, the same
+    # ELBO; the decoder, its Adam moments, the update counter, the KL warm-up counter and the joint updates'
+    # gradient statistics are left as they were; the extra-update counter moves.
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend import data, train
+    from dp2_cutouts.deblend.models import ImageVAE
+    from dp2_cutouts.deblend.optim import DeblendAdam
+    n_r, b_r, _ = train.sizes(cfg)
+    d = int(cfg["deblend"]["latent_dim"])
+    sr = data.load_norm_stats(cfg)["rubin"]["scale"]
+    scale = [1.0] * b_r
+    m = ImageVAE("rubin", n_r, b_r, sr, d, 1.0, 0, 0, "flat8", head_hidden=4 * d, ivar_scale=scale,
+                 encoder_extra_every=4)
+    x, _ = data.D1Batches(cfg, "train", 4, False, fields=("rubin",))[0]
+    m({k: v[:2] for k, v in x.items()})
+    opt = DeblendAdam(1e-3, global_clipnorm=10.0)
+    m.compile(optimizer=opt)
+    opt.build(m.trainable_variables)
+    tv = [jnp.asarray(v.value) for v in m.trainable_variables]
+    ntv = [jnp.asarray(v.value) for v in m.non_trainable_variables]
+    ov = [jnp.asarray(v.value) for v in opt.variables]
+    mv = [jnp.asarray(v.value) for v in m.metrics_variables]
+    tv2, ov2 = m._encoder_only_update(tv, ntv, ov, mv, {k: jnp.asarray(v) for k, v in x.items()})
+    enc_ids = {id(v) for v in m.encoder.trainable_variables}
+    moved = [bool(np.any(np.asarray(a) != np.asarray(b))) for a, b in zip(tv, tv2)]
+    for v, mv_ in zip(opt._trainable_variables, moved):
+        assert mv_ == (id(v) in enc_ids) or (id(v) in enc_ids and not mv_), v.path   # decoder never moves
+    assert any(mv_ for v, mv_ in zip(opt._trainable_variables, moved) if id(v) in enc_ids)
+    pos = {id(v): i for i, v in enumerate(opt.variables)}
+    same = lambda var: np.array_equal(np.asarray(ov[pos[id(var)]]), np.asarray(ov2[pos[id(var)]]))  # noqa: E731
+    assert same(opt.iterations) and same(opt.gn_count) and same(opt.gn_hist_all)
+    for i, v in enumerate(opt._trainable_variables):
+        if id(v) not in enc_ids:
+            assert same(opt._momentums[i]) and same(opt._velocities[i]), v.path
+    assert float(ov2[pos[id(opt.extra_count)]]) == float(ov[pos[id(opt.extra_count)]]) + 1
+    # KL warm-up counter (non-trainable) untouched: the method returns no non-trainable state
+
+
+def test_rubin_vae_with_ivar_input_and_extra_encoder_updates_trains_and_reloads(cfg):
+    # deblend.rubin_vae.ivar_input + encoder_extra_every (2026-11-29): the scales come from D1 train (written once),
+    # are recorded in run.json, the encoder takes 12 channels (6 normalised fluxes + 6 log1p(ivar / scale)); a
+    # training of 4 updates makes one extra encoder update (logged), the reloaded encoder needs w and gives the
+    # same posteriors as the evaluation path (Campaign.post with w).
+    from dp2_cutouts.deblend import data, evaluate, train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(beta=1.0, kl_warmup_frac=0.1, encoder="flat8", head_hidden=4 * int(
+        cfg["deblend"]["latent_dim"]), ivar_input=True, encoder_extra_every=4)
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_ivar_lag"
+    c2 = MLConfig(raw=raw, path=cfg.path)
+    rd = train.train(c2, "rubin_vae", max_steps=4)
+    assert (rd / "DONE").exists()
+    st = json.loads((data.deblend_dir(c2) / "ivar_stats.json").read_text())
+    assert len(st["scale"]) == B_R and all(v > 0 for v in st["scale"])
+    assert train.ivar_scale_of(rd) == st["scale"]
+    hist = (rd / "history.csv").read_text().splitlines()
+    head, last = hist[0].split(","), hist[-1].split(",")
+    assert "extra_updates" in head and float(last[head.index("extra_updates")]) == 1.0
+    assert "extra_clipped_frac" in head
+    d = int(c2["deblend"]["latent_dim"])
+    enc = train.load_rubin_encoder(c2, rd, d)
+    assert enc.embed.blocks[0].c1.kernel.shape[2] == 2 * B_R
+    x, _ = data.D1Batches(c2, "val", 3, False, fields=("rubin",))[0]
+    with pytest.raises(ValueError):
+        enc(x["r_in"], cond=x["r_psf"])
+    mu, _ = enc(x["r_in"], cond=x["r_psf"], w=x["r_w"])
+    camp = evaluate.Campaign.__new__(evaluate.Campaign)
+    assert np.allclose(camp.post(enc, x["r_in"], cond=x["r_psf"], w=x["r_w"])[0], np.asarray(mu))

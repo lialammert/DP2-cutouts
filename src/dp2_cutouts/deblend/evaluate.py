@@ -189,15 +189,18 @@ class Campaign:
     def decode(self, dec, z, scale, cond=None):
         return infer.decode_flat(dec, z, scale, cond)
 
-    def post(self, enc, *inputs, cond=None):
-        # Posterior (mean, log variance) of a diagonal encoder.
+    def post(self, enc, *inputs, cond=None, w=None):
+        # Posterior (mean, log variance) of a diagonal encoder. w: the likelihood weights, for an encoder that reads
+        # the inverse variances (ImageEncoder.ivar_scale; ignored otherwise).
         from keras import ops
         kw = {} if cond is None else dict(cond=ops.convert_to_tensor(cond))
+        if w is not None and getattr(enc, "ivar_scale", None) is not None:
+            kw["w"] = ops.convert_to_tensor(w)
         mu, lv = enc(*[ops.convert_to_tensor(a) for a in inputs], **kw)
         return np.asarray(ops.convert_to_numpy(mu)), np.asarray(ops.convert_to_numpy(lv))
 
-    def mu(self, enc, *inputs, cond=None):
-        return self.post(enc, *inputs, cond=cond)[0]
+    def mu(self, enc, *inputs, cond=None, w=None):
+        return self.post(enc, *inputs, cond=cond, w=w)[0]
 
 
 def _iterate(ds, max_n):
@@ -257,7 +260,7 @@ def eval_d1(cfg, split, seed, students=True, name="d1", only=None):
         paths = {}
         if "rvae" in camp.parts and want("rvae"):
             enc, dec = camp.parts["rvae"]
-            paths["rvae"] = camp.decode(dec, camp.mu(enc, x["r_in"], cond=cond), camp.sr, cond)
+            paths["rvae"] = camp.decode(dec, camp.mu(enc, x["r_in"], cond=cond, w=x.get("r_w")), camp.sr, cond)
         if "k1" in camp.parts and "k2" in camp.parts and want("k1k2"):
             paths["k1k2"] = camp.decode(camp.parts["k2"], camp.mu(camp.parts["k1"][0], x["e_in"]), camp.sr, cond)
         if "c1" in camp.parts and want("c1"):
@@ -438,6 +441,7 @@ def shape_metrics(y, x):
     ss = float(((x[ok] - x[ok].mean()) ** 2).sum())
     out["R2"] = float(1 - ((y[ok] - x[ok]) ** 2).sum() / ss) if ss > 0 else np.nan
     out["m"], out["c"] = linear_mc(y[ok], x[ok])
+    out["rho2"] = float(np.corrcoef(x[ok], y[ok])[0, 1] ** 2)   # R^2 of the best affine calibration (2026-11-29)
     out["median_offset"] = float(np.median(y[ok] - x[ok]))
     return out
 
@@ -757,7 +761,7 @@ def latent_summary(cfg, camp, split, max_n, threshold=0.01):
         for k, (mus, lvs) in post.items():
             enc = camp.parts[k][0]
             mu, lv = (camp.post(enc, x["e_in"]) if k == "k1" else
-                      camp.post(enc, x["r_in"], cond=cond) if k == "rvae" else
+                      camp.post(enc, x["r_in"], cond=cond, w=x.get("r_w")) if k == "rvae" else
                       camp.post(enc, x["r_in"], x["e_in"], cond=cond))
             mus.append(mu)
             lvs.append(lv)

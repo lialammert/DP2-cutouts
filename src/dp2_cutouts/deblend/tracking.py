@@ -113,7 +113,7 @@ def finished_vae_panels(cfg, stage, n=4, split="val"):
     cond = x.get("r_psf")
     if stage == "rubin_vae":
         enc, dec = camp.parts["rvae"]
-        out = dict(mean=camp.decode(dec, camp.mu(enc, x["r_in"], cond=cond), camp.sr, cond))
+        out = dict(mean=camp.decode(dec, camp.mu(enc, x["r_in"], cond=cond, w=x.get("r_w")), camp.sr, cond))
     elif stage == "k1":
         enc, dec = camp.parts["k1"]
         out = dict(mean=camp.decode(dec, camp.mu(enc, x["e_in"]), camp.se))

@@ -352,7 +352,7 @@ deblend:
   # 8 x 8 x 128, then Dense 128 + PReLU where a compact embedding is needed (K1 before its head, the students, the C1 /
   # C2 branches); no 1x1 convolution; decoders, losses, beta, latent, recipes and budgets unchanged. The dbl2_*
   # runs stay untouched.
-  runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
+  runs: {rubin_vae: dbl2_rubin_vae_ivar_lag, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
          c2: dbl3_c2, c3: dbl3_c3}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
@@ -402,10 +402,19 @@ deblend:
   # checkpoint, decoder frozen, the whole encoder trained; same ELBO, beta, latent, prior, data, clipping; no KL
   # warm-up; Adam reset, peak lr 1e-5 without warm-up, cosine to 1e-6; at most 5 epochs, early stopping 2; the
   # starting point competes for the best checkpoint (keep_start_if_best). No pilot, ablation or sweep.
-  rubin_vae: {beta: 1.0, kl_warmup_frac: 0.0, encoder: flat8, head_hidden: 128,
-              init_from: dbl2_rubin_vae_flat8, freeze_decoders: true, keep_start_if_best: true,
-              train: {global_clipnorm: 1.06e+6, learning_rate: 1.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1,
-                      epochs: 5, early_stopping_patience: 2}}
+  # (dbl2_rubin_vae_flat8_mlphead: {beta: 1.0, kl_warmup_frac: 0.0, encoder: flat8, head_hidden: 128, init_from:
+  # dbl2_rubin_vae_flat8, freeze_decoders: true, keep_start_if_best: true, train: {global_clipnorm: 1.06e+6,
+  # learning_rate: 1.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1, epochs: 5, early_stopping_patience: 2}}:
+  # 4.6 % of the amortisation gap recovered.)
+  # Rubin VAE with inverse-variance input and extra encoder updates (2026-11-29, Anna / GPT; one training, no
+  # pilot): flat8 + MLP head 128 trained from scratch, decoder included; the six Rubin inverse variances as input
+  # channels log1p(ivar / median positive train ivar of the band) (ivar_input; invalid pixels 0; augmented with
+  # the image and the PSF; deblend/ivar_stats.json); the likelihood keeps the original ivar. One encoder-only
+  # update before every 4th joint update, same batch and ELBO, decoder frozen in it (encoder_extra_every, after He
+  # et al. 2019); learning rate and KL warm-up indexed on the joint updates. Recipe of dbl2_rubin_vae_flat8:
+  # beta = 1, KL warm-up 10 %, warm-up 2 % + cosine, 20 epochs, the same clipping.
+  rubin_vae: {beta: 1.0, kl_warmup_frac: 0.1, encoder: flat8, head_hidden: 128, ivar_input: true,
+              encoder_extra_every: 4, train: {global_clipnorm: 1.06e+6}}
   # K1 dbl3: Euclid flat8 (4 levels) -> flatten 8 192 -> Dense 128 + PReLU (embed_proj) -> diagonal head; decoder
   # unchanged; from scratch. (dbl2_k1: the conv encoder, ConvEmbedder 256.)
   k1: {beta: 1.0, kl_warmup_frac: 0.1, mask_augment_prob: 0.0, mask_pool_size: 5000, encoder: flat8, embed_proj: 128,

@@ -123,7 +123,9 @@ def export(cfg, ref="dbl2_rubin_vae", new="dbl2_rubin_vae_flat8", n=128, min_snr
         enc, dec, sr = load_rubin_vae(cfg, run_)
         scale = jnp.asarray(sr, jnp.float32)
         c = None if x.get("r_psf") is None else jnp.asarray(x["r_psf"])
-        rec = np.asarray(jax.jit(lambda xi, c, enc=enc, dec=dec: dec(enc(xi, cond=c)[0], cond=c) * scale)(
+        # (an encoder with inverse-variance input channels also takes the likelihood weights)
+        kw = {} if getattr(enc, "ivar_scale", None) is None else dict(w=jnp.asarray(x["r_w"]))
+        rec = np.asarray(jax.jit(lambda xi, c, enc=enc, dec=dec, kw=kw: dec(enc(xi, cond=c, **kw)[0], cond=c) * scale)(
             jnp.asarray(x["r_in"]), c))
         imgs[tag] = rec[..., ib].astype(np.float32)
         note(f"{tag} ({run_}): reconstructions at mu ({jax.devices()[0].platform})")

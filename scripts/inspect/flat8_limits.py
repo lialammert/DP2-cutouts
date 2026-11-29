@@ -74,6 +74,11 @@ def note(msg):
     print(f"[{time.time() - T0:6.1f} s, peak {rss:5.1f} GB] {msg}", flush=True)
 
 
+def enc_w(enc, w):
+    # The likelihood weights for an encoder that reads the inverse variances (ImageEncoder.ivar_scale), else nothing.
+    return {} if getattr(enc, "ivar_scale", None) is None else dict(w=w)
+
+
 def out_dir(cfg, out=None):
     from dp2_cutouts.deblend import data
     p = Path(out or (data.deblend_dir(cfg) / "diagnostics" / "flat8_limits"))
@@ -98,6 +103,12 @@ def style(a, title, xlabel=None, ylabel=None):
         a.set_ylabel(ylabel, color=INK)
 
 
+def set_labels(ref, new):
+    # Labels of the two compared runs (the defaults describe the original / flat8 pair of the first diagnostics).
+    if (ref, new) != ("dbl2_rubin_vae", "dbl2_rubin_vae_flat8"):
+        LABEL.update(original=str(ref), new=str(new))
+
+
 def group_labels(snr):
     def one(s):
         for lo, hi in GROUPS:
@@ -117,6 +128,7 @@ def latent(cfg, ref="dbl2_rubin_vae", new="dbl2_rubin_vae_flat8", psf_dir=None, 
     from dp2_cutouts.deblend import data
     from latent_refine_test import converged, load_rubin_vae
     out = out_dir(cfg, out)
+    set_labels(ref, new)
     inp = np.load(true_psf_dir(cfg, psf_dir) / "inputs.npz")
     rows = np.asarray(inp["rows"])
     cols = list(dict.fromkeys(list(data.train_columns(cfg, "d1")) + ["snr_i"]))
@@ -136,7 +148,8 @@ def latent(cfg, ref="dbl2_rubin_vae", new="dbl2_rubin_vae_flat8", psf_dir=None, 
         enc, dec, sr = load_rubin_vae(cfg, run_)
         scale = jnp.asarray(sr, jnp.float32)
         t_start = time.time()
-        mu0, lv0 = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc(jnp.asarray(x["r_in"]), cond=c))
+        mu0, lv0 = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc(jnp.asarray(x["r_in"]), cond=c,
+                                                                         **enc_w(enc, w)))
         B, d = mu0.shape
 
         def decode(z, dec=dec, scale=scale):
@@ -259,6 +272,7 @@ def ci_str(d, f="{:+.3f}"):
 def analyse_latent(cfg, out, inp, P, boot, rng):
     L = dict(np.load(out / "latent_opt.npz"))
     meta = json.loads(str(L["meta"]))
+    set_labels(meta["ref"], meta["new"])
     if not np.array_equal(L["rows"], inp["rows"]):
         raise RuntimeError("latent_opt.npz and true_psf/inputs.npz are not on the same galaxies")
     valid = inp["valid"].astype(bool)
@@ -311,6 +325,9 @@ def analyse_latent(cfg, out, inp, P, boot, rng):
                         r[f"{t}/{s}"][f"{est}/m_{comp}"] = civ(pt[0], bt[:, 0])
                         r[f"{t}/{s}"][f"{est}/c_{comp}"] = civ(pt[1], bt[:, 1])
                         r[f"{t}/{s}"][f"{est}/abs_de_{comp}"] = float(np.median(np.abs(b[ii] - a[ii])))
+                        sxx = float(((a[ii] - a[ii].mean()) ** 2).sum())
+                        r[f"{t}/{s}"][f"{est}/R2id_{comp}"] = float(1 - ((b[ii] - a[ii]) ** 2).sum() / sxx)
+                        r[f"{t}/{s}"][f"{est}/rho2_{comp}"] = float(np.corrcoef(a[ii], b[ii])[0, 1] ** 2)
                 mo = q["mom"]
                 ok = np.isfinite(mo["sigma"][gi]) & np.isfinite(obs_m["sigma"][gi])
                 r[f"{t}/{s}"]["size_ratio_median"] = float(np.median(mo["sigma"][gi][ok] / obs_m["sigma"][gi][ok]))
@@ -676,7 +693,10 @@ def print_analyse(lat, mom):
                 for s in ("before", "after"):
                     q = r[f"{t}/{s}"]
                     print(f"    {LABEL[t]:16s} {s:6s} NLL {q['nll']:9.1f} KL {q['kl']:6.1f} ELBO {q['elbo']:9.1f}  "
-                          f"size {q['size_ratio_median']:.3f} centroid {q['centroid_offset_median_px']:.3f} px")
+                          f"size {q['size_ratio_median']:.3f} centroid {q['centroid_offset_median_px']:.3f} px  "
+                          f"D(mu) R2id / rho2: e1 {q.get('dmu/R2id_e1', float('nan')):.3f} / "
+                          f"{q.get('dmu/rho2_e1', float('nan')):.3f}, e2 {q.get('dmu/R2id_e2', float('nan')):.3f} / "
+                          f"{q.get('dmu/rho2_e2', float('nan')):.3f}")
                     for est in ("dmu", "samples_mean", "mean_image"):
                         print(f"      {est:13s} m1 {ci_str(q.get(f'{est}/m_e1'))}  m2 {ci_str(q.get(f'{est}/m_e2'))}"
                               f"  c1 {ci_str(q.get(f'{est}/c_e1'), '{:+.4f}')}  c2 {ci_str(q.get(f'{est}/c_e2'), '{:+.4f}')}"
@@ -937,7 +957,7 @@ def head_eval(cfg, run=None, psf_dir=None, out=None, boot=3000, seed=0, speed_re
     flux, w = jnp.asarray(x["r_flux"]), jnp.asarray(x["r_w"])
     scale = jnp.asarray(sr, jnp.float32)
     r_in = jnp.asarray(x["r_in"])
-    mu, lv = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc(r_in, cond=c))
+    mu, lv = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc(r_in, cond=c, **enc_w(enc, w)))
     B, d = mu.shape
     eps = jax.random.normal(jax.random.fold_in(jax.random.PRNGKey(int(meta["seed"])), 1),
                             (B, int(meta["eval_draws"]), d))                       # the draws of step 1
@@ -957,14 +977,14 @@ def head_eval(cfg, run=None, psf_dir=None, out=None, boot=3000, seed=0, speed_re
     nll, kl = (np.asarray(a) for a in jax.jit(terms)(mu, lv))
     dmu = np.asarray(jax.jit(lambda m: decode(m[:, None])[:, 0, ..., ib])(mu)).astype(np.float32)
     # consistency: flat8's encoder here gives the "before" terms of step 1
-    mu_f, lv_f = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc_f(r_in, cond=c))
+    mu_f, lv_f = (jnp.asarray(ops.convert_to_numpy(a)) for a in enc_f(r_in, cond=c, **enc_w(enc_f, w)))
     nf, kf = (np.asarray(a) for a in jax.jit(terms)(mu_f, lv_f))
     dev = float(np.max(np.abs((nf + kf) - (L["new_before_nll"] + L["new_before_kl"]))))
     note(f"posteriors and ELBO terms of {run} (flat8's step-1 ELBO reproduced within {dev:.2e} nats)")
     # inference time of the two encoders (one compiled batch)
     speed = {}
     for tag, e_ in (("flat8", enc_f), ("new", enc)):
-        f = jax.jit(lambda xi, cc, e_=e_: e_(xi, cond=cc))
+        f = jax.jit(lambda xi, cc, e_=e_: e_(xi, cond=cc, **enc_w(e_, w)))
         jax.block_until_ready(f(r_in, c))
         t = time.perf_counter()
         for _ in range(int(speed_reps)):
@@ -1158,6 +1178,7 @@ def main():
     ap.add_argument("--ref", default="dbl2_rubin_vae")
     ap.add_argument("--new", default="dbl2_rubin_vae_flat8")
     ap.add_argument("--max-gpu-s", type=float, default=300.0)
+    ap.add_argument("--psf-dir", help="folder of true_psf_regauss.py (default <deblend>/diagnostics/true_psf)")
     ap.add_argument("--probes-dir")
     ap.add_argument("--boot", type=int, default=3000)
     ap.add_argument("--out")
@@ -1165,13 +1186,13 @@ def main():
     from dp2_cutouts.mlconfig import MLConfig
     cfg = MLConfig.load(a.config, [])
     if a.step == "latent":
-        latent(cfg, a.ref, a.new, out=a.out, max_gpu_s=a.max_gpu_s)
+        latent(cfg, a.ref, a.new, psf_dir=a.psf_dir, out=a.out, max_gpu_s=a.max_gpu_s)
     elif a.step == "probes":
         probes(cfg, a.probes_dir, a.ref, a.new, out=a.out)
     elif a.step == "head_eval":
         head_eval(cfg, a.run, out=a.out, boot=a.boot)
     else:
-        analyse(cfg, out=a.out, boot=a.boot)
+        analyse(cfg, psf_dir=a.psf_dir, out=a.out, boot=a.boot)
 
 
 if __name__ == "__main__":

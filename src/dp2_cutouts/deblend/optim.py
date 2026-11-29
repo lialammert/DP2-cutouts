@@ -96,6 +96,11 @@ class DeblendAdam(keras.optimizers.Adam):
         self.gn_hist_epoch = self.add_variable((nb,), name="grad_norm_hist_epoch")
         self.gn_hist_all = self.add_variable((nb,), name="grad_norm_hist_all")
         self.gn_hist_steady = self.add_variable((nb,), name="grad_norm_hist_steady")
+        # Encoder-only extra updates (models.ImageVAE.encoder_extra_every): their count, clipped count and summed
+        # gradient norm, kept apart from the joint updates' statistics.
+        self.extra_count = self.add_variable((), name="extra_count")
+        self.extra_clipped = self.add_variable((), name="extra_clipped")
+        self.extra_norm_sum = self.add_variable((), name="extra_norm_sum")
 
     def _clip_gradients(self, grads):
         # Norm of the whole gradient before clipping, recorded at every update (sum, max, count, clipped count,
@@ -143,6 +148,10 @@ class DeblendAdam(keras.optimizers.Adam):
                    clipped_frac=float(ops.convert_to_numpy(self.gn_clipped)) / max(n, 1.0), updates=n,
                    grad_norm_nonfinite=float(ops.convert_to_numpy(self.gn_nonfinite)))
         out.update({f"grad_norm_{k}": v for k, v in hist_quantiles(ops.convert_to_numpy(self.gn_hist_epoch)).items()})
+        ne = float(ops.convert_to_numpy(self.extra_count))
+        if ne > 0:
+            out.update(extra_updates=ne, extra_clipped_frac=float(ops.convert_to_numpy(self.extra_clipped)) / ne,
+                       extra_grad_norm_mean=float(ops.convert_to_numpy(self.extra_norm_sum)) / ne)
         return out
 
     def run_histograms(self):
@@ -153,7 +162,8 @@ class DeblendAdam(keras.optimizers.Adam):
                     steady=dict(counts=h_st.tolist(), n=int(h_st.sum()), **hist_quantiles(h_st)))
 
     def reset_stats(self):
-        for v in (self.gn_sum, self.gn_max, self.gn_count, self.gn_clipped, self.gn_nonfinite):
+        for v in (self.gn_sum, self.gn_max, self.gn_count, self.gn_clipped, self.gn_nonfinite, self.extra_count,
+                  self.extra_clipped, self.extra_norm_sum):
             v.assign(0.0)
         self.gn_hist_epoch.assign(ops.zeros(self.gn_hist_epoch.shape))
 

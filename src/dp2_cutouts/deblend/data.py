@@ -169,6 +169,34 @@ def psf_features(raw, ks, flips, stats):
     return np.where(np.isfinite(v), v, 0.0).astype(np.float32)
 
 
+# ----------------------------------------------------------------------------- inverse-variance input (2026-11-29)
+def load_ivar_stats(cfg, n_rows=20000, seed=0):
+    # Per-band scale of the Rubin inverse variances given to an encoder (deblend.rubin_vae.ivar_input): the median
+    # of the positive likelihood weights r_w (ivar on the observed pixels of the target) over n_rows random D1 train
+    # rows, read by the D1 loader without augmentation (the medians do not depend on it). Written once to
+    # deblend/ivar_stats.json; every run reads that file (and records the values in its run.json).
+    p = deblend_dir(cfg) / "ivar_stats.json"
+    if p.exists():
+        return json.loads(p.read_text())
+    st = Store(cfg.dataset_dir("d1"), list(train_columns(cfg, "d1")), shared=True)
+    keep, _ = d1_keep(cfg, st.meta)
+    rows = np.flatnonzero((st.meta["split"] == "train").to_numpy() & np.asarray(keep, bool))
+    rows = np.sort(np.random.default_rng(seed).choice(rows, min(int(n_rows), len(rows)), replace=False))
+    ds = D1Batches(cfg, "train", 512, False, indices=rows, fields=("rubin",), meta_columns=list(st.meta.columns))
+    vals = [[] for _ in cfg["rubin"]["bands"]]
+    for i in range(len(ds)):
+        w = np.asarray(ds[i][0]["r_w"])
+        for b in range(w.shape[-1]):
+            v = w[..., b]
+            vals[b].append(v[v > 0].astype(np.float64))
+    scale = [float(np.median(np.concatenate(v))) for v in vals]
+    s = dict(bands=list(cfg["rubin"]["bands"]), scale=scale, n_rows=int(len(rows)),
+             definition="median of the positive likelihood weights r_w (ivar of the observed target pixels), D1 train")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(p, s)
+    return s
+
+
 # ----------------------------------------------------------------------------- fixed validation draws (2026-11-28)
 VAL_NOISE_SEED = 20261128
 

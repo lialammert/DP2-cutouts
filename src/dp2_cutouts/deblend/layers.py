@@ -141,8 +141,12 @@ class FlatEmbedder(keras.Model):
         self.mc_dropout = bool(mc_dropout)
         self.drop = layers.Dropout(self.rate) if self.rate > 0 else None
 
-    def call(self, x, cond=None, training=False):
+    def call(self, x, cond=None, training=False, aux=None):
+        # aux (B, n, n, k): extra input channels appended after the flux normalisation (the Rubin VAE's normalised
+        # inverse variances, 2026-11-29).
         x = normalise_input(x)
+        if aux is not None:
+            x = ops.concatenate([x, ops.cast(aux, x.dtype)], axis=-1)
         for b in self.blocks:
             x = b(x)
         if self.dil is not None:
