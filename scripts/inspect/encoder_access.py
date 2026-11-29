@@ -996,6 +996,188 @@ def subspace(cfg, out=None, k=5):
     return res
 
 
+def stiff_split(cfg, out=None, k=5, tag="enc", boot=2000, seed=0):
+    # What do the k common stiff directions carry? (2026-11-29.) U_k: the top-k eigenvectors of the mean projector of
+    # the 16 matrices G (at mu_enc) of latent_geometry.npz. On the OTHER evaluation galaxies, the optimal correction
+    # dmu = mu_opt - mu_enc split into its stiff part U U^T dmu and its complement; four configurations with logvar
+    # kept at the encoder's: mu_enc, mu_enc + stiff, mu_enc + complement, mu_opt. ELBO on the stored evaluation
+    # draws (gap: (mu_opt, logvar_enc) - (mu_enc, logvar_enc)), REGAUSS e1, e2 with the full PSF models, i-band
+    # aperture flux, HSM size and centroid against the observation; per S/N group, paired bootstrap. Nothing
+    # assumes the two parts add up.
+    import jax
+    import jax.numpy as jnp
+
+    import flat8_limits as fl
+    from dp2_cutouts.pairs import common
+    from latent_refine_test import load_rubin_vae
+    out = Path(out or diag_dir(cfg, "encoder_access"))
+    Zg = dict(np.load(out / "latent_geometry.npz"))
+    Z = dict(np.load(out / "encoder_access_extract.npz"))
+    meta = json.loads(str(Z["meta"]))
+    L = dict(np.load(Path(meta["latent"]) / "latent_opt.npz"))
+    lmeta = json.loads(str(L["meta"]))
+    pd_ = fl.true_psf_dir(cfg)
+    inp = dict(np.load(pd_ / "inputs.npz"))
+    P = fl.load_true_psf(pd_, inp)
+    G = Zg[f"G_{tag}"]
+    Us = []
+    for Gi in G:
+        _, V = np.linalg.eigh(Gi)
+        Us.append(V[:, ::-1][:, :k])
+    Pm = np.mean([u @ u.T for u in Us], 0)
+    _, V = np.linalg.eigh(Pm)
+    U = V[:, ::-1][:, :k]
+    n128 = len(L["snr_i"])
+    keep = np.setdiff1d(np.arange(n128), Zg["rows"])
+    B = len(keep)
+    d = U.shape[0]
+    mu0, lv0, mu1 = (np.asarray(L[f"original_{q}"][keep], np.float64) for q in ("mu0", "lv0", "mu1"))
+    dmu = mu1 - mu0
+    stiff = dmu @ U @ U.T
+    configs = dict(mu_enc=mu0, stiff=mu0 + stiff, complement=mu0 + (dmu - stiff), mu_opt=mu1)
+    _, dec, sr = load_rubin_vae(cfg, lmeta["ref"])
+    ib = list(cfg["rubin"]["bands"]).index("i")
+    flux, w = jnp.asarray(Z["flux128"][keep]), jnp.asarray(Z["w128"][keep])
+    c = jnp.asarray(Z["psf128"][keep]) if Z["psf128"].size else None
+    scale = jnp.asarray(sr, jnp.float32)
+    eps = jax.random.normal(jax.random.fold_in(jax.random.PRNGKey(int(lmeta["seed"])), 1),
+                            (n128, int(lmeta["eval_draws"]), d))[keep]
+    K = eps.shape[1]
+    lvj = jnp.asarray(lv0, jnp.float32)
+
+    def terms(mu):
+        z = mu[:, None] + jnp.exp(0.5 * lvj)[:, None] * eps
+        cK = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
+        img = (dec(z.reshape(B * K, d), cond=cK) * scale).reshape(B, K, *flux.shape[1:])
+        nll = 0.5 * jnp.sum(w[:, None] * (flux[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
+        kl = 0.5 * jnp.sum(jnp.exp(lvj) + mu ** 2 - 1.0 - lvj, axis=1)
+        return nll, kl
+
+    tj = jax.jit(terms)
+    dj = jax.jit(lambda mu: dec(mu, cond=c)[..., ib] * scale[ib])
+    t0 = time.time()
+    meas = {}
+    valid = inp["valid"][keep].astype(bool)
+    psfs = [P["kernel"][i] for i in keep]
+    obs = inp["img_obs"][keep]
+    n_ = obs.shape[1]
+    cc = (n_ - 1) / 2.0
+    rr, cl = np.indices((n_, n_))
+    ap = (rr - cc) ** 2 + (cl - cc) ** 2 <= 6.0 ** 2
+    obs_m = fl.moments_table(obs, valid)
+    obs_flux = (obs * ap).sum((1, 2))
+    eo = fl.finite_e(np.array([fl.regauss(obs[i], valid[i], psfs[i])[:2] for i in range(B)]))
+    for name, mu in configs.items():
+        mj = jnp.asarray(mu, jnp.float32)
+        nll, kl = (np.asarray(a) for a in tj(mj))
+        im = np.asarray(dj(mj)).astype(np.float32)
+        mom = fl.moments_table(im, valid)
+        meas[name] = dict(elbo=-(nll + kl), e=fl.finite_e(np.array([fl.regauss(im[i], valid[i], psfs[i])[:2]
+                                                                     for i in range(B)])),
+                          flux=(im * ap).sum((1, 2)) / obs_flux - 1, size=mom["sigma"] / obs_m["sigma"] - 1,
+                          centroid=np.hypot(mom["x"] - obs_m["x"], mom["y"] - obs_m["y"]))
+    note(f"{len(configs)} configurations on {B} galaxies ({time.time() - t0:.0f} s); stiff subspace from "
+         f"{len(G)} matrices at mu_{tag}")
+    snr = L["snr_i"][keep]
+    rng = np.random.default_rng(seed)
+    res = dict(run=lmeta["ref"], n=int(B), k=int(k), subspace_from=f"mean projector of {len(G)} G at mu_{tag}",
+               share_of_dmu_in_stiff=float(np.median((stiff ** 2).sum(1) / (dmu ** 2).sum(1))), groups={})
+    for g, m in (("100-200", snr < 200), (">=200", snr >= 200), ("all", np.ones(B, bool))):
+        gi = np.flatnonzero(m)
+        idx = rng.integers(0, len(gi), (boot, len(gi)))
+        gap = meas["mu_opt"]["elbo"][gi] - meas["mu_enc"]["elbo"][gi]
+        r = dict(n=int(len(gi)), configs={})
+        for name in configs:
+            q = meas[name]
+            gain = q["elbo"][gi] - meas["mu_enc"]["elbo"][gi]
+            s = dict(gap_recovered=civ(gain.sum() / gap.sum(), gain[idx].sum(1) / gap[idx].sum(1)))
+            for j, comp in enumerate(("e1", "e2")):
+                ok = np.isfinite(eo[gi, j])
+                for nm in configs:
+                    ok &= np.isfinite(meas[nm]["e"][gi, j])
+                ii = gi[ok]
+                bi = rng.integers(0, len(ii), (boot, len(ii)))
+                x, y, y0 = eo[ii, j], q["e"][ii, j], meas["mu_enc"]["e"][ii, j]
+                r2, rho = r2_rho(x, y)
+                br, bh = boot_r2(x, y, bi)
+                br0, bh0 = boot_r2(x, y0, bi)                     # the same resamples: paired differences
+                pt, bt = fl.mc_boot(x, y, bi)
+                s[f"R2id_{comp}"] = dict(value=r2, ci=list(np.nanpercentile(br, [2.5, 97.5])))
+                s[f"rho2_{comp}"] = dict(value=rho, ci=list(np.nanpercentile(bh, [2.5, 97.5])))
+                s[f"rho2_{comp}_minus_enc"] = civ(rho - r2_rho(x, y0)[1], bh - bh0)
+                s[f"m_{comp}"], s[f"c_{comp}"] = civ(pt[0], bt[:, 0]), civ(pt[1], bt[:, 1])
+            for nm, v in (("flux", q["flux"]), ("size", q["size"]), ("centroid_px", q["centroid"])):
+                vv = v[gi]
+                s[f"{nm}_median"] = civ(np.nanmedian(vv), np.nanmedian(vv[idx], 1))
+                if nm != "centroid_px":
+                    s[f"{nm}_abs_median"] = civ(np.nanmedian(np.abs(vv)), np.nanmedian(np.abs(vv[idx]), 1))
+            r["configs"][name] = s
+        gs = meas["stiff"]["elbo"][gi] - meas["mu_enc"]["elbo"][gi]
+        gc = meas["complement"]["elbo"][gi] - meas["mu_enc"]["elbo"][gi]
+        r["sum_of_parts_over_full"] = civ((gs + gc).sum() / gap.sum(), (gs + gc)[idx].sum(1) / gap[idx].sum(1))
+        res["groups"][g] = r
+    (out / "stiff_split.json").write_text(json.dumps(clean(res), indent=1))
+    print_stiff_split(res)
+    fig = plot_stiff_split(res, out / "stiff_split.png")
+    fl.to_wandb("stiff subspace split", {"stiff_split/figure": fig})
+    note(f"written to {out}")
+    return res
+
+
+def print_stiff_split(res):
+    print(f"\nOptimal correction split on the {res['k']} common stiff directions ({res['subspace_from']}): "
+          f"{res['run']}, {res['n']} galaxies not used to build the subspace; logvar = the encoder's everywhere; "
+          f"median share of |dmu|^2 in the stiff part {res['share_of_dmu_in_stiff']:.3f}")
+    for g, r in res["groups"].items():
+        print(f"\n  S/N_i {g} (n = {r['n']}); stiff + complement gains / full gain "
+              f"{r['sum_of_parts_over_full']['value']:.3f} [{r['sum_of_parts_over_full']['ci'][0]:.3f}, "
+              f"{r['sum_of_parts_over_full']['ci'][1]:.3f}]")
+        print(f"  {'config':>11s} {'gap recovered':>22s} {'rho2 e1 (- enc)':>24s} {'rho2 e2 (- enc)':>24s} "
+              f"{'m1':>7s} {'m2':>7s} {'c1':>8s} {'c2':>8s} {'|flux|':>7s} {'|size|':>7s} {'cen px':>7s}")
+        for name, s in r["configs"].items():
+            gr = s["gap_recovered"]
+
+            def rho(comp):
+                a, b_ = s[f"rho2_{comp}"]["value"], s[f"rho2_{comp}_minus_enc"]
+                return f"{a:.3f} ({b_['value']:+.3f} [{b_['ci'][0]:+.3f},{b_['ci'][1]:+.3f}])"
+            print(f"  {name:>11s} {gr['value']:+.3f} [{gr['ci'][0]:+.2f},{gr['ci'][1]:+.2f}] {rho('e1'):>24s} "
+                  f"{rho('e2'):>24s} {s['m_e1']['value']:+.3f} {s['m_e2']['value']:+.3f} {s['c_e1']['value']:+.4f} "
+                  f"{s['c_e2']['value']:+.4f} {s['flux_abs_median']['value']:7.4f} {s['size_abs_median']['value']:7.4f} "
+                  f"{s['centroid_px_median']['value']:7.3f}")
+
+
+def plot_stiff_split(res, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    import flat8_limits as fl
+    names = ("mu_enc", "stiff", "complement", "mu_opt")
+    col = dict(mu_enc=fl.SOFT, stiff=fl.ORIGINAL_COLOR, complement=fl.NEW_COLOR, mu_opt="#00b894")
+    panels = (("gap_recovered", "fraction of the gap (μ only)"), ("rho2_e1", "ρ² e1"), ("rho2_e2", "ρ² e2"),
+              ("m_e2", "m2"), ("flux_abs_median", "median |flux error|"), ("centroid_px_median", "median centroid offset (px)"))
+    fig, ax = plt.subplots(2, 3, figsize=(19, 9.5))
+    groups = list(res["groups"])
+    for a, (key, title) in zip(ax.ravel(), panels):
+        for gi_, g in enumerate(groups):
+            for j, nm in enumerate(names):
+                fl.errbar(a, gi_ + (j - 1.5) * 0.18, res["groups"][g]["configs"][nm][key], col[nm], "o",
+                          label=nm if gi_ == 0 else None)
+        a.set_xticks(range(len(groups)))
+        a.set_xticklabels([f"S/N {g}" for g in groups])
+        if key in ("gap_recovered", "m_e2"):
+            a.axhline(0, color=fl.INK, lw=0.8)
+        a.legend(fontsize=7, frameon=False)
+        fl.style(a, title)
+    fig.suptitle(f"Optimal correction on the {res['k']} common stiff directions vs the other {32 - res['k']} — "
+                 f"{res['n']} galaxies, logvar of the encoder, true PSF; 95 % paired bootstrap", fontsize=12.5,
+                 color=fl.INK, x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
+
+
 def print_subspace(res):
     print(f"\nStiff subspaces (top {res['k']} eigenvectors of G, d = {res['d']}, {res['n']} galaxies); random overlap "
           f"{res['random_overlap']:.3f}")
@@ -1290,7 +1472,7 @@ def plot_B(res, path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("step", choices=("extract", "probe", "alpha_scan", "geometry", "subspace"))
+    ap.add_argument("step", choices=("extract", "probe", "alpha_scan", "geometry", "subspace", "stiff_split"))
     ap.add_argument("--probes-dir")
     ap.add_argument("--out")
     ap.add_argument("--max-gpu-s", type=float, default=300.0)
@@ -1305,6 +1487,8 @@ def main():
         geometry(cfg, a.out)
     elif a.step == "subspace":
         subspace(cfg, a.out)
+    elif a.step == "stiff_split":
+        stiff_split(cfg, a.out)
     else:
         probe(cfg, a.out)
 

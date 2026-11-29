@@ -1649,6 +1649,7 @@ def test_encoder_access_extract_and_probe_on_the_tiny_vaes(cfg, tmp_path):
         scan = ea.alpha_scan(c2, out=out, boot=20)
         geo = ea.geometry(c2, out=out, n_per_group=3)
         sub = ea.subspace(c2, out=out, k=2)
+        spl = ea.stiff_split(c2, out=out, k=2, boot=20)
     finally:
         sys.path.remove(str(d))
         for name in ("true_psf_regauss", "encoder_probes", "flat8_limits", "encoder_access"):
@@ -1663,6 +1664,9 @@ def test_encoder_access_extract_and_probe_on_the_tiny_vaes(cfg, tmp_path):
     assert geo["n"] >= 1 and len(geo["per_galaxy"][0]["enc"]["eig"]) == dl
     assert all(e >= 1 - 1e-6 for e in geo["per_galaxy"][0]["enc"]["eig"])            # G = J^T W J + I
     assert (out / "latent_geometry.png").stat().st_size > 0 and (out / "latent_geometry.npz").exists()
+    cf = spl["groups"]["all"]["configs"]
+    assert cf["mu_enc"]["gap_recovered"]["value"] == 0 and abs(cf["mu_opt"]["gap_recovered"]["value"] - 1) < 1e-6
+    assert (out / "stiff_split.png").exists()
     O = np.asarray(sub["tags"]["enc"]["overlap"])
     assert np.allclose(np.diag(O), 1.0) and np.allclose(O, O.T) and (out / "latent_subspace.png").exists()
     assert abs(sum(sub["tags"]["enc"]["mean_projector_spectrum"]) - 2) < 1e-6     # trace of a mean of rank-2 projectors
