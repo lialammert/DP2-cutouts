@@ -1138,6 +1138,137 @@ def stiff_split(cfg, out=None, k=5, tag="enc", boot=2000, seed=0):
     return res
 
 
+def amp_refit(cfg, out=None, k=5, tag="enc", boot=2000, seed=0, chunk=16):
+    # Does an analytic amplitude refit remove the likelihood penalty of the partial corrections? (2026-11-29.) The 112
+    # galaxies and four configurations of stiff_split (logvar irrelevant here: the mean reconstruction D(mu) only),
+    # decoded again (448 images, written to amp_refit_images.npz). Per reconstruction and band, a* = D^T W x / D^T W
+    # D (W the true ivar on the valid pixels); before / after a*: chi^2 per pixel and the likelihood
+    # 0.5 sum W (x - a D)^2, the fraction of the raw gap NLL(mu_enc) - NLL(mu_opt) recovered, i-band aperture flux
+    # error, REGAUSS e1, e2 (invariant to a > 0: checked), a* distributions; per S/N group, bootstrap. A
+    # deterministic surrogate of the ELBO's likelihood term (no draws).
+    import jax
+    import jax.numpy as jnp
+
+    import flat8_limits as fl
+    from latent_refine_test import load_rubin_vae
+    out = Path(out or diag_dir(cfg, "encoder_access"))
+    Zg = dict(np.load(out / "latent_geometry.npz"))
+    with np.load(out / "encoder_access_extract.npz") as zf:
+        Z = {key: zf[key] for key in ("meta", "flux128", "w128", "psf128")}
+    meta = json.loads(str(Z["meta"]))
+    L = dict(np.load(Path(meta["latent"]) / "latent_opt.npz"))
+    lmeta = json.loads(str(L["meta"]))
+    pd_ = fl.true_psf_dir(cfg)
+    inp = dict(np.load(pd_ / "inputs.npz"))
+    P = fl.load_true_psf(pd_, inp)
+    Us = [np.linalg.eigh(Gi)[1][:, ::-1][:, :k] for Gi in Zg[f"G_{tag}"]]
+    U = np.linalg.eigh(np.mean([u @ u.T for u in Us], 0))[1][:, ::-1][:, :k]
+    n128 = len(L["snr_i"])
+    keep = np.setdiff1d(np.arange(n128), Zg["rows"])
+    B = len(keep)
+    mu0, mu1 = (np.asarray(L[f"original_{q}"][keep], np.float64) for q in ("mu0", "mu1"))
+    dmu = mu1 - mu0
+    stiff = dmu @ U @ U.T
+    configs = dict(mu_enc=mu0, stiff=mu0 + stiff, complement=mu0 + (dmu - stiff), mu_opt=mu1)
+    _, dec, sr = load_rubin_vae(cfg, lmeta["ref"])
+    ib = list(cfg["rubin"]["bands"]).index("i")
+    x, w = Z["flux128"][keep].astype(np.float64), Z["w128"][keep].astype(np.float64)
+    c = Z["psf128"][keep] if Z["psf128"].size else None
+    scale = jnp.asarray(sr, jnp.float32)
+    djc = jax.jit(lambda mu, c_: dec(mu, cond=c_) * scale)
+    valid = w > 0
+    npix = np.maximum(valid.sum((1, 2, 3)), 1)
+    n_ = x.shape[1]
+    cc = (n_ - 1) / 2.0
+    rr, cl = np.indices((n_, n_))
+    ap = (rr - cc) ** 2 + (cl - cc) ** 2 <= 6.0 ** 2
+    obs_flux = (x[..., ib] * ap).sum((1, 2))
+    psfs = [P["kernel"][i] for i in keep]
+    vi = inp["valid"][keep].astype(bool)
+    eo = fl.finite_e(np.array([fl.regauss(inp["img_obs"][i], vi[i], psfs[i])[:2] for i in range(B)]))
+    t0 = time.time()
+    meas, imgs = {}, {}
+    for name, mu in configs.items():
+        D = np.concatenate([np.asarray(djc(jnp.asarray(mu[s:s + chunk], jnp.float32),
+                                           None if c is None else jnp.asarray(c[s:s + chunk])))
+                            for s in range(0, B, chunk)]).astype(np.float64)
+        imgs[name] = D.astype(np.float32)
+        a = (w * D * x).sum((1, 2)) / np.maximum((w * D * D).sum((1, 2)), 1e-300)      # (B, bands)
+        q = {}
+        for st_, Dm in (("raw", D), ("refit", D * a[:, None, None, :])):
+            r2 = (w * (x - Dm) ** 2)
+            q[st_] = dict(nll=0.5 * r2.sum((1, 2, 3)), chi2=r2.sum((1, 2, 3)) / npix,
+                          flux=(Dm[..., ib] * ap).sum((1, 2)) / obs_flux - 1,
+                          e=fl.finite_e(np.array([fl.regauss(Dm[i, ..., ib].astype(np.float32), vi[i], psfs[i])[:2]
+                                                  for i in range(B)])))
+        q["a"] = a
+        meas[name] = q
+    note(f"{len(configs)} x {B} reconstructions decoded and refitted ({time.time() - t0:.0f} s)")
+    np.savez_compressed(out / "amp_refit_images.npz", rows=keep, **imgs)
+    e_dev = max(float(np.nanmax(np.abs(meas[k_]["raw"]["e"] - meas[k_]["refit"]["e"]))) for k_ in configs)
+    snr = L["snr_i"][keep]
+    rng = np.random.default_rng(seed)
+    bands = list(cfg["rubin"]["bands"])
+    res = dict(run=lmeta["ref"], n=int(B), shape_invariance_max_abs=e_dev, bands=bands, groups={})
+    for g, m in (("100-200", snr < 200), (">=200", snr >= 200), ("all", np.ones(B, bool))):
+        gi = np.flatnonzero(m)
+        if len(gi) < 2:
+            continue
+        idx = rng.integers(0, len(gi), (boot, len(gi)))
+        gap = meas["mu_enc"]["raw"]["nll"][gi] - meas["mu_opt"]["raw"]["nll"][gi]
+        r = dict(n=int(len(gi)), configs={})
+        for name in configs:
+            s = {}
+            for st_ in ("raw", "refit"):
+                q = meas[name][st_]
+                gain = meas["mu_enc"]["raw"]["nll"][gi] - q["nll"][gi]
+                s[st_] = dict(likelihood_gap_recovered=civ(gain.sum() / gap.sum(), gain[idx].sum(1) / gap[idx].sum(1)),
+                              chi2_median=float(np.median(q["chi2"][gi])),
+                              flux_abs_median=civ(np.nanmedian(np.abs(q["flux"][gi])),
+                                                  np.nanmedian(np.abs(q["flux"][gi][idx]), 1)))
+                for j, comp in enumerate(("e1", "e2")):
+                    xx, yy = eo[gi, j], q["e"][gi, j]
+                    ok = np.isfinite(xx) & np.isfinite(yy)
+                    rho = r2_rho(xx, yy)[1]
+                    pt, _ = fl.mc_boot(xx[ok], yy[ok], rng.integers(0, ok.sum(), (2, ok.sum())))
+                    s[st_][f"rho2_{comp}"], s[st_][f"m_{comp}"], s[st_][f"c_{comp}"] = rho, float(pt[0]), float(pt[1])
+            a = meas[name]["a"][gi]
+            s["a_median"] = np.median(a, 0).tolist()
+            s["a_p16"] = np.percentile(a, 16, 0).tolist()
+            s["a_p84"] = np.percentile(a, 84, 0).tolist()
+            r["configs"][name] = s
+        res["groups"][g] = r
+    (out / "amp_refit.json").write_text(json.dumps(clean(res), indent=1))
+    print_amp_refit(res)
+    fl.to_wandb("amplitude refit", {}, tables={"amp_refit/table": (
+        ["snr", "config", "state", "lik_gap_recovered", "chi2", "flux_abs", "rho2_e1", "rho2_e2", "m1", "m2", "c1", "c2"],
+        [[g, nm, st_, s[st_]["likelihood_gap_recovered"]["value"], s[st_]["chi2_median"],
+          s[st_]["flux_abs_median"]["value"], s[st_]["rho2_e1"], s[st_]["rho2_e2"], s[st_]["m_e1"], s[st_]["m_e2"],
+          s[st_]["c_e1"], s[st_]["c_e2"]]
+         for g, r in res["groups"].items() for nm, s in r["configs"].items() for st_ in ("raw", "refit")])})
+    note(f"written to {out}")
+    return res
+
+
+def print_amp_refit(res):
+    print(f"\nAmplitude refit a* = D^T W x / D^T W D per band (D(mu) only, no draws): {res['run']}, {res['n']} galaxies; "
+          f"shapes invariant to the refit within {res['shape_invariance_max_abs']:.1e}")
+    for g, r in res["groups"].items():
+        print(f"\n  S/N_i {g} (n = {r['n']}); fraction of the raw likelihood gap NLL(mu_enc) - NLL(mu_opt) recovered")
+        print(f"  {'config':>11s} {'state':>6s} {'lik. gap recovered':>24s} {'chi2':>7s} {'|flux|':>7s} "
+              f"{'rho2 e1':>8s} {'rho2 e2':>8s} {'m1':>7s} {'m2':>7s} {'c2':>8s}   a* median per band (16-84 %)")
+        for nm, s in r["configs"].items():
+            for st_ in ("raw", "refit"):
+                q = s[st_]
+                lg = q["likelihood_gap_recovered"]
+                extra = "" if st_ == "raw" else "   " + " ".join(
+                    f"{b}:{m:.3f}({lo:.2f}-{hi:.2f})" for b, m, lo, hi in zip(res["bands"], s["a_median"],
+                                                                            s["a_p16"], s["a_p84"]))
+                print(f"  {nm:>11s} {st_:>6s} {lg['value']:+.3f} [{lg['ci'][0]:+.2f},{lg['ci'][1]:+.2f}] "
+                      f"{q['chi2_median']:7.3f} {q['flux_abs_median']['value']:7.4f} {q['rho2_e1']:8.3f} "
+                      f"{q['rho2_e2']:8.3f} {q['m_e1']:+7.3f} {q['m_e2']:+7.3f} {q['c_e2']:+8.4f}{extra}")
+
+
 def print_stiff_split(res):
     print(f"\nOptimal correction split on the {res['k']} common stiff directions ({res['subspace_from']}): "
           f"{res['run']}, {res['n']} galaxies not used to build the subspace; logvar = the encoder's everywhere; "
@@ -1486,7 +1617,8 @@ def plot_B(res, path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("step", choices=("extract", "probe", "alpha_scan", "geometry", "subspace", "stiff_split"))
+    ap.add_argument("step", choices=("extract", "probe", "alpha_scan", "geometry", "subspace", "stiff_split",
+                                         "amp_refit"))
     ap.add_argument("--probes-dir")
     ap.add_argument("--out")
     ap.add_argument("--max-gpu-s", type=float, default=300.0)
@@ -1503,6 +1635,8 @@ def main():
         subspace(cfg, a.out)
     elif a.step == "stiff_split":
         stiff_split(cfg, a.out)
+    elif a.step == "amp_refit":
+        amp_refit(cfg, a.out)
     else:
         probe(cfg, a.out)
 

@@ -1650,6 +1650,7 @@ def test_encoder_access_extract_and_probe_on_the_tiny_vaes(cfg, tmp_path):
         geo = ea.geometry(c2, out=out, n_per_group=3)
         sub = ea.subspace(c2, out=out, k=2)
         spl = ea.stiff_split(c2, out=out, k=2, boot=20)
+        amp = ea.amp_refit(c2, out=out, k=2, boot=20)
     finally:
         sys.path.remove(str(d))
         for name in ("true_psf_regauss", "encoder_probes", "flat8_limits", "encoder_access"):
@@ -1666,7 +1667,11 @@ def test_encoder_access_extract_and_probe_on_the_tiny_vaes(cfg, tmp_path):
     assert (out / "latent_geometry.png").stat().st_size > 0 and (out / "latent_geometry.npz").exists()
     cf = spl["groups"]["all"]["configs"]
     assert cf["mu_enc"]["gap_recovered"]["value"] == 0 and abs(cf["mu_opt"]["gap_recovered"]["value"] - 1) < 1e-6
-    assert (out / "stiff_split.png").exists()
+    assert (out / "stiff_split.png").exists() and (out / "amp_refit_images.npz").exists()
+    assert amp["shape_invariance_max_abs"] < 1e-3
+    ca = amp["groups"]["all"]["configs"]
+    assert ca["mu_enc"]["raw"]["likelihood_gap_recovered"]["value"] == 0
+    assert ca["mu_enc"]["refit"]["chi2_median"] <= ca["mu_enc"]["raw"]["chi2_median"] + 1e-9
     O = np.asarray(sub["tags"]["enc"]["overlap"])
     assert np.allclose(np.diag(O), 1.0) and np.allclose(O, O.T) and (out / "latent_subspace.png").exists()
     assert abs(sum(sub["tags"]["enc"]["mean_projector_spectrum"]) - 2) < 1e-6     # trace of a mean of rank-2 projectors
