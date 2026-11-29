@@ -1159,3 +1159,46 @@ def test_d4_equivariance_diagnostic_of_two_rubin_vaes(cfg, tmp_path):
         assert set(m["per_g"]) == set(res["group"]) and m["per_g"]["r0"]["gap_noise_units_median"] == 0.0
         assert np.isfinite(m["avg_image"]["chi2_median"])
     assert (tmp_path / "d4_equivariance.png").stat().st_size > 0 and (tmp_path / "d4_equivariance.json").exists()
+
+
+def test_psf_leakage_fit_recovers_known_coefficients_and_runs_on_two_rubin_vaes(cfg, tmp_path):
+    # scripts/inspect/psf_leakage.py (2026-11-29): the joint fit e_rec - e_obs = c + m e_obs + alpha e_PSF recovers
+    # known coefficients (HC3 intervals cover them), and the whole diagnostic runs on the tiny conv and flat8 Rubin
+    # VAEs, writes the per-galaxy measurements, then reuses them without recomputing.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(raw["deblend"].get("rubin_vae") or {}, encoder="flat8")
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_flat8"
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    for c in (cfg, cfg2):
+        if not (train.run_dir(c, "rubin_vae") / "DONE").exists():
+            train.train(c, "rubin_vae", max_steps=2)
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    try:
+        spec = importlib.util.spec_from_file_location("psf_leakage", d / "psf_leakage.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rng = np.random.default_rng(1)
+        eo, ep = rng.normal(0, 0.3, 4000), rng.normal(0.01, 0.03, 4000)
+        y = -0.03 - 0.3 * eo + 0.5 * ep + rng.normal(0, 0.02, 4000)
+        b, se, _ = mod.ols(mod.design(eo, ep), y)
+        assert np.all(np.abs(b - [-0.03, -0.3, 0.5]) < 4 * se)
+        res = mod.run(cfg2, ref="t_rubin_vae", new="t_rubin_vae_flat8", n=12, min_snr=0.0, boot=50, out=tmp_path)
+        mod.print_table(res)
+        res2 = mod.run(cfg2, ref="t_rubin_vae", new="t_rubin_vae_flat8", n=12, min_snr=0.0, boot=50, out=tmp_path)
+    finally:
+        sys.path.remove(str(d))
+    assert 0 < res["n"] <= 12 and set(res["components"]) == {"e1", "e2"}
+    for q in ("e1", "e2"):
+        c = res["components"][q]
+        for t in ("original", "new"):
+            assert {"c", "m", "alpha", "c_no_psf"} <= set(c["models"][t])
+        assert c["models"]["new"]["alpha"]["value"] == res2["components"][q]["models"]["new"]["alpha"]["value"]
+    for f in ("psf_leakage.npz", "psf_leakage.json", "psf_leakage.png"):
+        assert (tmp_path / f).stat().st_size > 0
