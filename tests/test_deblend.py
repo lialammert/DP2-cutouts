@@ -1116,3 +1116,46 @@ def test_flat8_rubin_vae_trains_reloads_and_compares_with_the_original(cfg):
     for tag in ("original", "new"):
         assert np.isfinite(res["overall"][tag]["elbo_median"]) and res["speed"][tag]["encoder_gal_per_s"] > 0
         assert res["cost"][tag]["params"]["total"] == cost["conv" if tag == "original" else "flat8"]["params"]["total"]
+
+
+def test_d4_equivariance_diagnostic_of_two_rubin_vaes(cfg, tmp_path):
+    # scripts/inspect/d4_equivariance.py (2026-11-29) on the tiny conv Rubin VAE and a flat8 one: the inverse of each
+    # D4 element undoes it, the PSF conditioning follows aug_ellipticity and a drawn PSF re-measured after g does too
+    # (and the identity rule would not), REGAUSS on the observations is equivariant, the eight realigned
+    # reconstructions, their shapes, m / c per g and of the D4 average are written, with the figure.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["rubin_vae"] = dict(raw["deblend"].get("rubin_vae") or {}, encoder="flat8")
+    raw["deblend"]["runs"]["rubin_vae"] = "t_rubin_vae_flat8"
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    for c in (cfg, cfg2):                           # trained by the earlier tests when the whole file runs
+        if not (train.run_dir(c, "rubin_vae") / "DONE").exists():
+            train.train(c, "rubin_vae", max_steps=2)
+    d = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d))
+    try:
+        spec = importlib.util.spec_from_file_location("d4_equivariance", d / "d4_equivariance.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        a = np.random.default_rng(0).normal(size=(2, 7, 7, 3))
+        for k, f in mod.d4():
+            assert np.array_equal(mod.inv(mod.fwd(a, k, f), k, f), a)
+        res = mod.run(cfg2, ref="t_rubin_vae", new="t_rubin_vae_flat8", n=6, min_snr=0.0, out=tmp_path)
+        mod.print_tables(res)
+    finally:
+        sys.path.remove(str(d))
+    assert len(res["group"]) == 8 and res["n"] > 0
+    for g, r in res["psf_check"].items():
+        assert r["code_max_abs"] < 1e-5 and r["drawn_max_abs_rule"] < 1e-3
+        assert r["drawn_max_abs_rule"] <= r["drawn_max_abs_if_not_transformed"] + 1e-6
+    assert res["regauss_obs"]["r0"]["psf_turned"]["max_abs_e1"] == 0.0
+    for tag in ("original", "new"):
+        m = res["models"][tag]
+        assert set(m["per_g"]) == set(res["group"]) and m["per_g"]["r0"]["gap_noise_units_median"] == 0.0
+        assert np.isfinite(m["avg_image"]["chi2_median"])
+    assert (tmp_path / "d4_equivariance.png").stat().st_size > 0 and (tmp_path / "d4_equivariance.json").exists()

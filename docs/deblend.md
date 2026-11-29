@@ -126,6 +126,20 @@ Decided after an external review of the campaign; no dataset or compact copy was
   - Cost: 961 536 parameters against 1 470 848; 75.2 M multiply-accumulates per galaxy against 94.1 M (`scripts/inspect/compare_rubin_vaes.py --cost`).
   - Trained from scratch with its decoder, with the recipe of `dbl2_rubin_vae` unchanged (β = 1, KL warm-up, 20 epochs, same clipping, same data). Run `dbl2_rubin_vae_flat8`; `dbl2_rubin_vae` stays the reference.
   - Compared with the reference by `compare_rubin_vaes.py`: same val galaxies per S/N_i bin and same draws; ELBO, NLL, KL, m / c of e1 and e2, sizes, fluxes, inference speed.
+  - Result (job 947823, 1 800 val galaxies):
+    - better ELBO in every S/N_i bin (+474 nats at S/N_i ≥ 100);
+    - at S/N_i ≥ 100, m e1 goes from −0.49 to −0.21 and m e2 from −0.25 to −0.23;
+    - c changes sign (about +0.05 → −0.06).
+- **D4 equivariance (2026-11-29, `scripts/inspect/d4_equivariance.py`):**
+  - Both Rubin VAEs, without training; the same 128 val galaxies at S/N_i ≥ 100; reconstructions at μ.
+  - Each of the eight elements of D4 (the training augmentation) is applied to the input and to the PSF scalars, and its inverse to the output.
+  - Checks before the networks:
+    - the PSF e1 / e2 rule, on the conditioning code and on a drawn Gaussian PSF re-measured by HSM;
+    - the frame of the catalogue moments against the stamp;
+    - REGAUSS equivariance on the observations.
+  - Then, per model and per g: image gap in noise units, χ², REGAUSS spread, and m / c per g, of the D4-averaged image and of the mean of the eight shapes.
+  - Output: a figure, original against flat8, e1 and e2 kept apart.
+  - D4 never maps e1 onto e2: a perfectly equivariant network can still treat the two differently, because the pixel grid separates axis-aligned ellipticities from diagonal ones.
 
 ## Data rules
 
