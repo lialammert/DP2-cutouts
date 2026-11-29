@@ -352,6 +352,10 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     kw = dict(workers=workers, use_multiprocessing=False, max_queue_size=8,
               block=blk if blk == "auto" else int(blk or 1))
     noise = noise or {}
+    # Validation loaders read with the same threads as the training ones (2026-11-29: they had one, and the end of
+    # every epoch of dbl2_rubin_vae_flat8 left the GPU at ~20 % for ~2.5 min while 20 000 val galaxies were read from
+    # Lustre). Same batches in the same order (no `block`: validation rows keep their order), so the same results.
+    vkw = {k: v for k, v in kw.items() if k != "block"}
     if which == "d1":
         cols = data.train_columns(cfg, "d1")
         vmin = tr.get("val_min_snr")
@@ -382,7 +386,7 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         return (data.D1Batches(cfg, "train", bs, True, seed, fields=fields, mask_pool=pool, mask_prob=prob,
                                meta_columns=cols, **kw),
                 data.D1Batches(cfg, "val", bs, False, seed, indices=vidx, fields=fields, meta_columns=cols,
-                               val_noise=noise.get("d1")))
+                               val_noise=noise.get("d1"), **vkw))
     if which == "d2":
         cols = data.train_columns(cfg, "d2")
         st = data.Store(cfg.dataset_dir("d2"), cols, shared=True)
@@ -395,7 +399,7 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         rows = _trim(rows, g)
         return (data.D2Batches(cfg, "train", bs, True, seed, meta_columns=cols, **kw),
                 data.D2Batches(cfg, "val", bs, False, seed, indices=rows, meta_columns=cols,
-                               val_noise=noise.get("d2")))
+                               val_noise=noise.get("d2"), **vkw))
     if which == "mixed":
         # Balanced D2 / D1 batches (deblend.<stage>.d1_batch_size, default = batch_size): an epoch is one pass
         # over D2; the D1 batch of step i is batch i of D1's own order, reshuffled at every epoch.
@@ -404,7 +408,7 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         s1 = dict(s, train=dict(tr, batch_size=b1))
         d1_tr, d1_va = _loaders(cfg, s1, "d1", seed + 1, workers, noise)
         mkw = {k: v for k, v in kw.items() if k != "block"}
-        return data.Mixed(d2_tr, d1_tr, **mkw), data.Mixed(d2_va, d1_va)
+        return data.Mixed(d2_tr, d1_tr, **mkw), data.Mixed(d2_va, d1_va, **mkw)
     raise ValueError(which)
 
 
