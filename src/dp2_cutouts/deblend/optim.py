@@ -292,6 +292,73 @@ def branch_grad_norms(model, x):
     return dict(d2_grad=n2, d1_grad=n1, cosine=dot / max(n2 * n1, 1e-30))
 
 
+def term_grad_stats(model, x):
+    # B2 (models.RunB2Model): the unweighted gradients of its three objectives (cfm, vis, rubin: model.terms) with
+    # respect to the shared Rubin backbone (the student's context embedder): norms and pairwise cosines. JAX.
+    import jax
+    tv = [v.value for v in model.trainable_variables]
+    ntv = [v.value for v in model.non_trainable_variables]
+    shared = {id(v) for v in model.student.context.trainable_variables}
+    sel = [k for k, v in enumerate(model.trainable_variables) if id(v) in shared]
+    names = ("cfm", "vis", "rubin")
+    if not hasattr(model, "_term_grad_fn"):
+        def fn(tv_, ntv_, x_):
+            def term(p, which):
+                # the forward pass and the loss terms in one stateless scope: the CFM loss draws its noise from a
+                # seed generator whose state must not leak out of the traced function
+                mapping = list(zip(model.trainable_variables, p)) + list(zip(model.non_trainable_variables, ntv_))
+                with keras.StatelessScope(state_mapping=mapping):
+                    out = model(x_, training=True)
+                    return model.terms(x_, out)[1][which]
+            gs = {k: jax.grad(lambda p, k=k: term(p, k))(tv_) for k in names}
+            n = {k: sum(jax.numpy.sum(gs[k][i] ** 2) for i in sel) for k in names}
+            dots = {f"{a}_{b}": sum(jax.numpy.sum(gs[a][i] * gs[b][i]) for i in sel)
+                    for a, b in (("cfm", "vis"), ("cfm", "rubin"), ("vis", "rubin"))}
+            return n, dots
+        model._term_grad_fn = jax.jit(fn)
+    n, dots = model._term_grad_fn(tv, ntv, {k: jax.numpy.asarray(v) for k, v in x.items()})
+    norm = {k: float(np.sqrt(float(v))) for k, v in n.items()}
+    out = {f"g_{k}": v for k, v in norm.items()}
+    for k, v in dots.items():
+        a, b = k.split("_")
+        out[f"cos_{k}"] = float(v) / max(norm[a] * norm[b], 1e-30)
+    return out
+
+
+class B2GradMonitor(keras.callbacks.Callback):
+    # Every `every` training updates, the backbone gradient norms of B2's three objectives (unweighted, and their
+    # weighted ratios to the CFM one) and the cosines between them, on `batches` training batches; appended to
+    # <run>/grad_terms.json and printed.
+    def __init__(self, ds, run_dir, every=200, batches=1):
+        super().__init__()
+        self.ds, self.path, self.every, self.batches = ds, Path(run_dir) / "grad_terms.json", int(every), int(batches)
+        self.records, self.step = [], 0
+
+    def on_train_begin(self, logs=None):
+        self.step = int(round(float(ops.convert_to_numpy(self.model.n_updates))))
+        if self.path.exists():
+            self.records = json.loads(self.path.read_text()).get("records", [])
+
+    def on_train_batch_end(self, batch, logs=None):
+        self.step += 1
+        if self.step % max(self.every, 1):
+            return
+        _sync(self.model)
+        m = self.model
+        for j in range(self.batches):
+            i = (self.step * 7919 + j * 104729) % len(self.ds)
+            x, _ = self.ds[i]
+            r = term_grad_stats(m, x)
+            r.update(step=self.step, batch=int(i), ratio_vis=m.lambda_e * r["g_vis"] / max(r["g_cfm"], 1e-30),
+                     ratio_rubin=m.lambda_r * r["g_rubin"] / max(r["g_cfm"], 1e-30))
+            self.records.append(r)
+            print(f"B2 gradients, update {self.step}: |g_cfm| {r['g_cfm']:.4g}, lambda_e |g_vis| / |g_cfm| "
+                  f"{r['ratio_vis']:.3f}, lambda_r |g_rubin| / |g_cfm| {r['ratio_rubin']:.3f}; cosines cfm-vis "
+                  f"{r['cos_cfm_vis']:+.3f}, cfm-rubin {r['cos_cfm_rubin']:+.3f}, vis-rubin {r['cos_vis_rubin']:+.3f}",
+                  flush=True)
+        self.path.write_text(json.dumps(dict(lambda_e=m.lambda_e, lambda_r=m.lambda_r, records=self.records), indent=1))
+
+
 class LambdaD1Protocol(keras.callbacks.Callback):
     # models.LAMBDA_PROTOCOL in training updates: after `warm` updates at lambda_D1 = 1, every `every` updates
     # during the next `measure`, the gradient norms on `batches` training batches (unweighted, before clipping) give

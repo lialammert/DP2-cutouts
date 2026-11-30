@@ -54,12 +54,15 @@ from . import data
 from .campaign import DEPENDS, EXTRA_STAGES, STAGES, run_dir, run_name  # noqa: F401  (shared with the campaign)
 from .layers import ConvDecoder
 from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, FactorizedRubinVAE, ImageEncoder,
-                     ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel, RunBModel)
-from .optim import DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule
+                     AuxHead, ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel,
+                     RunB2Model,
+                     RunBModel, halves)
+from .optim import (B2GradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
+                    term_grad_stats)
 from .tracking import WandbLogger, images_enabled
 
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
-MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2")
+MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -504,7 +507,7 @@ def val_noise(stage, s):
     if stage == "A":
         sp = dict(eps_t=("normal", (d,)), a_masks=("uniform", (int(m.get("val_draws", 32)), int(m.get("embed", 128)))))
         return dict(d2=sp, d1=sp)
-    if stage in ("B", "c3"):
+    if stage in ("B", "c3", "b2"):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_eps=("normal", (M, d)), cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, d)))
         return dict(d2=sp, d1=sp)
@@ -599,6 +602,16 @@ def build(cfg, stage, s, seed, deps):
     sr, se = stats["rubin"]["scale"], stats["euclid"]["scale"]
     d, m = s["d"], s["model"]
     frozen, subs = {}, {}
+    if stage == "b2":
+        # B2 takes B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
+        # draws are set: the same fixed triplets as B, so that its start validates exactly as B's best checkpoint)
+        s_b = json.loads((deps["B"] / "run.json").read_text())["settings"]
+        for k in ("context", "hidden", "time_dim", "encoder", "standardise", "stats_batches", "replay", "lambda_replay",
+                  "ema", "val_triplets", "d1_batch_size"):
+            if k in s_b["model"]:
+                if k in m and m[k] != s_b["model"][k] and k in ("context", "hidden", "time_dim", "encoder"):
+                    raise RuntimeError(f"deblend.b2.{k} {m[k]!r} differs from B's {s_b['model'][k]!r}")
+                m.setdefault(k, s_b["model"][k])
     noise = val_noise(stage, s)
     replay = "mixed" if m.get("replay", True) else "d2"
     if stage == "rubin_vae" and m.get("factorized"):
@@ -666,6 +679,27 @@ def build(cfg, stage, s, seed, deps):
                               int(m.get("time_dim", 0)), lam, str(m.get("encoder") or "conv"), name="run_b")
         frozen, subs = dict(k1_encoder=enc), dict(student=model.student)
         s["latent_stats"] = st_
+    elif stage == "b2":
+        # B2 (2026-11-30): Run B's student (backbone + CFM field) from B's best checkpoint, trainable, with B's
+        # architecture, latent standardisation and data settings; an auxiliary Dense(d) head on its PSF-conditioned
+        # embedding, decoded by the frozen K1 VIS and K2 Rubin decoders (models.RunB2Model). The head starts from a
+        # ridge of the teacher mean on the embedding, the loss weights from the backbone gradient norms (b2_init).
+        # (B's settings were merged into m at the top of build: the validation draws follow them)
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        dec_e = load_decoder(deps["k1"] / "decoder_best.weights.h5", n_e, 1, d)
+        dec_r = load_decoder(deps["k2"] / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+        stats_b = json.loads((deps["B"] / "latent_stats.json").read_text())
+        student = _cfm_student(m, d, stats_b)
+        student(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        student.load_weights(str(deps["B"] / "student_best.weights.h5"))
+        student.trainable = True
+        aux = AuxHead(d, name="aux_head")
+        loaders = _loaders(cfg, s, replay, seed, noise=noise)
+        model = RunB2Model(enc, student, aux, dec_e, dec_r, se, sr, stats_b, float(m.get("lambda_replay", 1.0)),
+                           seed=seed, name="run_b2")
+        frozen, subs = dict(k1_encoder=enc, dec_e=dec_e, dec_r=dec_r), dict(student=student, aux=aux)
+        s["latent_stats"] = stats_b
+        s["init_from_run"] = str(deps["B"])
     elif stage == "c1":
         model = JointVAE(n_r, b_r, n_e, sr, se, d, int(m.get("embed", 128)), tuple(m.get("fusion", [256])),
                          float(m.get("beta", 1.0)), float(m.get("weight_r", 1.0)), float(m.get("weight_e", 1.0)),
@@ -721,6 +755,8 @@ def build(cfg, stage, s, seed, deps):
         raise ValueError(f"unknown deblend stage {stage!r}; known: {STAGES}")
     x0, _ = loaders[1][0]
     model({k: v[:2] for k, v in x0.items()})
+    if stage == "b2":
+        s["b2_init"] = b2_init(model, loaders[0], m, s.get("_run_dir"))
     src = init_dir(cfg, stage, s) if stage in ("rubin_vae", "k1", "c1") else None
     if src is not None:
         s["warm_start_check"] = {}
@@ -737,6 +773,90 @@ def build(cfg, stage, s, seed, deps):
               + ", ".join(f"{v:.3f}" for v in ai["holdout_R2"]) + f"), A_ref {np.round(ai['a_ref'], 3).tolist()}, "
               f"prior at the marginal amplitude distribution", flush=True)
     return model, loaders, frozen, subs
+
+
+def b2_aux_ridge(model, ds, n_batches=40, holdout=0.2, lams=(1e-4, 1e-3, 1e-2, 1e-1, 1.0), seed=0):
+    # B2's auxiliary head from a ridge of the standardised teacher mean on the embedding h of B's student, on the
+    # first n_batches training batches (both halves): penalty lam x mean diagonal of the centred Gram matrix chosen
+    # on a held-out fraction, then refitted on all. (The ridge of the Test 3 probes is dual, on Gram matrices of other
+    # galaxies: not in this network's basis, so it is recomputed here in primal form.)
+    H, Y = [], []
+    zm, zs = np.asarray(_n(model.z_mean), np.float64), np.asarray(_n(model.z_std), np.float64)
+    for i in range(min(len(ds), int(n_batches))):
+        x, _ = ds[i]
+        for name, p, side in halves(x):
+            mu, _ = model.teacher(x[p + "e_in"], training=False)
+            h = model.student(x[p + side + "_in"], cond=x.get(p + side + "_psf"), training=False)
+            H.append(_n(h).astype(np.float64))
+            Y.append((_n(mu).astype(np.float64) - zm) / zs)
+    H, Y = np.concatenate(H), np.concatenate(Y)
+    n = len(H)
+    perm = np.random.default_rng(seed).permutation(n)
+    nte = max(1, int(holdout * n))
+    te, tr = perm[:nte], perm[nte:]
+
+    def fit(rows, lam):
+        hm, ym = H[rows].mean(0), Y[rows].mean(0)
+        Hc = H[rows] - hm
+        A = Hc.T @ Hc
+        W = np.linalg.solve(A + lam * np.trace(A) / A.shape[0] * np.eye(A.shape[0]), Hc.T @ (Y[rows] - ym))
+        return W, ym - hm @ W
+
+    def r2(W, b):
+        P = H[te] @ W + b
+        sse, sst = ((Y[te] - P) ** 2).sum(0), ((Y[te] - Y[te].mean(0)) ** 2).sum(0)
+        return float(1 - sse.sum() / sst.sum()), float(np.nanmean(1 - sse / np.where(sst > 0, sst, np.nan)))
+    scores = {lam: r2(*fit(tr, lam)) for lam in lams}
+    lam = max(scores, key=lambda k: scores[k][0])
+    W, b = fit(np.arange(n), lam)
+    model.aux.dense.set_weights([W.astype(np.float32), b.astype(np.float32)])
+    return dict(n=int(n), features=int(H.shape[1]), lam_rel=float(lam),
+                holdout_R2_variance_weighted=scores[lam][0], holdout_R2_mean_per_dim=scores[lam][1],
+                holdout_R2_by_lam={f"{k:g}": v[0] for k, v in scores.items()})
+
+
+def b2_init(model, ds, m, run_dir=None):
+    # The auxiliary head (b2_aux_ridge), then the loss weights: on calib_batches training batches, the norms of the
+    # unweighted gradients of the CFM, VIS and Rubin objectives on the shared backbone (optim.term_grad_stats);
+    # lambda_e = target x median(|g_cfm| / |g_vis|), lambda_r = target x median(|g_cfm| / |g_rubin|), then fixed.
+    # A resumed run takes them from <run>/b2_calibration.json (its weights come back from the backup).
+    p = Path(run_dir) / "b2_calibration.json" if run_dir else None
+    ridge = b2_aux_ridge(model, ds, int(m.get("ridge_batches", 40)))
+    print(f"deblend b2: auxiliary head from a ridge on {ridge['n']} galaxies ({ridge['features']} features, lambda "
+          f"{ridge['lam_rel']:g}): held-out R^2 of the teacher mean {ridge['holdout_R2_variance_weighted']:.3f} "
+          f"(variance-weighted), {ridge['holdout_R2_mean_per_dim']:.3f} (mean per dimension)", flush=True)
+    rmin = m.get("min_ridge_r2", 0.2)
+    if rmin is not None and not ridge["holdout_R2_variance_weighted"] >= float(rmin):
+        # a degenerate head has ~zero weights: its gradients on the backbone are ~zero and the calibration would
+        # give absurd loss weights (the toy campaign: lambda ~ 1e8)
+        raise RuntimeError(f"deblend b2: the ridge head explains R^2 {ridge['holdout_R2_variance_weighted']:.3f} < "
+                           f"min_ridge_r2 {rmin} of the teacher mean: not training with a degenerate head")
+    if p is not None and p.exists():
+        c = json.loads(p.read_text())
+        model.lambda_e, model.lambda_r = float(c["lambda_e"]), float(c["lambda_r"])
+        print(f"deblend b2: loss weights from {p}: lambda_e {model.lambda_e:.4g}, lambda_r {model.lambda_r:.4g}",
+              flush=True)
+        return dict(ridge=ridge, calibration={k: v for k, v in c.items() if k != "records"})
+    target = float(m.get("lambda_target_ratio", 0.5))
+    recs = []
+    nb = int(m.get("calib_batches", 8))
+    for j in range(nb):
+        x, _ = ds[(j * 7919) % len(ds)]
+        recs.append(term_grad_stats(model, x))
+
+    def med(k):
+        return float(np.median([r["g_cfm"] / max(r[k], 1e-30) for r in recs]))
+    model.lambda_e, model.lambda_r = target * med("g_vis"), target * med("g_rubin")
+    c = dict(lambda_e=model.lambda_e, lambda_r=model.lambda_r, target_ratio=target, batches=nb,
+             median_norms={k: float(np.median([r[k] for r in recs])) for k in ("g_cfm", "g_vis", "g_rubin")},
+             median_cosines={k: float(np.median([r[k] for r in recs])) for k in ("cos_cfm_vis", "cos_cfm_rubin",
+                                                                                   "cos_vis_rubin")}, records=recs)
+    print(f"deblend b2: loss weights for {target:g} x the CFM gradient norm on the backbone: lambda_e "
+          f"{model.lambda_e:.4g}, lambda_r {model.lambda_r:.4g}; median norms {c['median_norms']}; median cosines "
+          f"{c['median_cosines']}", flush=True)
+    if p is not None:
+        write_json(p, c)
+    return dict(ridge=ridge, calibration={k: v for k, v in c.items() if k != "records"})
 
 
 def factorized_amp_init(cfg, src, loader, n_batches=16, lam_rel=1e-2, holdout=0.2, lv_a0=-6.0, seed=0):
@@ -892,7 +1012,9 @@ def scaled_protocol(p, total):
 
 
 def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_budget_s):
+    s["_run_dir"] = str(rd)
     model, (tr, va), frozen, subs = build(cfg, stage, s, seed_v, deps)
+    s.pop("_run_dir", None)
     guard = FrozenGuard(**frozen) if frozen else None
     from ..ml.debvader_bridge import weights_fingerprint
     t = s["train"]
@@ -908,6 +1030,9 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         # Best checkpoint and early stopping count only once lambda_D1 is fixed.
         start_epoch = min(int(np.ceil((p["warm"] + p["measure"] + p["ramp"]) / spe)), max(epochs - 1, 0))
         extra.append(LambdaD1Protocol(tr, rd, p))
+    if stage == "b2":
+        extra.append(B2GradMonitor(tr, rd, int(m.get("grad_monitor_every", 200)),
+                                   int(m.get("grad_monitor_batches", 1))))
     ema = float(m["ema"]) if m.get("ema") else None
     # Steady-state gradient norms (the clipping threshold is read from them): after the warm-up, and for C2 once
     # lambda_D1 is fixed.

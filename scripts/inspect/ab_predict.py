@@ -82,7 +82,7 @@ def partner_table(meta, m):
 
 
 def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=32, k_cal=16, chunk=16, seed=0,
-        out=None, count=False, allow_unfinished=()):
+        out=None, count=False, allow_unfinished=(), students=("A", "B")):
     import pandas as pd
 
     from dp2_cutouts.deblend import data
@@ -104,7 +104,7 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
 
     from dp2_cutouts.deblend import evaluate
     camp = evaluate.Campaign(cfg, allow_unfinished=tuple(allow_unfinished))
-    need = [s for s in ("k1", "k2", "A", "B") if s in camp.missing]
+    need = [s for s in ("k1", "k2") + tuple(students) if s in camp.missing]
     if need:
         raise RuntimeError(f"stages not trained: {need} (K2 unfinished: --allow-unfinished k2, previews only)")
     k1e, k1d = camp.parts["k1"]
@@ -170,7 +170,7 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
             put("vis_teacher", camp.decode(k1d, mu, camp.se)[..., 0])
             # students: K draws from the Rubin input alone; the shapes of k_cal single draws measured here, batch by
             # batch (keeping the draw images for the whole sample did not fit the job's memory at 3 000 galaxies)
-            for run in ("A", "B"):
+            for run in students:
                 z, imgs = camp.samplers[run](x[p_in], int(k), cond=cond)
                 z = np.asarray(z)
                 imgs = rc(imgs)
@@ -238,9 +238,11 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--count", action="store_true")
     ap.add_argument("--allow-unfinished", nargs="*", default=[])
+    ap.add_argument("--students", nargs="+", default=["A", "B"], help="students to sample (2026-11-30: B alone for B2)")
+    ap.add_argument("--set", action="append", default=[], help="config override key=value (e.g. deblend.runs.B=dbl3_b2)")
     a = ap.parse_args()
-    r = run(MLConfig.load(a.config), a.n_d2, a.n_d1, tuple(a.d2_splits), a.d1_split, a.k, a.k_cal, a.chunk, 0, a.out,
-            a.count, a.allow_unfinished)
+    r = run(MLConfig.load(a.config, a.set), a.n_d2, a.n_d1, tuple(a.d2_splits), a.d1_split, a.k, a.k_cal, a.chunk, 0, a.out,
+            a.count, a.allow_unfinished, tuple(a.students))
     print(r)
 
 

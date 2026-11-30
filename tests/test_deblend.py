@@ -2320,6 +2320,70 @@ def test_decoded_rubin_images_are_moved_into_the_d2_input_frame():
     assert ac.to_rc_frame(cal, np.array([1]), np.array([1]), axes=(-2, -1))[0, 0, 3, 3] == 1.0
 
 
+def test_b2_resumes_b_with_an_auxiliary_reconstruction_head(cfg, tmp_path):
+    # B2 (2026-11-30): B's student from its best checkpoint (the start validates exactly as B's best), an auxiliary
+    # head decoded by the frozen K1 / K2 decoders, the loss weights from the backbone gradient norms (both auxiliary
+    # gradients reach the backbone), the norms and cosines monitored; K1, K2 and B untouched; B2 reloads as a B.
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    for st in ("k1", "k2", "B"):
+        if not (train.run_dir(cfg, st) / "DONE").exists():
+            train.train(cfg, st, max_steps=2)
+    rb = train.run_dir(cfg, "B")
+    before = {p: p.read_bytes() for p in (rb / "student_best.weights.h5", train.run_dir(cfg, "k1") /
+                                          "decoder_best.weights.h5", train.run_dir(cfg, "k2") / "decoder_best.weights.h5")}
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["b2"] = "t_b2"
+    raw["deblend"]["b2"] = dict(lambda_target_ratio=0.5, calib_batches=2, ridge_batches=2, grad_monitor_every=1,
+                                min_ridge_r2=None,
+                                train=dict(learning_rate=1e-5, warmup_frac=0.0, final_lr_frac=0.1, epochs=1))
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    rd = train.train(cfg2, "b2", max_steps=3)
+    assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+    assert all(p.read_bytes() == b for p, b in before.items())
+    c = json.loads((rd / "b2_calibration.json").read_text())
+    assert c["lambda_e"] > 0 and c["lambda_r"] > 0 and np.isfinite([c["lambda_e"], c["lambda_r"]]).all()
+    assert c["median_norms"]["g_vis"] > 0 and c["median_norms"]["g_rubin"] > 0 and c["median_norms"]["g_cfm"] > 0
+    recs = json.loads((rd / "grad_terms.json").read_text())["records"]
+    assert len(recs) >= 1 and {"cos_cfm_vis", "cos_cfm_rubin", "ratio_vis"} <= set(recs[0])
+    hist = (rd / "history.csv").read_text().splitlines()[0]
+    assert {"nll_e_d2", "nll_e_d1", "nll_r_d1", "grad_norm_backbone_mean", "grad_norm_aux_mean"} <= set(hist.split(","))
+    start = json.loads((rd / "start_val.json").read_text())
+    best_b = json.loads((rb / "best.json").read_text())
+    assert start["cfm_d2"] == pytest.approx(best_b["value"], rel=1e-4)      # the start is B's best checkpoint
+    run = json.loads((rd / "run.json").read_text())
+    s = run["settings"]
+    assert s["model"].get("val_triplets") == json.loads((rb / "run.json").read_text())["settings"]["model"].get("val_triplets")
+    stu = train.load_student(cfg2, "B", rd, int(cfg["deblend"]["latent_dim"]), s)     # evaluated as a B
+    assert stu.stats is not None and (rd / "aux_best.weights.h5").exists()
+    # evaluation: ab_predict on B and on B2 (runs.B overridden, B alone), then b2_compare on the same rows
+    import importlib.util
+    import sys
+    from pathlib import Path
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    for name in ("plot_k1_ellipticity", "flat8_limits", "ab_common", "ab_predict", "central_shapes", "audit_frugal",
+                 "b2_compare"):
+        spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+        mods[name] = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mods[name]
+        spec.loader.exec_module(mods[name])
+    try:
+        kw = dict(n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=4, k_cal=3, chunk=4, students=("B",))
+        mods["ab_predict"].run(cfg, out=tmp_path / "b", **kw)
+        cfg_b2 = MLConfig(raw=json.loads(json.dumps(raw)), path=cfg.path)
+        cfg_b2.raw["deblend"]["runs"]["B"] = "t_b2"
+        mods["ab_predict"].run(cfg_b2, out=tmp_path / "b2", **kw)
+        r = mods["b2_compare"].run(cfg, b=tmp_path / "b", b2=tmp_path / "b2", out=tmp_path / "cmp", n_boot=5,
+                                   d2_split="val", d1_split="val")
+        assert "shapes" in r["d2_val"] and "energy_score_latent" in r["d2_val"]["distributions"]
+        assert "alignment" in r["d2_val"] and "photometry" in r["d1_val"]
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
+
+
 def test_k12_joint_fine_tuning_of_the_teacher(cfg, tmp_path):
     # K12 (2026-11-30): K1's encoder and K2's Rubin decoder fine-tuned together from their best checkpoints, K1's VIS
     # decoder frozen, NLL_R + NLL_VIS + KL; the source runs untouched (fingerprints), the start validated

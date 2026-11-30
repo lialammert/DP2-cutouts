@@ -514,6 +514,81 @@ class RunBModel(Tracked):
         return t
 
 
+class AuxHead(keras.Model):
+    # B2's auxiliary head: Dense(d) on the student's embedding (a Model, so that it is saved with its run)
+    def __init__(self, d=32, **kw):
+        super().__init__(**kw)
+        self.dense = keras.layers.Dense(int(d), name="dense")
+
+    def call(self, h):
+        return self.dense(h)
+
+
+class RunB2Model(Tracked):
+    # B2 (2026-11-30, Anna): Run B resumed with an auxiliary reconstruction supervision. The CFM student (backbone +
+    # velocity field, from B's best checkpoint) keeps its objective unchanged; an auxiliary Dense(d) head on the
+    # PSF-conditioned embedding h predicts one deterministic standardised latent m(X), which the frozen K1 VIS decoder
+    # and the frozen K2 Rubin decoder turn into images (gradients through the frozen decoders into the head and the
+    # backbone; never through the ODE solver):
+    #   L = CFM_D2 + lambda_replay CFM_D1 + lambda_e (NLL_VIS,D2 + NLL_VIS,D1) + lambda_r NLL_Rubin,D1
+    # NLL_VIS against the VIS target E (D2: the masked central, D1: the isolated galaxy) with its validity weights,
+    # NLL_Rubin against the isolated D1 Rubin stamp (never the blend). No latent MSE, no ellipticity term.
+    # lambda_e, lambda_r: fixed before training from the gradient norms on the shared backbone (train.b2_calibrate).
+    def __init__(self, k1_encoder, student, aux, dec_e, dec_r, scale_e, scale_r, stats, lambda_replay=1.0,
+                 lambda_e=0.0, lambda_r=0.0, seed=0, **kw):
+        super().__init__(**kw)
+        self.teacher = k1_encoder
+        self.teacher.trainable = False
+        self.student, self.aux = student, aux
+        self.dec_e, self.dec_r = dec_e, dec_r
+        self.dec_e.trainable = False
+        self.dec_r.trainable = False
+        self.scale_e, self.scale_r = _t(scale_e), _t(scale_r)
+        self.z_mean, self.z_std = _t(stats["mean"]), _t(stats["std"])
+        self.lambda_replay, self.lambda_e, self.lambda_r = float(lambda_replay), float(lambda_e), float(lambda_r)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "nll_e_d2", "nll_e_d1", "nll_r_d1", "chi2_e_d2",
+                             "chi2_e_d1", "chi2_r_d1"])
+
+    def grad_groups(self):
+        return dict(backbone=self.student.context.trainable_variables,
+                    field=self.student.field.trainable_variables, aux=self.aux.trainable_variables)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            mu, lv = self.teacher(x[p + "e_in"], training=False)
+            mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+            c = x.get(p + side + "_psf")
+            h = self.student(x[p + side + "_in"], cond=c, training=training)
+            out[f"h_{name}"] = h
+            _cfm_targets(out, name, x, p, training, self.student.stats, self.seed_gen, mu, lv)
+            z = self.aux(h) * self.z_std + self.z_mean
+            out[f"mean_e_{name}"] = self.dec_e(z) * self.scale_e
+            if name == "d1":
+                out["mean_r_d1"] = self.dec_r(z, cond=c) * self.scale_r
+        return out
+
+    def terms(self, x, out):
+        # unweighted terms: cfm (D2 + lambda_replay D1), vis (NLL_VIS D2 + D1), rubin (NLL_Rubin D1)
+        t = {}
+        for name, p, side in halves(x):
+            t[f"cfm_{name}"] = _cfm_loss(self.student.field, out, name, self.seed_gen)
+            t[f"nll_e_{name}"] = ops.mean(gaussian_nll(x[p + "e_flux"], out[f"mean_e_{name}"], x[p + "e_w"]))
+            t[f"chi2_e_{name}"] = ops.mean(chi2_per_pixel(x[p + "e_flux"], out[f"mean_e_{name}"], x[p + "e_w"]))
+            if name == "d1":
+                t["nll_r_d1"] = ops.mean(gaussian_nll(x[p + "r_flux"], out["mean_r_d1"], x[p + "r_w"]))
+                t["chi2_r_d1"] = ops.mean(chi2_per_pixel(x[p + "r_flux"], out["mean_r_d1"], x[p + "r_w"]))
+        g = dict(cfm=t["cfm_d2"] + self.lambda_replay * t.get("cfm_d1", 0.0),
+                 vis=t["nll_e_d2"] + t.get("nll_e_d1", 0.0), rubin=t.get("nll_r_d1", 0.0))
+        return t, g
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out)
+        t["total_loss"] = g["cfm"] + self.lambda_e * g["vis"] + self.lambda_r * g["rubin"]
+        return t
+
+
 class K12Model(Tracked):
     # Joint fine-tuning of the teacher (2026-11-30, Anna): K1's VIS encoder (trainable) and K2's Rubin decoder
     # (trainable) from their best checkpoints, K1's VIS decoder frozen; one latent draw from q(z | VIS) decoded into
