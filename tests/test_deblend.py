@@ -2195,6 +2195,8 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
         spec.loader.exec_module(mods["slide_examples"])
         sl = mods["slide_examples"].run(cfg, datasets=("d1", "d2"), split="val", n=2, min_snr=0.0, k=3, out=tmp_path)
         assert any(k.startswith("slide_d1") for k in sl) and any(k.startswith("slide_d2") for k in sl)
+        sl2 = mods["slide_examples"].run(cfg, k=3, out=tmp_path, ids=[3, 101])     # D1 object_id 3, D2 euclid id 101
+        assert "slide_d1_3" in sl2 and "slide_d2_101" in sl2
         assert (tmp_path.parent / "slides" / "slides.json").exists() or (tmp_path / ".." / "slides" / "slides.json").exists()
         _ = names2
     finally:

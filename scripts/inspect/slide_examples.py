@@ -49,6 +49,38 @@ def candidates(cfg, dset, split, n, min_snr, seed, max_sep=2.5):
     return np.sort(pick), int(len(pool)), ds
 
 
+ID_COLUMNS = dict(d1=("object_id", "euclid_object_id"), d2=("euclid_object_id", "rubin_object_id", "object_id"))
+
+
+def find_ids(cfg, ids):
+    # the D1 / D2 rows of the given identifiers (any of ID_COLUMNS, as the Hugging Face viewer shows them)
+    from dp2_cutouts.deblend import data
+    ids = {int(v) for v in ids}
+    out, found = {}, set()
+    for dset in ("d1", "d2"):
+        cols = list(ID_COLUMNS[dset])
+        st = data.Store(cfg.dataset_dir(dset), cols, shared=False)
+        for c in cols:
+            if c not in st.meta:
+                continue
+            v = st.meta[c].to_numpy(np.int64)
+            hit = np.flatnonzero(np.isin(v, list(ids)))
+            if len(hit):
+                out.setdefault(dset, set()).update(hit.tolist())
+                found.update(v[hit].tolist())
+    missing = ids - found
+    if missing:
+        print(f"ids not found in D1 / D2: {sorted(missing)}")
+    return out
+
+
+def ident(row, dset):
+    for c in ID_COLUMNS[dset]:
+        if c in row and np.isfinite(float(row[c])):
+            return str(int(row[c]))
+    return "row"
+
+
 def ellipse(ax, m, xy, color, scale=1.0):
     from matplotlib.patches import Ellipse
     e = np.hypot(m["e1"], m["e2"])
@@ -69,7 +101,7 @@ def shape_text(m):
 
 
 def run(cfg, datasets=("d1", "d2"), split="test", n=6, min_snr=150.0, k=32, seed=0, out=None,
-        allow_unfinished=(), usetex=False):
+        allow_unfinished=(), usetex=False, ids=None):
     from dp2_cutouts.deblend import data, evaluate
     from dp2_cutouts.deblend.evaluate import psf_sigma_arcsec_from_fwhm
     plt = ac.style(usetex)
@@ -85,12 +117,19 @@ def run(cfg, datasets=("d1", "d2"), split="test", n=6, min_snr=150.0, k=32, seed
     note = f"K2 from the best checkpoint of a run still training ({', '.join(camp.unfinished)})" \
         if camp.unfinished else ""
     summary = {}
-    for dset in datasets:
-        rows, npool, ds_all = candidates(cfg, dset, split, n, min_snr, seed)
-        print(f"{dset} {split}: {npool} galaxies above S/N {min_snr:g}; {len(rows)} pages")
+    import ab_predict as ap
+    wanted = find_ids(cfg, ids) if ids else None
+    for dset in (sorted(wanted) if wanted else datasets):
+        if wanted:
+            rows = np.asarray(sorted(wanted[dset]), int)
+            ds_all = (data.D2Batches if dset == "d2" else data.D1Batches)(cfg, split, 1, False, indices=rows[:1],
+                                                                       meta_columns=ap.columns(cfg, dset))
+            print(f"{dset}: {len(rows)} pages for the requested ids")
+        else:
+            rows, npool, ds_all = candidates(cfg, dset, split, n, min_snr, seed)
+            print(f"{dset} {split}: {npool} galaxies above S/N {min_snr:g}; {len(rows)} pages")
         if not len(rows):
             continue
-        import ab_predict as ap
         cls = data.D2Batches if dset == "d2" else data.D1Batches
         ds = cls(cfg, split, len(rows), False, indices=rows, meta_columns=ap.columns(cfg, dset))
         x, _ = ds[0]
@@ -107,7 +146,9 @@ def run(cfg, datasets=("d1", "d2"), split="test", n=6, min_snr=150.0, k=32, seed
             rcx, rcy = meta["rc_offset_x_px"].to_numpy(float), meta["rc_offset_y_px"].to_numpy(float)
             r_t = ac.to_rc_frame(np.asarray(r_t), rcx, rcy)
             means = {r: ac.to_rc_frame(v, rcx, rcy) for r, v in means.items()}
-        vraw = ds_all.st.take("euclid_flux", br)[..., vis]
+        # D2: the VIS stamp before masking (euclid_flux is the masked E_c, the neighbours replaced by sky)
+        raw = "euclid_flux_unmasked" if dset == "d2" and "euclid_flux_unmasked" in ds_all.st.names() else "euclid_flux"
+        vraw = ds_all.st.take(raw, br)[..., vis]
         vivar = ds_all.st.take("euclid_ivar", br)[..., vis]
         if dset == "d2":
             part = ap.partner_table(ds_all.st.meta, meta)
@@ -180,7 +221,7 @@ def run(cfg, datasets=("d1", "d2"), split="test", n=6, min_snr=150.0, k=32, seed
                     + " | shapes: REGAUSS, Gaussian PSF; ellipse: 2$\\sigma$ adaptive moments" + (f" | {note}" if note else ""))
             fig.suptitle(head, fontsize=10)
             fig.tight_layout()
-            name = f"slide_{dset}_{split}_{i}"
+            name = f"slide_{dset}_{split}_{i}" if not wanted else f"slide_{dset}_{ident(meta.iloc[i], dset)}"
             for ext in ("png", "pdf"):
                 fig.savefig(outd / f"{name}.{ext}", dpi=300)
             plt.close(fig)
@@ -207,9 +248,11 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--allow-unfinished", nargs="*", default=[])
     ap.add_argument("--usetex", action="store_true")
+    ap.add_argument("--ids", nargs="+", type=int, help="object ids from the Hugging Face viewer (D1 object_id / "
+                                                         "euclid_object_id, D2 euclid_object_id / rubin_object_id)")
     a = ap.parse_args()
     run(MLConfig.load(a.config), tuple(a.dataset), a.split, a.n, a.min_snr, a.k, a.seed, a.out,
-        a.allow_unfinished, a.usetex)
+        a.allow_unfinished, a.usetex, a.ids)
 
 
 if __name__ == "__main__":

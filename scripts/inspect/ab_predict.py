@@ -27,12 +27,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ab_common as ac  # noqa: E402
 
 T0 = time.time()
-META_D2 = ("object_id", "euclid_object_id", "group_id", "tract", "patch", "snr_i", "snr_vis", "sb_rubin",
+META_D2 = ("object_id", "euclid_object_id", "rubin_object_id", "group_id", "tract", "patch", "snr_i", "snr_vis", "sb_rubin",
            "euclid_vis_mag", "partner_vis_mag", "partner_sep_arcsec", "partner_euclid_object_id", "n_rubin_in_group",
            "rc_offset_x_px", "rc_offset_y_px", "rubin_subpixel_dx", "rubin_subpixel_dy", "euclid_subpixel_dx",
            "euclid_subpixel_dy", "ix_tract", "iy_tract", "x_tract", "y_tract", "euclid_ra", "euclid_dec",
            "psf_sigma_i", "psf_e1_i", "psf_e2_i", "resolution_i")
-META_D1 = ("object_id", "tract", "patch", "snr_i", "snr_vis_aper", "euclid_vis_mag", "rubin_subpixel_dx",
+META_D1 = ("object_id", "euclid_object_id", "tract", "patch", "snr_i", "snr_vis_aper", "euclid_vis_mag", "rubin_subpixel_dx",
            "rubin_subpixel_dy", "euclid_subpixel_dx", "euclid_subpixel_dy", "astrometric_west_arcsec",
            "astrometric_north_arcsec", "x_tract", "y_tract", "psf_sigma_i", "psf_e1_i", "psf_e2_i", "resolution_i")
 
@@ -162,7 +162,9 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
                 put(f"_vis_{run}_cal", v[:, :k_cal])
             put("rubin_obs", x[p_flux])
             put("rubin_w", x[p_w])
-            put("vis_raw", st.take("euclid_flux", br)[..., vis])
+            # D2: the VIS stamp before masking (euclid_flux is the masked E_c: the partner replaced by sky)
+            raw = "euclid_flux_unmasked" if dset == "d2" and "euclid_flux_unmasked" in st.names() else "euclid_flux"
+            put("vis_raw", st.take(raw, br)[..., vis])
             put("vis_ivar", st.take("euclid_ivar", br)[..., vis])
             put("vis_fill", st.take("euclid_fill", br) if "euclid_fill" in st.names()
                 else np.zeros((len(br), n_e, n_e), bool))
