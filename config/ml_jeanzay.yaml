@@ -458,13 +458,24 @@ deblend:
                                                                          # 8 dropout draws against one K1 draw
   B: {context: 128, hidden: [128, 128, 128, 128, 128], time_dim: 32, standardise: true, stats_batches: 100,
       replay: true, lambda_replay: 1.0, ema: 0.999, val_triplets: 8, encoder: flat8,
-      train: {epochs: 60, global_clipnorm: 2.113}}               # [13.3]
+      train: {epochs: 60, global_clipnorm: 7.5}}                 # [13.3] 2026-11-30: 7.5 = steady Q95 of the run
+                                       # itself (epochs 7-10 of job 1003857: Q50 5.3, Q95 6.7-7.5); the pilot's 2.113 (its
+                                       # 300 first updates, median 0.47) clipped every update. Restarted from zero.
   # C1 dbl3: Rubin flat8 and Euclid flat15 branches, each -> Dense 128 + PReLU (PSF after the Rubin one: 146 + 128),
   # the same fusion (Dense 256 + SiLU x 2), diagonal head and decoders (one latent draw for both); from scratch on
   # D1; NLL_Rubin + NLL_VIS + beta KL, unweighted. C2 and C3 take the architecture of the run they start from
   # (train.inherit_encoder): C2 copies C1's embedders, C3 starts its context from C2's Rubin backbone.
   # global_clipnorm: steady Q95 of the dbl3 pilot (job 979878, as K1; 636 ms per update with compilation and
   # validation); the conv encoders' was 7.5e5.
+  # frame_offset (2026-11-30, off for dbl3_c1): the two scalars of the Rubin / VIS frame offset (data.frame_offset_raw:
+  # VIS stamp centre - Rubin stamp centre, VIS pixels, from the catalogues and the cutting conventions, turned with
+  # the images by D4) appended to the fusion input and conditioning the VIS decoder; the Rubin decoder, latent,
+  # backbones, losses, beta unchanged. Never given to a Rubin-only student (C2 / C3 refuse such a C1 until wired).
+  # Tried as a resume of dbl3_c1 (init_from: the new kernel rows at zero, the same predictions at the start, checked),
+  # set at launch so that this block stays dbl3_c1's: --set deblend.runs.c1=dbl3_c1_off deblend.c1.frame_offset=true
+  # deblend.c1.init_from=dbl3_c1 deblend.c1.keep_start_if_best=true deblend.c1.kl_warmup_frac=0.0
+  # deblend.c1.train.{epochs: 2, learning_rate: 3.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1,
+  # early_stopping_patience: 2}.
   c1: {embed: 128, fusion: [256], beta: 1.0, kl_warmup_frac: 0.1, weight_r: 1.0, weight_e: 1.0, encoder: flat8,
        train: {gpus: 4, global_clipnorm: 6.68e+5}}           # pilot: Q50 1.3e5, Q99 1.9e6, max 2.3e6
   # lambda_d1 auto: 1 for 500 updates, gradient norms measured over the next 200, ramp to their median ratio over
