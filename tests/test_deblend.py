@@ -2260,6 +2260,17 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
             assert mk in pm[sname]["latent_R2"], pm[sname]
             assert "vis" in pm[sname]["shapes"]["metrics"][mk]
         assert "A student (mean of draw shapes)" in pm["set_C"]["shapes"]["metrics"]
+        spec = importlib.util.spec_from_file_location("noreco_ablation", d_ / "noreco_ablation.py")
+        nr_mod = importlib.util.module_from_spec(spec)
+        sys.modules["noreco_ablation"] = nr_mod
+        spec.loader.exec_module(nr_mod)
+        nr = nr_mod.run(cfg, cache=tmp_path, grams=tmp_path / "sd3" / "probe_grams.npz", out=tmp_path / "nr",
+                        n_boot=5, c_train="val", c_eval="val", d1_split="val")
+        for k in ("d2_unrecognized", "d2_embedding", "d1"):
+            assert "methods" in nr[k], nr[k]
+        assert "MLP1 transferred to B (mean over draws)" in nr["d2_unrecognized"]["methods"]
+        assert "MLP3 B embedding" in nr["d2_embedding"]["methods"] and "alignment" in nr["d2_unrecognized"]["methods"]["MLP2 B draw moments"]
+        sys.modules.pop("noreco_ablation", None)
         sys.modules.pop("posthoc_mlp", None)
         sys.modules.pop("student_diagnostics", None)
         sys.modules.pop("central_shapes", None)
