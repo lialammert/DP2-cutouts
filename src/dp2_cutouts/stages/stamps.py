@@ -275,7 +275,7 @@ def process_target(row, img, cfg, rubin, euclid, banks, rng):
 
     need = make_need(n, ox, oy)
     out["masked_fraction"] = float(need.mean())
-    masked_frac = float(need[rmap <= 1].mean()) if (rmap <= 1).any() else np.nan
+    masked_frac = float(need[rmap <= 3].mean()) if (rmap <= 3).any() else np.nan
     out["masked_fraction_in_ellipse"] = masked_frac
     out["fill_pass"] = bool(not np.isfinite(masked_frac) or masked_frac <= cc["fill_center_max"])
     out["n_companions"] = int(((comp["x"] - ox + 0.5).between(0, n) & (comp["y"] - oy + 0.5).between(0, n)).sum())
