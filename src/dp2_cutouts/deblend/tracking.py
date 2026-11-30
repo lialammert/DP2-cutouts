@@ -52,9 +52,11 @@ PANELS = (("r_flux", "mean", 3, "Rubin i"), ("e_flux", "mean", 0, "VIS"), ("r_fl
           ("e_flux", "mean_e", 0, "VIS"), ("d2_e_flux", "mean_e", 0, "VIS of the D2 target"))
 
 
-def panels(x, out, rubin_scale=None):
+def panels(x, out, rubin_scale=None, vis_input=False):
     # -> list of (title, uint8 image (H, 3 W)) per example and panel: observed | model | residual, one arcsinh
     # stretch per example (from the observed image), residual on the same stretch, centred on grey.
+    # vis_input (K2, 2026-11-30): also the observed VIS stamp each Rubin image was decoded from (K1's input), same
+    # stretch rule, titled "VIS input".
     res = []
     for ok, mk, ch, title in PANELS:
         # A panel when the observation and the model output exist and have the same channels (K2's "mean" is a
@@ -70,6 +72,12 @@ def panels(x, out, rubin_scale=None):
             r = 0.5 + 0.5 * np.clip(st(obs[i] - mod[i]), -1, 1)
             img = np.concatenate([np.clip(a, 0, 1), np.clip(b, 0, 1), r], axis=1)
             res.append((f"{title} #{i}", (255 * img).astype(np.uint8)))
+    if vis_input and "e_flux" in x:
+        v = np.asarray(x["e_flux"])[..., 0]
+        for i in range(len(v)):
+            s = float(np.percentile(np.abs(v[i]), 99)) or 1.0
+            a = np.clip(np.arcsinh(v[i] / (0.1 * s)) / np.arcsinh(10.0), 0, 1)
+            res.append((f"VIS input #{i}", (255 * a).astype(np.uint8)))
     return res
 
 
@@ -119,6 +127,7 @@ def finished_vae_panels(cfg, stage, n=4, split="val"):
         out = dict(mean=camp.decode(dec, camp.mu(enc, x["e_in"]), camp.se))
     elif stage == "k2":
         out = dict(mean=camp.decode(camp.parts["k2"], camp.mu(camp.parts["k1"][0], x["e_in"]), camp.sr, cond))
+        return panels(x, out, vis_input=True)
     else:
         enc, dec_r, dec_e = camp.parts["c1"]
         mu = camp.mu(enc, x["r_in"], x["e_in"], cond=cond, off=camp.off(x))
@@ -192,9 +201,11 @@ class WandbLogger(keras.callbacks.Callback):
         if self.run is not None and self.preview is not None:
             try:
                 out = preview_outputs(self.model, self.preview)
-                for title, img in panels(self.preview, out):
+                k2 = getattr(self.model, "name", "") == "k2"
+                for title, img in panels(self.preview, out, vis_input=k2):
+                    what = "observed VIS, K1's input" if title.startswith("VIS input") else                         "observed | model | residual"
                     d.setdefault(f"images/{title.split(' #')[0]}", []).append(
-                        self.wandb.Image(img, caption=f"{title}: observed | model | residual"))
+                        self.wandb.Image(img, caption=f"{title}: {what}"))
             except Exception as e:  # noqa: BLE001 - images are a convenience
                 print(f"[wandb] images skipped ({e})", flush=True)
         self._log(d)

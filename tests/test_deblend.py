@@ -935,6 +935,11 @@ def test_wandb_image_panels_show_observed_model_and_residual():
     assert got[0][1].shape == (9, 27) and got[0][1].dtype == np.uint8
     assert np.all(got[2][1][:, 22:] == 127)          # a perfect VIS model: grey residual
     assert panels(dict(x_in=x["r_in"]), dict(z_d2=np.zeros((2, 4)))) == []      # students: no image
+    # K2 (2026-11-30): the Rubin triplet and the VIS stamp it was decoded from
+    k2 = panels(x, dict(mean=x["r_flux"]), vis_input=True)
+    assert [t for t, _ in k2] == ["Rubin i #0", "Rubin i #1", "VIS input #0", "VIS input #1"]
+    assert k2[2][1].shape == (11, 11) and k2[2][1].dtype == np.uint8
+    assert [t for t, _ in panels(x, dict(mean=x["r_flux"]))] == ["Rubin i #0", "Rubin i #1"]
 
 
 def test_a_training_logs_scalars_and_images_to_wandb_when_asked(cfg, monkeypatch):
@@ -998,11 +1003,12 @@ def test_the_restarted_process_does_not_inherit_wandbs_service_address(monkeypat
 def test_images_of_the_finished_vaes_from_their_best_weights(cfg):
     # After the stage test (same module fixture): scripts/inspect/wandb_vae_images.py's panels for every VAE stage.
     from dp2_cutouts.deblend.tracking import finished_vae_panels
-    want = dict(rubin_vae={"Rubin i"}, k1={"VIS"}, k2={"Rubin i"}, c1={"Rubin i", "VIS"})
+    want = dict(rubin_vae={"Rubin i"}, k1={"VIS"}, k2={"Rubin i", "VIS input"}, c1={"Rubin i", "VIS"})
     for stage, titles in want.items():
         got = finished_vae_panels(cfg, stage, n=2)
         assert {t.split(" #")[0] for t, _ in got} == titles, stage
-        assert all(img.dtype == np.uint8 and img.shape[1] == 3 * img.shape[0] for _, img in got), stage
+        assert all(img.dtype == np.uint8 and (img.shape[1] == 3 * img.shape[0] or t.startswith("VIS input"))
+                   for t, img in got), stage
 
 
 def test_latent_refinement_diagnostic_runs_on_the_trained_rubin_vae(cfg):
