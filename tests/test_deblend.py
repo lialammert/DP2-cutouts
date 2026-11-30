@@ -2239,6 +2239,16 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
         assert {"intrinsic_all", "selection", "masking", "k1", "total_selected_KM"} <= set(dec)
         assert "kept" in mb["d2_real"]["all"] and (tmp_path / "mb" / "mask_bias.json").exists()
         sys.modules.pop("mask_bias", None)
+        spec = importlib.util.spec_from_file_location("alignment_origin", d_ / "alignment_origin.py")
+        ao_mod = importlib.util.module_from_spec(spec)
+        sys.modules["alignment_origin"] = ao_mod
+        spec.loader.exec_module(ao_mod)
+        sys.modules["audit_frugal"] = af_mod
+        ao = ao_mod.run(cfg, cache=tmp_path, split="val", out=tmp_path / "ao", n_boot=5)
+        assert {"test1", "test2", "test3", "test4"} <= set(ao)
+        assert "A draws (VIS)" in ao["test2"]["table"] and "A" in ao["test2"]["k2_difference_in_differences"]
+        assert "centroids_two_draws" in ao["test3"]["A"] and "A" in ao["test4"]["d1"]
+        sys.modules.pop("alignment_origin", None)
         sys.modules.pop("student_diagnostics", None)
         sys.modules.pop("central_shapes", None)
         fit = mods["unrecognized_blends"].run(cfg, fit=True, out=tmp_path, val="val")
