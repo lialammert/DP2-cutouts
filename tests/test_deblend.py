@@ -2182,6 +2182,14 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
         assert c["z_A"].shape[1] == 4 and c["cal_vis_A_e1_rg"].shape[1] == 3
         ev = mods["ab_eval"].run(cfg, sets=("d2_val", "d1_val"), n_gallery=2, out=tmp_path)
         assert "vis" in ev["d2_val"] and "by_snr" in ev["d1_val"]["rubin"]["A"]
+        spec = importlib.util.spec_from_file_location("central_shapes", d_ / "central_shapes.py")
+        cs_mod = importlib.util.module_from_spec(spec)
+        sys.modules["central_shapes"] = cs_mod
+        spec.loader.exec_module(cs_mod)
+        cs = cs_mod.run(cfg, d2="val", d1="val", out=tmp_path, n_boot=5)
+        assert {"blend", "teacher", "A", "B"} <= set(cs["methods"]) and "blending_entropy" in cs
+        assert (tmp_path / "figures" / "central_e1_vs_euclid.png").exists()
+        sys.modules.pop("central_shapes", None)
         fit = mods["unrecognized_blends"].run(cfg, fit=True, out=tmp_path, val="val")
         assert 0.1 <= fit["radius_arcsec"] <= 2.0
         ub = mods["unrecognized_blends"].run(cfg, thresholds=(3.0, 5.0), n_gallery=2, out=tmp_path, test="val",
