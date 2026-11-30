@@ -2451,6 +2451,15 @@ def test_bgeo_pullback_metrics_match_finite_differences(cfg, tmp_path):
         spec.loader.exec_module(mods["orientation_bias"])
         ob = mods["orientation_bias"].run(cfg, cache=tmp_path / "abB", out=tmp_path / "ob", split="val", t1=tmp_path)
         assert {"selection_retention_d2_catalogue", "b_errors"} <= set(ob)
+        # latent_compare.py on the same cache (D2 only here)
+        spec = importlib.util.spec_from_file_location("latent_compare", d_ / "latent_compare.py")
+        mods["latent_compare"] = importlib.util.module_from_spec(spec)
+        sys.modules["latent_compare"] = mods["latent_compare"]
+        spec.loader.exec_module(mods["latent_compare"])
+        lc_mod = mods["latent_compare"]
+        lc_mod.SETS = (("d2", "val", "D2 (blends)"),)
+        lc = lc_mod.run(cfg, cache=tmp_path / "abB", out=tmp_path / "lc")
+        assert len(lc["d2"]["dims"]["slope"]) == d and (tmp_path / "lc" / "figures" / "latent_dz_violins.png").exists()
     finally:
         for name in mods:
             sys.modules.pop(name, None)
