@@ -2229,6 +2229,16 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
             assert "error" not in af["implementation"][k], af["implementation"][k]
         assert af["implementation"]["sync_d2"]["ok"] and af["implementation"]["sync_d1"]["ok"]
         sys.modules.pop("audit_frugal", None)
+        spec = importlib.util.spec_from_file_location("mask_bias", d_ / "mask_bias.py")
+        mb_mod = importlib.util.module_from_spec(spec)
+        sys.modules["mask_bias"] = mb_mod
+        spec.loader.exec_module(mb_mod)
+        mb = mb_mod.run(cfg, n=4, n_pool=8, split="val", out=tmp_path / "mb", n_boot=5)
+        assert mb["n_control"] == 4 and {"separation", "snr_i", "lost_flux_frac"} <= set(mb["control"])
+        dec = mb["control"]["all"]["all"]["decomposition"]["e_par"]
+        assert {"intrinsic_all", "selection", "masking", "k1", "total_selected_KM"} <= set(dec)
+        assert "kept" in mb["d2_real"]["all"] and (tmp_path / "mb" / "mask_bias.json").exists()
+        sys.modules.pop("mask_bias", None)
         sys.modules.pop("student_diagnostics", None)
         sys.modules.pop("central_shapes", None)
         fit = mods["unrecognized_blends"].run(cfg, fit=True, out=tmp_path, val="val")
