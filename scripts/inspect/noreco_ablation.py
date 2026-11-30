@@ -143,6 +143,34 @@ def measure_vis(items_by_name, path, rows):
     return out
 
 
+IMG = ("vis_raw", "vis_w_target", "vis_teacher", f"vis_{RUN}_mean")
+NAMES = dict(euclid="vis_raw", teacher_vis="vis_teacher", B_vis_mean_image=f"vis_{RUN}_mean")
+
+
+def vis_shapes(cache, dset, split, rows, names, path):
+    # REGAUSS shapes of the cached VIS images `names` (euclid: the observed target with its weights), from the saved
+    # file when it holds them for these rows; the images are read only otherwise (2026-11-30: holding every VIS
+    # image of three caches in memory, 3.7 GB, got the run killed on the login node)
+    import audit_frugal as af
+    if path.exists():
+        z = np.load(path)
+        if np.array_equal(z["rows"], rows) and all(f"{k}__e1_rg" in z.files for k in names):
+            return {k: (z[f"{k}__e1_rg"], z[f"{k}__e2_rg"]) for k in names}
+    c = af.load(cache, dset, split, ("rows", "pos_t_e", "vis_psf_px") + tuple(
+        dict.fromkeys(["vis_w_target"] + [NAMES[k] for k in names])))
+    vpsf = float(c["vis_psf_px"])
+    n_e = c[NAMES[names[0]]].shape[1]
+    one = np.ones((n_e, n_e), bool)
+    items = {}
+    for k in names:
+        img = c[NAMES[k]]
+        items[k] = [(img[i].astype(np.float64), (c["vis_w_target"][i] > 0) if k == "euclid" else one, c["pos_t_e"][i],
+                     vpsf) for i in range(len(rows))]
+    out = measure_vis(items, path, rows)
+    del c, items
+    return out
+
+
 def report(P, Y, snr, theta, sep, rng, n_boot, pairs):
     out = dict(methods={}, paired={})
     for m, p in P.items():
@@ -198,24 +226,15 @@ def hexbins(plt, P, Y, snr, figs, tag, methods):
 def run_c(cfg, cache, outd, rng, n_boot, figs, plt, c_train="val", c_eval="test"):
     import audit_frugal as af
     import posthoc_mlp as pm
-    keys = ("rows", f"z_{RUN}", "z_teacher_mu", "z_teacher_lv", "pos_t_e", "vis_raw", "vis_w_target", "vis_teacher",
-            f"vis_{RUN}_mean", "vis_psf_px", "meta_snr_i", f"cal_vis_{RUN}_e1_rg", f"cal_vis_{RUN}_e2_rg")
+    keys = ("rows", f"z_{RUN}", "z_teacher_mu", "z_teacher_lv", "meta_snr_i", f"cal_vis_{RUN}_e1_rg",
+            f"cal_vis_{RUN}_e2_rg")
     tr, ev = af.load(cache, "d2", c_train, keys), af.load(cache, "d2", c_eval, keys)
     if tr is None or ev is None:
         return dict(missing="D2 val / test caches of ab_predict")
-    vpsf = float(ev["vis_psf_px"])
     shp = {}
-    for name, c in (("val", tr), ("test", ev)):
-        n_e = c["vis_raw"].shape[1]
-        one = np.ones((n_e, n_e), bool)
-        items = {"euclid": [(c["vis_raw"][i].astype(np.float64), c["vis_w_target"][i] > 0, c["pos_t_e"][i], vpsf)
-                            for i in range(len(c["rows"]))]}
-        if name == "test":
-            items["teacher_vis"] = [(c["vis_teacher"][i].astype(np.float64), one, c["pos_t_e"][i], vpsf)
-                                    for i in range(len(c["rows"]))]
-            items["B_vis_mean_image"] = [(c[f"vis_{RUN}_mean"][i].astype(np.float64), one, c["pos_t_e"][i], vpsf)
-                                         for i in range(len(c["rows"]))]
-        shp[name] = measure_vis(items, outd / f"noreco_shapes_d2_{name}.npz", c["rows"])
+    for name, c, sp, names in (("val", tr, c_train, ("euclid",)),
+                               ("test", ev, c_eval, ("euclid", "teacher_vis", "B_vis_mean_image"))):
+        shp[name] = vis_shapes(cache, "d2", sp, c["rows"], names, outd / f"noreco_shapes_d2_{name}.npz")
         note(f"D2 {name}: VIS shapes ready")
     mt, mv = pm.meta_for(cfg, ev["rows"]), pm.meta_for(cfg, tr["rows"])
     Ytr, Yev = euclid_target(*shp["val"]["euclid"]), euclid_target(*shp["test"]["euclid"])
@@ -286,19 +305,14 @@ def run_g(cfg, grams, rng, n_boot, figs, plt):
 
 def run_d1(cfg, cache, outd, rng, n_boot, figs, plt, split="test"):
     import audit_frugal as af
-    keys = ("rows", f"z_{RUN}", "z_teacher_mu", "z_teacher_lv", "pos_t_e", "vis_raw", "vis_w_target", "vis_teacher",
-            f"vis_{RUN}_mean", "vis_psf_px", "meta_snr_i", f"cal_vis_{RUN}_e1_rg", f"cal_vis_{RUN}_e2_rg")
+    keys = ("rows", f"z_{RUN}", "z_teacher_mu", "z_teacher_lv", "meta_snr_i", f"cal_vis_{RUN}_e1_rg",
+            f"cal_vis_{RUN}_e2_rg")
     c = af.load(cache, "d1", split, keys)
     if c is None:
         return dict(missing="D1 test cache of ab_predict")
-    vpsf = float(c["vis_psf_px"])
-    n_e = c["vis_raw"].shape[1]
-    one = np.ones((n_e, n_e), bool)
     N = len(c["rows"])
-    items = {"euclid": [(c["vis_raw"][i].astype(np.float64), c["vis_w_target"][i] > 0, c["pos_t_e"][i], vpsf) for i in range(N)],
-             "teacher_vis": [(c["vis_teacher"][i].astype(np.float64), one, c["pos_t_e"][i], vpsf) for i in range(N)],
-             "B_vis_mean_image": [(c[f"vis_{RUN}_mean"][i].astype(np.float64), one, c["pos_t_e"][i], vpsf) for i in range(N)]}
-    shp = measure_vis(items, outd / f"noreco_shapes_d1_{split}.npz", c["rows"])
+    shp = vis_shapes(cache, "d1", split, c["rows"], ("euclid", "teacher_vis", "B_vis_mean_image"),
+                     outd / f"noreco_shapes_d1_{split}.npz")
     note("D1: VIS shapes ready")
     P18, snr_m = d1_meta(cfg, c["rows"])
     Y = euclid_target(*shp["euclid"])
@@ -357,7 +371,7 @@ def run(cfg, cache=None, grams=None, out=None, n_boot=200, usetex=False, seed=0,
             traceback.print_exc()
             res[name] = dict(error=repr(ex))
         note(f"{name} done")
-    (outd / "noreco_ablation.json").write_text(json.dumps(res, indent=1, default=float))
+        (outd / "noreco_ablation.json").write_text(json.dumps(res, indent=1, default=float))   # after every set
     print_res(res)
     note(f"written to {outd}")
     return res
