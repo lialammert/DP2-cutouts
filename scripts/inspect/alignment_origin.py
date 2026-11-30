@@ -439,6 +439,10 @@ def load_d1(cfg, cache, split, outd):
 
 
 # ----------------------------------------------------------------------------- Test 1
+def _patch_job(job):
+    return job[1]["name"], _patch_targets(job)
+
+
 def _patch_targets(job):
     # catalogue-level D2 candidates of one patch (dataset2.candidate_targets), with target / partner geometry
     cfg_path, patch = job
@@ -546,7 +550,7 @@ def lineage_analysis(T, s, rng, n_boot, n_patches=0, n_errors=0):
     return out
 
 
-def lineage(cfg, max_patches, workers, rng, n_boot, cache, split):
+def lineage(cfg, max_patches, workers, rng, n_boot, cache, split, outd=".", patch_timeout_s=900.0):
     import pandas as pd
 
     from dp2_cutouts.deblend import data
@@ -559,20 +563,45 @@ def lineage(cfg, max_patches, workers, rng, n_boot, cache, split):
     if max_patches and len(patches) > max_patches:
         patches = [patches[i] for i in sorted(rng.choice(len(patches), max_patches, replace=False))]
     note(f"Test 1: {len(patches)} patches")
-    jobs = [(str(cfg.path), p) for p in patches]
-    parts = []
-    if workers > 1:
+    # every patch read is kept on disk (a rerun resumes); a patch slower than patch_timeout_s, or a worker lost (a
+    # killed worker's task never comes back to the pool), ends the reading with the patches done so far
+    pdir = Path(outd) / "test1_patches"
+    pdir.mkdir(parents=True, exist_ok=True)
+    parts, todo = [], []
+    for p in patches:
+        f = pdir / f"{p['name']}.pkl"
+        if f.exists():
+            parts.append(pd.read_pickle(f))
+        else:
+            todo.append(p)
+    note(f"Test 1: {len(parts)} patches already read, {len(todo)} to read")
+    jobs = [(str(cfg.path), p) for p in todo]
+    n_lost = 0
+
+    def keep_part(name, part):
+        pd.to_pickle(part, pdir / f"{name}.pkl")
+        parts.append(part)
+        if len(parts) % 10 == 0 or len(parts) == len(patches):
+            note(f"Test 1: {len(parts)}/{len(patches)} patches read")
+    if workers > 1 and jobs:
         import multiprocessing as mp
-        with mp.get_context("spawn").Pool(workers) as pool:
-            for k, p in enumerate(pool.imap_unordered(_patch_targets, jobs, chunksize=1)):
-                parts.append(p)
-                if (k + 1) % 10 == 0 or k + 1 == len(jobs):
-                    note(f"Test 1: {k + 1}/{len(jobs)} patches read")
+        pool = mp.get_context("spawn").Pool(workers)
+        try:
+            it = pool.imap_unordered(_patch_job, jobs, chunksize=1)
+            for _ in range(len(jobs)):
+                try:
+                    name, part = it.next(timeout=float(patch_timeout_s))
+                except mp.TimeoutError:
+                    n_lost = len(patches) - len(parts)
+                    note(f"Test 1: no patch finished in {patch_timeout_s:.0f} s (lost worker or huge patch): "
+                         f"{n_lost} patches left out, analysis on the {len(parts)} read")
+                    break
+                keep_part(name, part)
+        finally:
+            pool.terminate()
     else:
-        for k, j in enumerate(jobs):
-            parts.append(_patch_targets(j))
-            if (k + 1) % 10 == 0 or k + 1 == len(jobs):
-                note(f"Test 1: {k + 1}/{len(jobs)} patches read")
+        for j in jobs:
+            keep_part(*_patch_job(j))
     errors = [p for p in parts if isinstance(p, dict)]
     T = pd.concat([p for p in parts if p is not None and not isinstance(p, dict)], ignore_index=True) \
         if any(p is not None and not isinstance(p, dict) for p in parts) else None
@@ -600,7 +629,7 @@ def lineage(cfg, max_patches, workers, rng, n_boot, cache, split):
     s["4 + Rubin-centred target"] = s["3 + built into D2"] & kT.isin(centred).to_numpy()
     s["5 + read-time selection"] = s["4 + Rubin-centred target"] & kT.isin(kept).to_numpy()
     s["6 + one Rubin object"] = s["5 + read-time selection"] & (T["n_rubin"].to_numpy(int) == 1)
-    out = lineage_analysis(T, s, rng, n_boot, len(patches), len(errors))
+    out = lineage_analysis(T, s, rng, n_boot, len(patches) - n_lost, len(errors))
     phi, qv = out.pop('_phi'), out.pop('_q')
     # catalogue vs pixel orientation where both exist (the audit's D2 test targets)
     try:
@@ -735,7 +764,7 @@ def run(cfg, tests=("1", "2", "3", "4"), cache=None, split="test", out=None, max
         del c
     if "1" in tests:
         try:
-            res["test1"] = lineage(cfg, max_patches, workers, rng, min(n_boot, 200), cache, split)
+            res["test1"] = lineage(cfg, max_patches, workers, rng, min(n_boot, 200), cache, split, outd)
         except Exception as ex:                  # noqa: BLE001 (the other tests are kept)
             res["test1"] = dict(error=repr(ex))
         note("Test 1 done")
