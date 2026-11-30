@@ -347,9 +347,9 @@ def figure(plt, res, figs):
         M = s["shapes"]["metrics"]
         ms = list(M)
         for j, (side, mk) in enumerate((("vis", "o"), ("rubin", "s"))):
-            y = [np.nanmean([M[m][side]["snr_i"][">=50"][q].get("R2", np.nan) for q in ("e1", "e2")])
+            y = [np.nanmean([M[m][side]["snr_i"][">=80"][q].get("R2", np.nan) for q in ("e1", "e2")])
                  if side in M[m] else np.nan for m in ms]
-            ax.plot(y, np.arange(len(ms)) + 0.15 * (j - 0.5), mk, label=f"{side} decoding, S/N_i >= 50")
+            ax.plot(y, np.arange(len(ms)) + 0.15 * (j - 0.5), mk, label=f"{side} decoding, S/N_i >= 80")
         lat = s.get("latent_R2", {})
         ax.plot([lat.get(m, {}).get("variance_weighted", np.nan) for m in ms], range(len(ms)), "k|", ms=12,
                 label="latent R2 (variance-weighted)")
