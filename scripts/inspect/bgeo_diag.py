@@ -153,6 +153,8 @@ def fro(A, B):
 def quantile_bins(v, nb):
     v = np.asarray(v, float)
     ok = np.isfinite(v)
+    if ok.sum() < 4:                                  # nothing to bin: every label -1
+        return np.full(len(v), -1), []
     if ok.sum() < 2 * nb * 10:
         nb = 2
     q = np.nanquantile(v[ok], np.linspace(0, 1, nb + 1)[1:-1])

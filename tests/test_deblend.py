@@ -2431,6 +2431,19 @@ def test_bgeo_pullback_metrics_match_finite_differences(cfg, tmp_path):
         assert {"d1", "d2", "d1_to_d2", "conclusion"} <= set(r)
         r2 = bg.run(cfg, from_matrices=tmp_path / "bgeo" / "bgeo_matrices.npz", out=tmp_path / "bgeo2")
         assert r2["d1"]["n"] == r["d1"]["n"]
+        # bgeo_relevance.py: perturbations along the eigenvectors, latent error metrics vs B's ellipticity errors
+        for name in ("central_shapes", "audit_frugal", "alignment_origin", "bgeo_relevance"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        mods["ab_predict"].run(cfg, n_d2=6, n_d1=0, d2_splits=("val",), k=4, k_cal=3, chunk=4, students=("B",),
+                               out=tmp_path / "abB")
+        rel = mods["bgeo_relevance"].run(cfg, matrices=tmp_path / "bgeo" / "bgeo_matrices.npz", cache=tmp_path / "abB",
+                                         out=tmp_path / "rel", n_pert=4, eps=0.3, split="val")
+        t1 = rel["test1_sensitivity"]
+        assert t1["n_galaxies"] == 4 and {"de", "dsize", "dcentroid", "dflux"} <= set(t1)
+        assert "correlations" in rel["test2_relevance"] or "missing" not in rel["test2_relevance"]
     finally:
         for name in mods:
             sys.modules.pop(name, None)
