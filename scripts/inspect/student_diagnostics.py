@@ -316,8 +316,8 @@ def psf_fit(P1, Y, lam_frac=0.1):
     # on the 18 PSF scalars over-fitted the 100 train galaxies of a budget-reduced run, R^2 -2 to -30 on val)
     A = P1.T @ P1
     reg = np.eye(A.shape[0]) * lam_frac * len(P1)
-    reg[0, 0] = 0.0
-    return np.linalg.solve(A + reg, P1.T @ np.asarray(Y, float))
+    reg[0, 0] = 1e-9 * max(len(P1), 1)
+    return np.linalg.lstsq(A + reg, P1.T @ np.asarray(Y, float), rcond=None)[0]
 
 
 def kr_probe(K, P, Y, tr, va, lams=(1e-3, 1e-2, 1e-1, 1, 10, 100), folds=5, seed=0):
