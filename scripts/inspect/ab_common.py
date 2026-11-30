@@ -77,6 +77,29 @@ def positions_d2(meta, partner, n_r, n_e, vs):
                 sep_arcsec=np.hypot(w, n), angle=np.arctan2(n, w), exact=~miss)
 
 
+def shift_int(a, dx, dy, axes=(-3, -2)):
+    # integer shift with zero fill: out[y + dy, x + dx] = a[y, x] (axes: rows, columns)
+    out = np.zeros_like(a)
+    ya, xa = axes
+    H, W = a.shape[ya], a.shape[xa]
+    dx, dy = int(round(dx)), int(round(dy))
+    src, dst = [slice(None)] * a.ndim, [slice(None)] * a.ndim
+    src[ya], dst[ya] = slice(max(0, -dy), min(H, H - dy)), slice(max(0, dy), min(H, H + dy))
+    src[xa], dst[xa] = slice(max(0, -dx), min(W, W - dx)), slice(max(0, dx), min(W, W + dx))
+    out[tuple(dst)] = a[tuple(src)]
+    return out
+
+
+def to_rc_frame(imgs, rc_x, rc_y, axes=(-3, -2)):
+    # D2 (2026-11-30): K2 draws the target at the centre of a stamp centred on the Euclid target, while the D2 Rubin
+    # input is centred on the Rubin object, rc_offset pixels away: the decoded Rubin images are moved by -rc_offset
+    # (integer pixels, exact for this change of frame) before any comparison or subtraction with the input.
+    out = np.empty_like(imgs)
+    for i in range(len(imgs)):
+        out[i] = shift_int(imgs[i], -rc_x[i], -rc_y[i], axes)
+    return out
+
+
 # ----------------------------------------------------------------------------- PSF, detection, matching
 def psf_image(sigma_px, e1, e2, n=None):
     from dp2_cutouts.deblend.shapes import gaussian_psf_image
@@ -155,7 +178,8 @@ def shape_at(img, weight, xy, psf_sigma_px, psf_e1=0.0, psf_e2=0.0):
         pi = galsim.Image(gaussian_psf_image(psf_sigma_px, psf_e1, psf_e2), scale=1.0)
         r = galsim.hsm.EstimateShear(gi, pi, badpix=bad, shear_est="REGAUSS", strict=False,
                                      guess_centroid=galsim.PositionD(float(xy[0]) + 1.0, float(xy[1]) + 1.0))
-        if not r.error_message:
+        # |e| >= 1: a REGAUSS failure (objects much smaller than the PSF), not a shape
+        if not r.error_message and np.hypot(r.corrected_e1, r.corrected_e2) < 1:
             out.update(e1_rg=float(r.corrected_e1), e2_rg=float(r.corrected_e2), ok_rg=True)
     except Exception:  # noqa: BLE001 - recorded as a failure
         pass

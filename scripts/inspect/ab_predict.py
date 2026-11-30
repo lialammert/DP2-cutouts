@@ -133,17 +133,23 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
             br = np.asarray(ds.rows(bi), int)
             m = meta.iloc[br].reset_index(drop=True)
             cond = x.get(p_psf)
+            # D2: the decoded Rubin images moved into the frame of the input (ab_common.to_rc_frame)
+            if dset == "d2" and "rc_offset_x_px" in m:
+                rcx, rcy = m["rc_offset_x_px"].to_numpy(float), m["rc_offset_y_px"].to_numpy(float)
+                rc = lambda a, axes=(-3, -2): ac.to_rc_frame(np.asarray(a), rcx, rcy, axes)  # noqa: E731
+            else:
+                rc = lambda a, axes=(-3, -2): np.asarray(a)  # noqa: E731
             # teacher: K1 posterior of the VIS target, decoded by K2 (Rubin) and K1 (VIS)
             mu, lv = camp.post(k1e, x["e_in"])
             put("z_teacher_mu", mu)
             put("z_teacher_lv", lv)
-            put("rubin_teacher", camp.decode(k2d, mu, camp.sr, cond))
+            put("rubin_teacher", rc(camp.decode(k2d, mu, camp.sr, cond)))
             put("vis_teacher", camp.decode(k1d, mu, camp.se)[..., 0])
             # students: K draws from the Rubin input alone
             for run in ("A", "B"):
                 z, imgs = camp.samplers[run](x[p_in], int(k), cond=cond)
                 z = np.asarray(z)
-                imgs = np.asarray(imgs)
+                imgs = rc(imgs)
                 put(f"z_{run}", z)
                 put(f"rubin_{run}_mean", imgs.mean(1))
                 put(f"rubin_{run}_std", imgs.std(1))

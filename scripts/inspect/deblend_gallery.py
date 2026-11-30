@@ -145,6 +145,15 @@ def main():
         vis["C2 teacher (blend + VIS)\ndrawn by C1 as VIS"] = camp.decode(dec_e, np_(mu_t), camp.se)[..., 0]
         rubin["C2 student (blend only)\ndrawn by C1 as Rubin"] = camp.decode(dec_r, np_(mu_s), camp.sr, cond)
     means = {run: smp(x["x_in"], args.k, cond=cond)[1].mean(1) for run, smp in camp.samplers.items()}
+    # K2 / C1 draw the target at the centre of a stamp centred on the Euclid target; the input is centred on the
+    # Rubin object, rc_offset pixels away (2026-11-30): the Rubin images moved into the frame of the input
+    if cfg["deblend"]["d2_centering"] == "rubin" and "rc_offset_x_px" in meta:
+        import sys as _sys
+        _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from ab_common import to_rc_frame
+        rcx, rcy = meta["rc_offset_x_px"].to_numpy(float), meta["rc_offset_y_px"].to_numpy(float)
+        rubin = {t: to_rc_frame(np.asarray(v), rcx, rcy) for t, v in rubin.items()}
+        means = {r: to_rc_frame(np.asarray(v), rcx, rcy) for r, v in means.items()}
     noise_r = np.median(1 / np.sqrt(np.where(x["x_w"] > 0, x["x_w"], np.nan)), axis=(1, 2))   # (B, bands)
     e_noise = np.median(1 / np.sqrt(np.where(x["e_w"][..., 0] > 0, x["e_w"][..., 0], np.nan)), axis=(1, 2))
 

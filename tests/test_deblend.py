@@ -2201,3 +2201,26 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
         sys.path.remove(str(d_))
         for name in names:
             sys.modules.pop(name, None)
+
+
+def test_decoded_rubin_images_are_moved_into_the_d2_input_frame():
+    # ab_common.to_rc_frame (2026-11-30): K2 draws the target at the centre of a Euclid-centred stamp; the D2 input is
+    # centred on the Rubin object rc_offset pixels away: a point at the centre moves to centre - rc_offset.
+    import importlib.util
+    import sys
+    from pathlib import Path
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    try:
+        spec = importlib.util.spec_from_file_location("ab_common", d_ / "ab_common.py")
+        ac = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ac)
+    finally:
+        sys.path.remove(str(d_))
+    img = np.zeros((2, 9, 9, 6), np.float32)
+    img[:, 4, 4, :] = 1.0
+    out = ac.to_rc_frame(img, np.array([2, -1]), np.array([0, 3]))
+    assert out[0, 4, 2, 3] == 1.0 and out[1, 1, 5, 0] == 1.0 and out.sum() == img.sum()
+    cal = np.zeros((1, 3, 9, 9), np.float32)
+    cal[:, :, 4, 4] = 1.0
+    assert ac.to_rc_frame(cal, np.array([1]), np.array([1]), axes=(-2, -1))[0, 0, 3, 3] == 1.0

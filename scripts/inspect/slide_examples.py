@@ -103,6 +103,10 @@ def run(cfg, datasets=("d1", "d2"), split="test", n=6, min_snr=150.0, k=32, seed
         r_t = camp.decode(k2d, mu, camp.sr, cond)
         v_t = camp.decode(k1d, mu, camp.se)[..., 0]
         means = {r: np.asarray(camp.samplers[r](x[p_in], int(k), cond=cond)[1]).mean(1) for r in ("A", "B")}
+        if dset == "d2" and "rc_offset_x_px" in meta:        # K2 draws at the Euclid-centred stamp centre
+            rcx, rcy = meta["rc_offset_x_px"].to_numpy(float), meta["rc_offset_y_px"].to_numpy(float)
+            r_t = ac.to_rc_frame(np.asarray(r_t), rcx, rcy)
+            means = {r: ac.to_rc_frame(v, rcx, rcy) for r, v in means.items()}
         vraw = ds_all.st.take("euclid_flux", br)[..., vis]
         vivar = ds_all.st.take("euclid_ivar", br)[..., vis]
         if dset == "d2":
