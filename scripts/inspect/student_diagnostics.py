@@ -262,7 +262,7 @@ def pass_subset(cfg, models, dset, rows, k, chunk, want_acts, vpsf, rng):
                 a = models.acts(models.backbones[r], x[p_in])
                 for L in LAYERS:
                     acts[r][L].append(a[L])
-        if t_first is None:
+        if bi == min(1, len(ds) - 1):          # the second batch: the first one includes the XLA compilation
             t_first = time.time() - t
     c = {k_: np.concatenate(v) for k_, v in acc.items()}
     if want_acts:
@@ -313,39 +313,38 @@ def histories(cfg):
 # ----------------------------------------------------------------------------- probes (dual ridge)
 def gram(X, tr):
     # standardised features (train mean / std; constant features dropped) -> Gram matrix / p
+    # 2026-11-30: the std is floored at 10 % of the median std (features almost constant on the train galaxies
+    # blew up on val: probe R^2 -8 to -80 on the dilated layer of a 94-galaxy run)
     X = X.astype(np.float32)
     m = X[tr].mean(0)
     s = X[tr].std(0)
     keep = s > 1e-6
+    s = np.maximum(s, 0.1 * np.median(s[keep])) if keep.any() else s
     Xs = (X[:, keep] - m[keep]) / s[keep]
     return (Xs @ Xs.T) / max(int(keep.sum()), 1), int(keep.sum())
 
 
-def psf_fit(P1, Y, lam_frac=0.1):
-    # the PSF covariates (intercept first, unpenalised) by ridge, lambda = lam_frac x n (2026-11-30: least squares
-    # on the 18 PSF scalars over-fitted the 100 train galaxies of a budget-reduced run, R^2 -2 to -30 on val)
-    A = P1.T @ P1
-    reg = np.eye(A.shape[0]) * lam_frac * len(P1)
-    reg[0, 0] = 1e-9 * max(len(P1), 1)
-    return np.linalg.lstsq(A + reg, P1.T @ np.asarray(Y, float), rcond=None)[0]
-
-
-def kr_probe(K, P, Y, tr, va, lams=(1e-3, 1e-2, 1e-1, 1, 10, 100), folds=5, seed=0):
-    # kernel ridge on the Gram matrix K for every column of Y at once, the PSF covariates P unpenalised (with an
-    # intercept); lambda (relative to the mean diagonal) chosen per column by 5-fold CV on tr, through one
-    # eigendecomposition per fold. -> val predictions (len(va), n_targets)
-    Y = np.asarray(Y, float).reshape(len(K), -1)
-    P1 = np.c_[np.ones(len(P)), P]
+def kr_probe(K, P, Y, tr, va, lams=(1e-3, 1e-2, 1e-1, 1, 10, 100, 1e3), folds=5, seed=0):
+    # kernel ridge for every column of Y at once on the Gram matrix of the layer plus that of the PSF scalars P
+    # (same penalty: 2026-11-30, the separate PSF regression over-fitted small train sets and dominated every
+    # layer), intercept = train mean; lambda (relative to the mean diagonal) chosen per column by 5-fold CV on tr,
+    # through one eigendecomposition per fold. K None: the PSF alone. -> val predictions (len(va), n_targets)
+    Y = np.asarray(Y, float).reshape(len(P), -1)
+    if P.shape[1]:
+        Kp, _ = gram(np.asarray(P, np.float32), tr)
+        K = Kp if K is None else K + Kp
+    elif K is None:
+        K = np.zeros((len(P), len(P)))
 
     def fit_all(itr, ipr):
-        beta = psf_fit(P1[itr], Y[itr])
-        R = Y[itr] - P1[itr] @ beta
+        base = Y[itr].mean(0, keepdims=True)
+        R = Y[itr] - base
         Kt = K[np.ix_(itr, itr)]
         w, U = np.linalg.eigh(Kt)
         scale = np.trace(Kt) / len(itr)
         UtR = U.T @ R
         Kp = K[np.ix_(ipr, itr)] @ U
-        base = P1[ipr] @ beta
+        scale = max(scale, 1e-12)
         return [base + Kp @ (UtR / (w + lam * scale)[:, None]) for lam in lams]
     rng = np.random.default_rng(seed)
     fold = np.array_split(rng.permutation(tr), folds)
@@ -390,12 +389,11 @@ def probes(acts, c, eu, tr, va, dec, n_boot, rng):
         o = {}
         for t, y in T.items():
             ok = np.isfinite(y)
-            P1 = np.c_[np.ones(len(P)), P]
             trk, vak = tr[ok[tr]], va[ok[va]]
-            beta = psf_fit(P1[trk], y[trk])
-            o[t] = r2(y[vak], P1[vak] @ beta)
+            pred, _ = kr_probe(None, P, np.nan_to_num(y), trk, vak)
+            o[t] = r2(y[vak], pred[:, 0])
             if t in ("e1", "e2"):
-                o[f"{t}_hi"] = r2(y[vak][hi[vak]], (P1[vak] @ beta)[hi[vak]])
+                o[f"{t}_hi"] = r2(y[vak][hi[vak]], pred[hi[vak], 0])
         rr["psf_only"] = o
         s = dec[r]
         vh = va[hi[va]]
@@ -598,7 +596,7 @@ def run(cfg, gpu_minutes=18.0, n_probe_train=2000, n_val=500, n2=500, k=32, chun
     # the budget counts the probe pass only (2026-11-30: counting from the job start, the CPU shape measurements
     # of Test 1 cut the probe sample to 100 train galaxies)
     t_pass = time.time()
-    c, acts, t_first, nb = pass_subset(cfg, models, "d2", probe_rows[:chunk], k, chunk, True, vpsf, rng)
+    c, acts, t_first, nb = pass_subset(cfg, models, "d2", probe_rows[:2 * chunk], k, chunk, True, vpsf, rng)
     per_gal = t_first / max(chunk, 1)
     left = gpu_minutes * 60 - (time.time() - t_pass) - 60
     n_fit = int(max(200, min(len(probe_rows), left / max(per_gal * 1.3, 1e-3) * 0.6)))
@@ -606,6 +604,9 @@ def run(cfg, gpu_minutes=18.0, n_probe_train=2000, n_val=500, n2=500, k=32, chun
         keep_tr = sub["d2_train"][: max(n_fit - len(sub["d2_val"]), 100)]
         probe_rows = np.concatenate([keep_tr, sub["d2_val"]])
         note(f"GPU budget: {per_gal * 1e3:.0f} ms per galaxy; probe sample reduced to {len(probe_rows)}")
+    if len(probe_rows) - len(sub["d2_val"]) < 1000:
+        res["warning"] = f"only {len(probe_rows) - len(sub['d2_val'])} probe train galaxies: probes unreliable"
+        note("WARNING: " + res["warning"])
     c, acts, _, _ = pass_subset(cfg, models, "d2", np.sort(probe_rows), k, chunk, True, vpsf, rng)
     note(f"D2 probe pass: {len(c['rows'])} galaxies")
     t2res, eu, dec, _ = students_vs_teacher(models, c, k, vpsf, rng)
