@@ -2040,8 +2040,9 @@ def test_c1_frame_offset_warm_start_keeps_the_predictions_and_reloads(cfg, tmp_p
     from dp2_cutouts.deblend import evaluate, models, train
     from dp2_cutouts.mlconfig import MLConfig
     src = train.run_dir(cfg, "c1")
-    if not (src / "DONE").exists():
-        train.train(cfg, "c1", max_steps=2)
+    for st in ("c1", "k1"):                      # (trained by the stage test when the whole module runs)
+        if not (train.run_dir(cfg, st) / "DONE").exists():
+            train.train(cfg, st, max_steps=2)
     raw = json.loads(json.dumps(cfg.raw))
     raw["deblend"]["c1"] = dict(raw["deblend"].get("c1") or {}, frame_offset=True, init_from=src.name,
                                 keep_start_if_best=True, kl_warmup_frac=0.0)
@@ -2097,3 +2098,13 @@ def test_c1_frame_offset_warm_start_keeps_the_predictions_and_reloads(cfg, tmp_p
     assert res["n"] == 8 and (tmp_path / "cmp" / "compare.json").exists()
     b0 = next(v for v in res["bins"].values() if v["n"])
     assert {src.name, rd.name, "k1"} <= set(b0) and "vis_centroid_arcsec" in b0[rd.name]
+    assert f"{rd.name}|vis" in res["offset_corr"] and (tmp_path / "cmp" / "compare_measurements.npz").exists()
+    z = np.load(tmp_path / "cmp" / "compare_measurements.npz")
+    assert {"snr_i", "off_x", "astro_w", f"{rd.name}__v_e1_rg", "obs__r_e1_rg"} <= set(z.files)
+    # plot_ellipticity_compare.py on that file
+    import subprocess
+    r = subprocess.run([sys.executable, str(d_ / "plot_ellipticity_compare.py"), "--npz",
+                        str(tmp_path / "cmp" / "compare_measurements.npz"), "--out", str(tmp_path / "fig")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "fig" / "compare_vis_e1.png").exists() and (tmp_path / "fig" / "compare_rubin_e2.pdf").exists()
