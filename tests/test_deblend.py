@@ -2384,6 +2384,58 @@ def test_b2_resumes_b_with_an_auxiliary_reconstruction_head(cfg, tmp_path):
             sys.modules.pop(name, None)
 
 
+def test_bgeo_pullback_metrics_match_finite_differences(cfg, tmp_path):
+    # bgeo_diag.py (2026-12-01): G = J_P^T J_P of the normalised K1 VIS decoding in B's standardised latent space by
+    # JVPs, against central finite differences; the run writes its matrices and its analyses.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import evaluate, train
+    for st in ("k1", "k2", "B"):
+        if not (train.run_dir(cfg, st) / "DONE").exists():
+            train.train(cfg, st, max_steps=2)
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("plot_k1_ellipticity", "flat8_limits", "ab_common", "ab_predict", "bgeo_diag"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        bg = mods["bgeo_diag"]
+        camp = evaluate.Campaign(cfg, students=False)
+        _, dec = camp.parts["k1"]
+        st = json.loads((train.run_dir(cfg, "B") / "latent_stats.json").read_text())
+        mean, std = np.asarray(st["mean"]), np.asarray(st["std"])
+        d = len(mean)
+        zt = np.random.default_rng(0).normal(size=(2, d)).astype(np.float32)
+        G = bg.metrics_for(bg.make_metric_fn(dec, mean, std, 1e-12), zt, 2)
+
+        def P(z1):
+            img = np.asarray(dec(np.asarray((mean + std * z1)[None], np.float32)), np.float64).ravel()
+            return img / np.linalg.norm(img)
+        errs = {}
+        for h in (3e-2, 1e-2, 3e-3, 1e-3):
+            J = np.stack([(P(zt[0] + h * e) - P(zt[0] - h * e)) / (2 * h) for e in np.eye(d)], 1)
+            Gfd = J.T @ J
+            Gfd /= np.trace(Gfd)
+            errs[h] = float(np.abs(G[0] - Gfd).max() / np.abs(Gfd).max())
+        print("bgeo finite-difference relative errors by step:", errs)
+        assert np.trace(G[0]) == pytest.approx(1.0, rel=1e-4)
+        assert min(errs.values()) < 0.02
+        r = bg.run(cfg, n_d1=16, n_d2=8, budget_min=15, batch=4, out=tmp_path / "bgeo")
+        z = np.load(tmp_path / "bgeo" / "bgeo_matrices.npz")
+        assert z["d1_G"].shape[1:] == (d, d) and len(z["d2_G"]) > 0
+        assert {"d1", "d2", "d1_to_d2", "conclusion"} <= set(r)
+        r2 = bg.run(cfg, from_matrices=tmp_path / "bgeo" / "bgeo_matrices.npz", out=tmp_path / "bgeo2")
+        assert r2["d1"]["n"] == r["d1"]["n"]
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
+
+
 def test_k12_joint_fine_tuning_of_the_teacher(cfg, tmp_path):
     # K12 (2026-11-30): K1's encoder and K2's Rubin decoder fine-tuned together from their best checkpoints, K1's VIS
     # decoder frozen, NLL_R + NLL_VIS + KL; the source runs untouched (fingerprints), the start validated
