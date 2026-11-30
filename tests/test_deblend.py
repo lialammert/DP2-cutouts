@@ -2188,6 +2188,15 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
                                              d1_split="val")
         assert set(ub["detection"]) == {"obs", "teacher", "A", "B"} and "stacking" in ub
         assert (tmp_path / "figures" / "ub_recovery.png").exists() and (tmp_path / "figures" / "d2_val_gallery.png").exists()
+        names2 = ("slide_examples",)
+        spec = importlib.util.spec_from_file_location("slide_examples", d_ / "slide_examples.py")
+        mods["slide_examples"] = importlib.util.module_from_spec(spec)
+        sys.modules["slide_examples"] = mods["slide_examples"]
+        spec.loader.exec_module(mods["slide_examples"])
+        sl = mods["slide_examples"].run(cfg, datasets=("d1", "d2"), split="val", n=2, min_snr=0.0, k=3, out=tmp_path)
+        assert any(k.startswith("slide_d1") for k in sl) and any(k.startswith("slide_d2") for k in sl)
+        assert (tmp_path.parent / "slides" / "slides.json").exists() or (tmp_path / ".." / "slides" / "slides.json").exists()
+        _ = names2
     finally:
         sys.path.remove(str(d_))
         for name in names:
