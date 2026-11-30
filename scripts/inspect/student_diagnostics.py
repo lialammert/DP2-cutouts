@@ -311,6 +311,15 @@ def gram(X, tr):
     return (Xs @ Xs.T) / max(int(keep.sum()), 1), int(keep.sum())
 
 
+def psf_fit(P1, Y, lam_frac=0.1):
+    # the PSF covariates (intercept first, unpenalised) by ridge, lambda = lam_frac x n (2026-11-30: least squares
+    # on the 18 PSF scalars over-fitted the 100 train galaxies of a budget-reduced run, R^2 -2 to -30 on val)
+    A = P1.T @ P1
+    reg = np.eye(A.shape[0]) * lam_frac * len(P1)
+    reg[0, 0] = 0.0
+    return np.linalg.solve(A + reg, P1.T @ np.asarray(Y, float))
+
+
 def kr_probe(K, P, Y, tr, va, lams=(1e-3, 1e-2, 1e-1, 1, 10, 100), folds=5, seed=0):
     # kernel ridge on the Gram matrix K for every column of Y at once, the PSF covariates P unpenalised (with an
     # intercept); lambda (relative to the mean diagonal) chosen per column by 5-fold CV on tr, through one
@@ -319,7 +328,7 @@ def kr_probe(K, P, Y, tr, va, lams=(1e-3, 1e-2, 1e-1, 1, 10, 100), folds=5, seed
     P1 = np.c_[np.ones(len(P)), P]
 
     def fit_all(itr, ipr):
-        beta, *_ = np.linalg.lstsq(P1[itr], Y[itr], rcond=None)
+        beta = psf_fit(P1[itr], Y[itr])
         R = Y[itr] - P1[itr] @ beta
         Kt = K[np.ix_(itr, itr)]
         w, U = np.linalg.eigh(Kt)
@@ -343,8 +352,11 @@ def kr_probe(K, P, Y, tr, va, lams=(1e-3, 1e-2, 1e-1, 1, 10, 100), folds=5, seed
 
 def probes(acts, c, eu, tr, va, dec, n_boot, rng):
     # targets: Euclid central e1, e2 (REGAUSS), size, centroid x, y; the teacher mean latent (32 dims)
-    T = dict(e1=eu["e1_rg"], e2=eu["e2_rg"], size=eu["sigma"], cx=eu["x"], cy=eu["y"])
+    n_e = c["e_flux"].shape[1]
+    T = dict(e1=eu["e1_rg"], e2=eu["e2_rg"], size=eu["sigma"], cx=eu["x"] - (n_e - 1) / 2.0,
+             cy=eu["y"] - (n_e - 1) / 2.0)
     P = c["psf"]
+    hi = c["snr"] >= 50.0                       # shapes measurable in Rubin (the D1 Rubin / VIS ceiling R^2 ~ 0.5-0.8)
     res = {}
     for r, A in acts.items():
         rr = {}
@@ -356,6 +368,8 @@ def probes(acts, c, eu, tr, va, dec, n_boot, rng):
                 trk, vak = tr[ok[tr]], va[ok[va]]
                 pred, _ = kr_probe(K, P, np.nan_to_num(y), trk, vak)
                 o[t] = r2(y[vak], pred[:, 0])
+                if t in ("e1", "e2"):
+                    o[f"{t}_hi"] = r2(y[vak][hi[vak]], pred[hi[vak], 0])
             pred, _ = kr_probe(K, P, c["mu"], tr, va)
             o["teacher_mu"] = float(np.nanmean([r2(c["mu"][va, j], pred[:, j]) for j in range(c["mu"].shape[1])]))
             rr[L] = o
@@ -366,13 +380,15 @@ def probes(acts, c, eu, tr, va, dec, n_boot, rng):
             ok = np.isfinite(y)
             P1 = np.c_[np.ones(len(P)), P]
             trk, vak = tr[ok[tr]], va[ok[va]]
-            beta, *_ = np.linalg.lstsq(P1[trk], y[trk], rcond=None)
+            beta = psf_fit(P1[trk], y[trk])
             o[t] = r2(y[vak], P1[vak] @ beta)
         rr["psf_only"] = o
         s = dec[r]
+        vh = va[hi[va]]
         rr["student"] = dict(e1=r2(T["e1"][va], s["e1_rg"][va]), e2=r2(T["e2"][va], s["e2_rg"][va]),
-                             size=r2(T["size"][va], s["sigma"][va]), cx=r2(T["cx"][va], s["x"][va]),
-                             cy=r2(T["cy"][va], s["y"][va]),
+                             e1_hi=r2(T["e1"][vh], s["e1_rg"][vh]), e2_hi=r2(T["e2"][vh], s["e2_rg"][vh]),
+                             size=r2(T["size"][va], s["sigma"][va]), cx=r2(T["cx"][va], s["x"][va] - (n_e - 1) / 2.0),
+                             cy=r2(T["cy"][va], s["y"][va] - (n_e - 1) / 2.0),
                              teacher_mu=float(np.nanmean([r2(c["mu"][va, j], c[f"z{r}"][va].mean(1)[:, j])
                                                           for j in range(c["mu"].shape[1])])))
         res[r] = rr
@@ -632,11 +648,12 @@ def print_res(res):
         print(f"  history {r} (last 5 epochs): " + "; ".join(f"{k} {np.round(v, 3).tolist()}" for k, v in h.items()))
     print("\n========== Test 3: probes (val R2) per layer ==========")
     for m, p in res["test3"].items():
-        print(f"  {m}: layer (features): e1 e2 size cx cy teacher_mu")
+        print(f"  {m}: layer (features): e1 e2 size cx cy teacher_mu | e1 e2 at S/N_i >= 50")
         for L in LAYERS + ("psf_only", "student"):
             o = p[L]
             print(f"    {L:10s} {('(' + str(o.get('dims', '')) + ')'):>9s} " + " ".join(
-                f(o.get(t), "{:+.2f}") for t in ("e1", "e2", "size", "cx", "cy", "teacher_mu")))
+                f(o.get(t), "{:+.2f}") for t in ("e1", "e2", "size", "cx", "cy", "teacher_mu")) + " | " + " ".join(
+                f(o.get(t), "{:+.2f}") for t in ("e1_hi", "e2_hi")))
     if res.get("test4"):
         print("\n========== Test 4: gain in RMS |e - e_Euclid| over the blend (positive: better than the blend) ==========")
         for gname, g in res["test4"]["grids"].items():
