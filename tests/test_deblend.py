@@ -2208,6 +2208,22 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
         assert {"test1", "test2", "test3", "test4", "hypotheses", "recommendation"} <= set(sd)
         assert set(sd["test3"]["A"]) >= {"input", "b2_post", "dilated", "dense_post", "student", "psf_only"}
         assert (tmp_path / "sd" / "figures" / "diag_t3_probes.png").exists()
+        sd3 = sd_mod.run(cfgf, gpu_minutes=60, n_probe_train=10, n_val=4, n2=4, k=3, chunk=4, out=tmp_path / "sd3",
+                         big=tmp_path, poc=tmp_path, cache_split="val", skip=("1", "2", "4"))
+        assert "test2" not in sd3 and "test1" not in sd3 and sd3["test3_counts"]["val"] > 0
+        assert "n_e1" in sd3["test3"]["A"]["b2_pre"] and "e1_hi_ci68" in sd3["test3"]["A"]["dense_post"]
+        spec = importlib.util.spec_from_file_location("audit_frugal", d_ / "audit_frugal.py")
+        af_mod = importlib.util.module_from_spec(spec)
+        sys.modules["audit_frugal"] = af_mod
+        spec.loader.exec_module(af_mod)
+        af = af_mod.run(cfg, cache=tmp_path, split="val", val_split="val", out=tmp_path / "af", n_boot=5)
+        assert {"conditioning", "confusion", "supervision", "implementation"} <= set(af)
+        assert "A" in af["conditioning"]["d2"]["runs"] and "spin2" in af["confusion"]
+        assert af["implementation"]["conventions"]["ok"]
+        for k in ("sync_d2", "sync_d1", "ids_d2"):
+            assert "error" not in af["implementation"][k], af["implementation"][k]
+        assert af["implementation"]["sync_d2"]["ok"] and af["implementation"]["sync_d1"]["ok"]
+        sys.modules.pop("audit_frugal", None)
         sys.modules.pop("student_diagnostics", None)
         sys.modules.pop("central_shapes", None)
         fit = mods["unrecognized_blends"].run(cfg, fit=True, out=tmp_path, val="val")

@@ -73,6 +73,16 @@ def r2(y, p):
     return float(1 - np.sum((y[ok] - p[ok]) ** 2) / ss) if ok.sum() > 5 and ss > 0 else np.nan
 
 
+def r2_ci(y, p, rng, n_boot=200):
+    # 68 % bootstrap interval of R^2 over the galaxies (the S/N >= 50 val samples are small)
+    y, p = np.asarray(y, float), np.asarray(p, float)
+    ok = np.flatnonzero(np.isfinite(y) & np.isfinite(p))
+    if len(ok) <= 5 or n_boot <= 0:
+        return [np.nan, np.nan]
+    b = [r2(y[i], p[i]) for i in (rng.choice(ok, len(ok)) for _ in range(n_boot))]
+    return [float(v) for v in np.nanpercentile(b, [16, 84])]
+
+
 def matched_rows(rng, cand, var, ref_var, n):
     # n rows of cand whose distribution of var (a list of arrays) follows that of the reference rows (joint quartile
     # bins of the reference)
@@ -370,6 +380,8 @@ def probes(acts, c, eu, tr, va, dec, n_boot, rng):
                 o[t] = r2(y[vak], pred[:, 0])
                 if t in ("e1", "e2"):
                     o[f"{t}_hi"] = r2(y[vak][hi[vak]], pred[hi[vak], 0])
+                    o[f"{t}_hi_ci68"] = r2_ci(y[vak][hi[vak]], pred[hi[vak], 0], rng, n_boot)
+                    o[f"n_{t}"] = dict(train=int(len(trk)), val=int(len(vak)), val_snr50=int(hi[vak].sum()))
             pred, _ = kr_probe(K, P, c["mu"], tr, va)
             o["teacher_mu"] = float(np.nanmean([r2(c["mu"][va, j], pred[:, j]) for j in range(c["mu"].shape[1])]))
             rr[L] = o
@@ -382,11 +394,17 @@ def probes(acts, c, eu, tr, va, dec, n_boot, rng):
             trk, vak = tr[ok[tr]], va[ok[va]]
             beta = psf_fit(P1[trk], y[trk])
             o[t] = r2(y[vak], P1[vak] @ beta)
+            if t in ("e1", "e2"):
+                o[f"{t}_hi"] = r2(y[vak][hi[vak]], (P1[vak] @ beta)[hi[vak]])
         rr["psf_only"] = o
         s = dec[r]
         vh = va[hi[va]]
         rr["student"] = dict(e1=r2(T["e1"][va], s["e1_rg"][va]), e2=r2(T["e2"][va], s["e2_rg"][va]),
                              e1_hi=r2(T["e1"][vh], s["e1_rg"][vh]), e2_hi=r2(T["e2"][vh], s["e2_rg"][vh]),
+                             e1_hi_ci68=r2_ci(T["e1"][vh], s["e1_rg"][vh], rng, n_boot),
+                             e2_hi_ci68=r2_ci(T["e2"][vh], s["e2_rg"][vh], rng, n_boot),
+                             n_e1=dict(val=int((np.isfinite(T["e1"][va]) & np.isfinite(s["e1_rg"][va])).sum()),
+                                       val_snr50=int((np.isfinite(T["e1"][vh]) & np.isfinite(s["e1_rg"][vh])).sum())),
                              size=r2(T["size"][va], s["sigma"][va]), cx=r2(T["cx"][va], s["x"][va] - (n_e - 1) / 2.0),
                              cy=r2(T["cy"][va], s["y"][va] - (n_e - 1) / 2.0),
                              teacher_mu=float(np.nanmean([r2(c["mu"][va, j], c[f"z{r}"][va].mean(1)[:, j])
@@ -457,14 +475,17 @@ def verdicts(t1, t2, t3, t4):
         for m in ("A", "B"):
             p = t3[m]
             e = lambda L: np.nanmean([p[L]["e1"], p[L]["e2"]])  # noqa: E731
-            d48 = e("b1_post") - e("b2_post")
+            eh = lambda L: np.nanmean([p[L].get("e1_hi", np.nan), p[L].get("e2_hi", np.nan)])  # noqa: E731
+            d48 = e("b2_pre") - e("b2_post")
             rows.append((f"H4 the last downsampling 15 -> 8 loses shape information ({m})",
                          "confirmed" if d48 > 0.1 else ("rejected" if d48 < 0.03 else "undetermined"),
-                         f"probe R2 e 15x15 {e('b1_post'):.2f} -> 8x8 {e('b2_post'):.2f}"))
+                         f"probe R2 e 15x15 {e('b2_pre'):.2f} -> 8x8 {e('b2_post'):.2f} "
+                         f"(S/N>=50: {eh('b2_pre'):.2f} -> {eh('b2_post'):.2f})"))
             dpr = e("dilated") - e("dense_post")
             rows.append((f"H5 the projection 8192 -> 128 is a bottleneck ({m})",
                          "confirmed" if dpr > 0.1 else ("rejected" if dpr < 0.03 else "undetermined"),
-                         f"probe R2 e dilated {e('dilated'):.2f} -> Dense 128 {e('dense_post'):.2f}"))
+                         f"probe R2 e dilated {e('dilated'):.2f} -> Dense 128 {e('dense_post'):.2f} "
+                         f"(S/N>=50: {eh('dilated'):.2f} -> {eh('dense_post'):.2f})"))
             st = np.nanmean([p["student"]["e1"], p["student"]["e2"]])
             dh = e("dense_post") - st
             rows.append((f"H6 the head under-uses the features ({m})",
@@ -590,16 +611,24 @@ def run(cfg, gpu_minutes=18.0, n_probe_train=2000, n_val=500, n2=500, k=32, chun
     t2res, eu, dec, _ = students_vs_teacher(models, c, k, vpsf, rng)
     is_val = np.isin(c["rows"], sub["d2_val"])
     tr, va = np.flatnonzero(~is_val), np.flatnonzero(is_val)
-    t2 = {}
-    for name, sel in (("d2_train", tr[: len(va)]), ("d2_val", va)):
-        cc = {kk: v[sel] for kk, v in c.items()}
-        t2[name], _, _, _ = students_vs_teacher(models, cc, k, vpsf, rng)
-    for name in ("d1_train", "d1_val"):
-        cc, _, _, _ = pass_subset(cfg, models, "d1", sub[name], k, chunk, False, vpsf, rng)
-        t2[name], _, _, _ = students_vs_teacher(models, cc, k, vpsf, rng)
-        note(f"Test 2: {name} ({len(cc['rows'])})")
-    t2["histories"] = histories(cfg)
-    res["test2"] = t2
+    t2 = None
+    if "2" not in skip:
+        t2 = {}
+        for name, sel in (("d2_train", tr[: len(va)]), ("d2_val", va)):
+            cc = {kk: v[sel] for kk, v in c.items()}
+            t2[name], _, _, _ = students_vs_teacher(models, cc, k, vpsf, rng)
+        for name in ("d1_train", "d1_val"):
+            cc, _, _, _ = pass_subset(cfg, models, "d1", sub[name], k, chunk, False, vpsf, rng)
+            t2[name], _, _, _ = students_vs_teacher(models, cc, k, vpsf, rng)
+            note(f"Test 2: {name} ({len(cc['rows'])})")
+        t2["histories"] = histories(cfg)
+        res["test2"] = t2
+    hi = c["snr"] >= 50.0
+    ok_e = np.isfinite(eu["e1_rg"])
+    res["test3_counts"] = dict(train=int(len(tr)), val=int(len(va)), train_snr50=int(hi[tr].sum()),
+                               val_snr50=int(hi[va].sum()), val_snr50_with_euclid_shape=int((hi & ok_e)[va].sum()),
+                               val_with_euclid_shape=int(ok_e[va].sum()))
+    note(f"Test 3 sample: {res['test3_counts']}")
     note(f"GPU part done ({(time.time() - T0) / 60:.1f} min); probes on CPU")
     t3 = probes(acts, c, eu, tr, va, dec, n_boot, rng)
     res["test3"] = t3
@@ -635,7 +664,21 @@ def print_res(res):
             cv = x["coverage"]
             print(f"    coverage of Euclid by the draws: e1 68 % {cv['e1']['cov68']:.2f} 95 % {cv['e1']['cov95']:.2f}; "
                   f"e2 68 % {cv['e2']['cov68']:.2f} 95 % {cv['e2']['cov95']:.2f}")
-    t2 = res["test2"]
+    t2 = res.get("test2")
+    if t2:
+        print_t2(t2, f)
+    print_t3(res, f)
+    if res.get("test4"):
+        print_t4(res["test4"])
+    print("\n========== hypotheses ==========")
+    for h in res["hypotheses"]:
+        print(f"  {h['verdict']:>50s}  {h['hypothesis']}: {h['numbers']}")
+    print("\n========== recommendation ==========")
+    for r in res["recommendation"]:
+        print(f"  - {r}")
+
+
+def print_t2(t2, f):
     print("\n========== Test 2: train vs val (energy score, mean-latent error, latent R2, VIS R2 / m of e1 | e2) ==========")
     for name in ("d1_train", "d1_val", "d2_train", "d2_val"):
         for m in ("A", "B", "teacher"):
@@ -646,29 +689,32 @@ def print_res(res):
                   + f"VIS R2 {f(v['e1'].get('R2'))}/{f(v['e2'].get('R2'))} m {f(v['e1'].get('m'))}/{f(v['e2'].get('m'))}")
     for r, h in t2.get("histories", {}).items():
         print(f"  history {r} (last 5 epochs): " + "; ".join(f"{k} {np.round(v, 3).tolist()}" for k, v in h.items()))
+
+
+def print_t3(res, f):
     print("\n========== Test 3: probes (val R2) per layer ==========")
+    print(f"  sample: {res.get('test3_counts')}")
+    ci = lambda v: "" if not v or not np.all(np.isfinite(v)) else f"[{v[0]:+.2f},{v[1]:+.2f}]"  # noqa: E731
     for m, p in res["test3"].items():
-        print(f"  {m}: layer (features): e1 e2 size cx cy teacher_mu | e1 e2 at S/N_i >= 50")
+        n = p[LAYERS[0]].get("n_e1", {})
+        print(f"  {m}: layer (shape, features): e1 e2 size cx cy teacher_mu | e1 e2 at S/N_i >= 50 (68 % CI); "
+              f"n e1 train {n.get('train')} val {n.get('val')} val S/N>=50 {n.get('val_snr50')}")
         for L in LAYERS + ("psf_only", "student"):
             o = p[L]
-            print(f"    {L:10s} {('(' + str(o.get('dims', '')) + ')'):>9s} " + " ".join(
+            print(f"    {L:10s} {LAYER_SHAPES.get(L, ''):>10s} {('(' + str(o.get('dims', '')) + ')'):>9s} " + " ".join(
                 f(o.get(t), "{:+.2f}") for t in ("e1", "e2", "size", "cx", "cy", "teacher_mu")) + " | " + " ".join(
-                f(o.get(t), "{:+.2f}") for t in ("e1_hi", "e2_hi")))
-    if res.get("test4"):
-        print("\n========== Test 4: gain in RMS |e - e_Euclid| over the blend (positive: better than the blend) ==========")
-        for gname, g in res["test4"]["grids"].items():
-            print(f"  {gname}: rows {g['u_edges']} x columns {g['v_edges']}")
-            for m in ("teacher", "A", "B"):
-                print(f"    {m}: " + " | ".join(" ".join("   -  " if v is None else f"{v:+.3f}" for v in row)
-                                                for row in g["gain"][m]))
-            print("    n: " + " | ".join(" ".join(f"{v:5d}" for v in row) for row in g["n"]))
-    print("\n========== hypotheses ==========")
-    for h in res["hypotheses"]:
-        print(f"  {h['verdict']:>50s}  {h['hypothesis']}: {h['numbers']}")
-    print("\n========== recommendation ==========")
-    for r in res["recommendation"]:
-        print(f"  - {r}")
+                f(o.get(t), "{:+.2f}") + ci(o.get(f"{t}_ci68")) for t in ("e1_hi", "e2_hi"))
+                + (f"  n {o['n_e1']}" if "n_e1" in o and L == "student" else ""))
 
+
+def print_t4(t4):
+    print("\n========== Test 4: gain in RMS |e - e_Euclid| over the blend (positive: better than the blend) ==========")
+    for gname, g in t4["grids"].items():
+        print(f"  {gname}: rows {g['u_edges']} x columns {g['v_edges']}")
+        for m in ("teacher", "A", "B"):
+            print(f"    {m}: " + " | ".join(" ".join("   -  " if v is None else f"{v:+.3f}" for v in row)
+                                            for row in g["gain"][m]))
+        print("    n: " + " | ".join(" ".join(f"{v:5d}" for v in row) for row in g["n"]))
 
 def main():
     from dp2_cutouts.mlconfig import MLConfig
@@ -683,7 +729,7 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--big")
     ap.add_argument("--usetex", action="store_true")
-    ap.add_argument("--skip", nargs="*", default=[], help="tests to skip: 1 and / or 4 (tests 2 and 3 always run)")
+    ap.add_argument("--skip", nargs="*", default=[], help="tests to skip: 1, 2 and / or 4 (Test 3, the probes, always runs)")
     a = ap.parse_args()
     run(MLConfig.load(a.config), a.gpu_minutes, a.n_probe_train, a.n_val, a.n_sub, a.k, a.chunk, 0, a.out, a.big,
         usetex=a.usetex, skip=tuple(a.skip))
