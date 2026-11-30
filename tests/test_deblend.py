@@ -1934,7 +1934,7 @@ def test_posterior_refine_study_on_the_tiny_k1_and_c1(cfg, tmp_path):
             train.train(c3, st, max_steps=2)
     d = Path(__file__).parents[1] / "scripts" / "inspect"
     sys.path.insert(0, str(d))
-    names = ("flat8_limits", "posterior_refine")
+    names = ("flat8_limits", "posterior_refine", "c1_vis_probe")
     try:
         mods = {}
         for name in names:
@@ -1945,6 +1945,10 @@ def test_posterior_refine_study_on_the_tiny_k1_and_c1(cfg, tmp_path):
         res = mods["posterior_refine"].run(c3, stages=("k1", "c1"), n_val=12, n_train=8, lrs=(0.001, 0.03), draws=2,
                                            eval_draws=3, chunk=4, psf_dir=tmp_path / "none", out=tmp_path / "pr",
                                            n_boot=20)
+        # c1_vis_probe.py (2026-11-30): the refinement results by S/N, the centroid conventions, and C1's amortised
+        # posterior against the joint and the VIS-only optimisations
+        pb = mods["c1_vis_probe"].run(c3, n=9, steps=6, lr=0.03, draws=2, eval_draws=3, refine_dir=tmp_path / "pr",
+                                      out=tmp_path / "probe", n_boot=20)
     finally:
         sys.path.remove(str(d))
         for name in names:
@@ -1957,3 +1961,11 @@ def test_posterior_refine_study_on_the_tiny_k1_and_c1(cfg, tmp_path):
         assert r["cost"]["ms_per_galaxy_step"] > 0 and r["cache"]["transforms"][8]["size_GB"] > 0
         assert max(r["val"][f"{v}@10"]["elbo_gain_median"] for v in ("mu", "mu_lv")) > -1.0
     assert "d2" in res["k1"]["cache"]["rows"] and "d2" not in res["c1"]["cache"]["rows"]
+    assert (tmp_path / "probe" / "probe.json").exists() and set(pb["by_snr"]) == {"k1", "c1"}
+    assert "c1_amortised" in pb["centroids"] and "observations" in pb["centroids"]
+    p = pb["probe"]
+    assert 0 < p["n"] <= 9 and set(p["states"]) == {"amortised", "joint", "vis_only", "k1"}
+    assert set(p["convergence"]) == {"joint", "vis_only"}
+    a = p["states"]["amortised"]["all"]
+    assert {"rubin_median", "vis_median", "kl_median", "vis_centroid_arcsec"} <= set(a)
+    assert "rubin_median" not in p["states"]["k1"]["all"] and "d_rubin_median" in p["states"]["vis_only"]["all"]

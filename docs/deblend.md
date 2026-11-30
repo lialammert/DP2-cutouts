@@ -288,6 +288,28 @@ Inference per galaxy:
 - **Outputs:** printed in the log; `diagnostics/posterior_refine/<stage>.json` and `.npz`.
 - **The cache itself:** computed only after Anna's decision.
 
+**Decision of 2026-11-30 (Anna):**
+- K1 is validated with its amortised posteriors: no refinement, no cache. The refinement gained +2.5 nats in 10 steps and left m unchanged.
+- K2, A and B go next, each with its own pilot, Q95 and run. They are trained in parallel: A and B train against K1 only; K2 is needed for their evaluation.
+- D4 augmentations are kept.
+- C1: no refined cache for now. The refinement gained +0.07 / +0.13 on m_VIS at S/N_i ≥ 80, but size and centroid did not change.
+- C2 and C3 are not launched yet.
+
+**C1 probe** (`scripts/inspect/c1_vis_probe.py`, one GPU job of a few minutes; no training, no sweep). Its question: is C1's multimodal representation good enough to teach C2?
+- **A. Refinement by S/N:** the refinement measurements by S/N_i and by the D1 VIS aperture S/N (`snr_vis_aper`).
+- **B. Centroid conventions:**
+  - Rubin centroids are in 0.2" pixels, VIS ones in 0.1" pixels, both from the stamp centre (n − 1) / 2 with the same moments code.
+  - The probe compares the errors in arcsec. It checks whether C1's VIS centroid error follows the difference between the observed Rubin and VIS positions, on each axis and across axes. It also fits that difference against the D1 alignment columns.
+- **C. Optimisation of C1's posterior:**
+  - **Sample:** 64 val galaxies, a third each at S/N_i 5–20, 20–80 and ≥ 80.
+  - **Compared:** the amortised posterior; the joint ELBO optimised; NLL_VIS + KL optimised.
+  - **Settings:** decoders frozen; Adam on (μ, log var), 400 steps, lr 0.03 cosine to 0.003.
+  - **Reported:** the NLL of both modalities, KL, ρ², m and c, size, flux and centroid. K1's amortised VIS on the same galaxies is the reference.
+
+**K1 figures** (`scripts/inspect/plot_k1_ellipticity.py`, CPU):
+- **Data:** predicted vs observed VIS e1 and e2 from the `objects.parquet` of `check_vaes_val`, the same moments as its summary.
+- **Panels:** S/N_i bins 20–50, 50–80, 80–100 and ≥ 100; hexbin; identity line; N, R², RMSE and bias.
+
 **Runs:** `dbl3_*` (the `dbl2_*` runs stay).
 
 **Without a campaign:** `DEBLEND_RESUBMIT=1` + `DEBLEND_SBATCH_OPTS` in `deblend.slurm` resubmit a training only when it stopped on its time budget without DONE. The run folder checked includes the `--set` overrides of `DEBLEND_SET`.
