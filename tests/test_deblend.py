@@ -2189,6 +2189,26 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
         cs = cs_mod.run(cfg, d2="val", d1="val", out=tmp_path, n_boot=5)
         assert {"blend", "teacher", "A", "B"} <= set(cs["methods"]) and "blending_entropy" in cs
         assert (tmp_path / "figures" / "central_e1_vs_euclid.png").exists()
+        spec = importlib.util.spec_from_file_location("student_diagnostics", d_ / "student_diagnostics.py")
+        sd_mod = importlib.util.module_from_spec(spec)
+        sys.modules["student_diagnostics"] = sd_mod
+        sys.modules["central_shapes"] = cs_mod
+        spec.loader.exec_module(sd_mod)
+        from dp2_cutouts.mlconfig import MLConfig
+        rawf = json.loads(json.dumps(cfg.raw))           # flat8 students, as in dbl3
+        for st in ("A", "B"):
+            rawf["deblend"][st] = dict(rawf["deblend"][st], encoder="flat8")
+            rawf["deblend"]["runs"][st] = f"t_{st}_flat8"
+        cfgf = MLConfig(raw=rawf, path=cfg.path)
+        for st in ("A", "B"):
+            if not (train.run_dir(cfgf, st) / "DONE").exists():
+                train.train(cfgf, st, max_steps=2)
+        sd = sd_mod.run(cfgf, gpu_minutes=60, n_probe_train=10, n_val=4, n2=4, k=3, chunk=4, out=tmp_path / "sd",
+                        big=tmp_path, poc=tmp_path, cache_split="val")
+        assert {"test1", "test2", "test3", "test4", "hypotheses", "recommendation"} <= set(sd)
+        assert set(sd["test3"]["A"]) >= {"input", "b2_post", "dilated", "dense_post", "student", "psf_only"}
+        assert (tmp_path / "sd" / "figures" / "diag_t3_probes.png").exists()
+        sys.modules.pop("student_diagnostics", None)
         sys.modules.pop("central_shapes", None)
         fit = mods["unrecognized_blends"].run(cfg, fit=True, out=tmp_path, val="val")
         assert 0.1 <= fit["radius_arcsec"] <= 2.0
