@@ -538,7 +538,7 @@ def figures(plt, t1, t3, t4, figs):
 
 # ----------------------------------------------------------------------------- main
 def run(cfg, gpu_minutes=18.0, n_probe_train=2000, n_val=500, n2=500, k=32, chunk=50, seed=0, out=None,
-        big=None, n_boot=200, usetex=False, poc=None, cache_split="test"):
+        big=None, n_boot=200, usetex=False, poc=None, cache_split="test", skip=()):
     from dp2_cutouts.deblend import data
     from dp2_cutouts.deblend.evaluate import psf_sigma_arcsec_from_fwhm
     rng = np.random.default_rng(seed)
@@ -550,16 +550,20 @@ def run(cfg, gpu_minutes=18.0, n_probe_train=2000, n_val=500, n2=500, k=32, chun
     models = Models(cfg)
     note("models loaded")
     res = {}
-    t1 = test1(cfg, models, ac.cache_dir(cfg, poc or base / "ab_eval"), k, vpsf, rng, cache_split)
+    t1 = None if "1" in skip else test1(cfg, models, ac.cache_dir(cfg, poc or base / "ab_eval"), k, vpsf, rng,
+                                        cache_split)
     if t1:
         res["test1"] = {kk: v for kk, v in t1.items() if kk != "_hist"}
     # time the first batch of the probe pass and fit the sample sizes to the GPU budget
     sub = subsets(cfg, n2, n_probe_train, n_val, seed)
     note("subsets: " + ", ".join(f"{kk} {len(v)}" for kk, v in sub.items()))
     probe_rows = np.concatenate([sub["d2_train"], sub["d2_val"]])
+    # the budget counts the probe pass only (2026-11-30: counting from the job start, the CPU shape measurements
+    # of Test 1 cut the probe sample to 100 train galaxies)
+    t_pass = time.time()
     c, acts, t_first, nb = pass_subset(cfg, models, "d2", probe_rows[:chunk], k, chunk, True, vpsf, rng)
     per_gal = t_first / max(chunk, 1)
-    left = gpu_minutes * 60 - (time.time() - T0) - 120
+    left = gpu_minutes * 60 - (time.time() - t_pass) - 60
     n_fit = int(max(200, min(len(probe_rows), left / max(per_gal * 1.3, 1e-3) * 0.6)))
     if n_fit < len(probe_rows):
         keep_tr = sub["d2_train"][: max(n_fit - len(sub["d2_val"]), 100)]
@@ -583,7 +587,7 @@ def run(cfg, gpu_minutes=18.0, n_probe_train=2000, n_val=500, n2=500, k=32, chun
     note(f"GPU part done ({(time.time() - T0) / 60:.1f} min); probes on CPU")
     t3 = probes(acts, c, eu, tr, va, dec, n_boot, rng)
     res["test3"] = t3
-    t4 = test4(cfg, ac.cache_dir(cfg, big or base / "ab_eval_3000"), cache_split)
+    t4 = None if "4" in skip else test4(cfg, ac.cache_dir(cfg, big or base / "ab_eval_3000"), cache_split)
     res["test4"] = t4
     rows = verdicts(t1, t2, t3, t4)
     res["hypotheses"] = [dict(hypothesis=a, verdict=b, numbers=c_) for a, b, c_ in rows]
@@ -662,9 +666,10 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--big")
     ap.add_argument("--usetex", action="store_true")
+    ap.add_argument("--skip", nargs="*", default=[], help="tests to skip: 1 and / or 4 (tests 2 and 3 always run)")
     a = ap.parse_args()
     run(MLConfig.load(a.config), a.gpu_minutes, a.n_probe_train, a.n_val, a.n_sub, a.k, a.chunk, 0, a.out, a.big,
-        usetex=a.usetex)
+        usetex=a.usetex, skip=tuple(a.skip))
 
 
 if __name__ == "__main__":
