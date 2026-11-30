@@ -51,10 +51,10 @@ from keras import ops
 from ..ml.training import (FrozenGuard, callbacks, environment, prepare_run_dir, schedule, set_seeds,
                            validation_indices, write_json)
 from . import data
-from .campaign import DEPENDS, STAGES, run_dir, run_name  # noqa: F401  (names shared with the campaign)
+from .campaign import DEPENDS, EXTRA_STAGES, STAGES, run_dir, run_name  # noqa: F401  (shared with the campaign)
 from .layers import ConvDecoder
 from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, FactorizedRubinVAE, ImageEncoder,
-                     ImageVAE, JointEncoder, JointVAE, K2Model, RubinBlendRegressor, RunAModel, RunBModel)
+                     ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel, RunBModel)
 from .optim import DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule
 from .tracking import WandbLogger, images_enabled
 
@@ -195,6 +195,18 @@ def load_decoder(path, n, channels, d, cfg=None, cond_dim=None):
     dec = ConvDecoder(n, channels, name="decoder")
     cond = _c0(cfg) if cfg is not None else (ops.zeros((1, int(cond_dim))) if cond_dim else None)
     return _load(dec, path, (1, d), cond=cond)
+
+
+def load_k12(cfg, d_k12, d):
+    # A K12 run (joint fine-tuning of K1's encoder and K2): (encoder, frozen VIS decoder of K1, Rubin decoder), the
+    # encoder built with the architecture of the K1 run it started from (run.json dependencies).
+    deps = json.loads((Path(d_k12) / "run.json").read_text()).get("dependencies") or {}
+    d_k1 = Path(deps["k1"])
+    n_r, b_r, n_e = sizes(cfg)
+    enc = load_k1_encoder(cfg, d_k1, d)
+    enc.load_weights(str(Path(d_k12) / "encoder_best.weights.h5"))
+    return (enc, load_decoder(d_k1 / "decoder_best.weights.h5", n_e, 1, d),
+            load_decoder(Path(d_k12) / "dec_r_best.weights.h5", n_r, b_r, d, cfg))
 
 
 def c1_frame_offset(s):
@@ -487,7 +499,7 @@ def val_noise(stage, s):
     d, m = s["d"], s["model"]
     if stage == "rubin_vae" and m.get("factorized"):
         return dict(d1=dict(eps_z=("normal", (d,)), eps_a=("normal", (int(m.get("amp_bands", 6)),))))
-    if stage in ("rubin_vae", "k1", "k2", "c1"):
+    if stage in ("rubin_vae", "k1", "k2", "c1", "k12"):
         return dict(d1=dict(eps_z=("normal", (d,))))
     if stage == "A":
         sp = dict(eps_t=("normal", (d,)), a_masks=("uniform", (int(m.get("val_draws", 32)), int(m.get("embed", 128)))))
@@ -624,6 +636,16 @@ def build(cfg, stage, s, seed, deps):
                          head_hidden=int(m.get("head_hidden") or 0), proj=int(m.get("embed_proj") or 0), name="k1")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
+    elif stage == "k12":
+        # Joint fine-tuning of the teacher (2026-11-30): K1's encoder and K2's Rubin decoder from their best
+        # checkpoints (read only: this run writes its own weights), K1's VIS decoder frozen.
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        dec_e = load_decoder(deps["k1"] / "decoder_best.weights.h5", n_e, 1, d)
+        dec_r = load_decoder(deps["k2"] / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+        model = K12Model(enc, dec_e, dec_r, sr, se, float(m.get("beta", 1.0)), seed, name="k12")
+        frozen, subs = dict(dec_e=dec_e), dict(encoder=model.encoder, dec_r=model.dec_r)
+        loaders = _loaders(cfg, s, "d1", seed, noise=noise)
+        s["init_from_run"] = str(deps["k1"])          # validation before the first update (start_val.json)
     elif stage == "k2":
         enc = load_k1_encoder(cfg, deps["k1"], d)
         model = K2Model(enc, n_r, b_r, sr, seed, name="k2")
@@ -892,7 +914,8 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
     if getattr(model, "lambda_auto", False):
         p = model.protocol
         stats_from = max(warm, int(p["warm"] + p["measure"] + p["ramp"]))
-    opt = DeblendAdam(sched, t.get("global_clipnorm"), ema=ema, ema_start=warm, stats_from=stats_from)
+    opt = DeblendAdam(sched, t.get("global_clipnorm"), ema=ema, ema_start=warm, stats_from=stats_from,
+                      groups=model.grad_groups() if hasattr(model, "grad_groups") else None)
     monitor = m.get("monitor") or MONITOR.get(stage, "val_total_loss")
     s["schedule"] = dict(epochs=epochs, updates_per_epoch=spe, total_updates=total, warmup_updates=warm,
                          peak_lr=float(t["learning_rate"]), final_lr=float(t["learning_rate"]) *

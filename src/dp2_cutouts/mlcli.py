@@ -142,8 +142,8 @@ def _deblend(cfg, args, c):
         return
     if c == "deblend-train":
         from .deblend import train
-        if args.what not in train.STAGES:
-            sys.exit(f"deblend-train needs a stage: {', '.join(train.STAGES)}")
+        if args.what not in train.STAGES + train.EXTRA_STAGES:
+            sys.exit(f"deblend-train needs a stage: {', '.join(train.STAGES + train.EXTRA_STAGES)}")
         budget = args.time_budget_min or float(os.environ.get("DEBLEND_TIME_BUDGET_MIN") or 0) or None
         train.train(cfg, args.what, args.seed, not args.no_resume, args.force, args.max_steps,
                     budget * 60 if budget else None)

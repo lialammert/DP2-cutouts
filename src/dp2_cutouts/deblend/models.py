@@ -514,6 +514,44 @@ class RunBModel(Tracked):
         return t
 
 
+class K12Model(Tracked):
+    # Joint fine-tuning of the teacher (2026-11-30, Anna): K1's VIS encoder (trainable) and K2's Rubin decoder
+    # (trainable) from their best checkpoints, K1's VIS decoder frozen; one latent draw from q(z | VIS) decoded into
+    # both instruments; L = NLL_Rubin + NLL_VIS + beta KL(q(z | VIS) || N(0, I)), beta = 1 without KL warm-up. The
+    # encoder still reads the VIS image and its validity only (no Rubin input): a latent made for both instruments.
+    def __init__(self, encoder, dec_e, dec_r, scale_r, scale_e, beta=1.0, seed=0, **kw):
+        super().__init__(**kw)
+        self.encoder, self.dec_e, self.dec_r = encoder, dec_e, dec_r
+        self.encoder.trainable = True
+        self.dec_r.trainable = True
+        self.dec_e.trainable = False
+        self.scale_r, self.scale_e = _t(scale_r), _t(scale_e)
+        self.beta = float(beta)
+        self.kl_warmup = 0
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "nll_r", "nll_e", "kl", "chi2_r", "chi2_e", "active_dims"])
+
+    def grad_groups(self):
+        # the gradient norms monitored apart (optim.DeblendAdam groups)
+        return dict(k1_encoder=self.encoder.trainable_variables, k2_decoder=self.dec_r.trainable_variables)
+
+    def call(self, x, training=False):
+        mu, lv = self.encoder(x["e_in"], training=training)
+        eps = x.get("eps_z")
+        z = draw_diag(mu, lv, eps, self.seed_gen, training) if (training or eps is not None) else mu
+        return dict(mu=mu, log_var=lv, mean_r=self.dec_r(z, cond=x.get("r_psf")) * self.scale_r,
+                    mean_e=self.dec_e(z) * self.scale_e)
+
+    def loss_terms(self, x, out, training=False):
+        nr = ops.mean(gaussian_nll(x["r_flux"], out["mean_r"], x["r_w"]))
+        ne = ops.mean(gaussian_nll(x["e_flux"], out["mean_e"], x["e_w"]))
+        kl = ops.mean(kl_diag_std(out["mu"], out["log_var"]))
+        return dict(total_loss=nr + ne + self.beta * kl, nll_r=nr, nll_e=ne, kl=kl,
+                    chi2_r=ops.mean(chi2_per_pixel(x["r_flux"], out["mean_r"], x["r_w"])),
+                    chi2_e=ops.mean(chi2_per_pixel(x["e_flux"], out["mean_e"], x["e_w"])),
+                    active_dims=active_dims(out["mu"]))
+
+
 class JointEncoder(keras.Model):
     # (R, E) -> embeddings (the Rubin one with the PSF) -> fusion MLP -> diagonal Gaussian (C1's q_A).
     # res_hidden > 0: a LatentResBlock between the fusion and the head.

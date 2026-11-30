@@ -72,7 +72,9 @@ def hist_quantiles(counts, qs=(0.5, 0.9, 0.95, 0.99)):
 class DeblendAdam(keras.optimizers.Adam):
     # stats_from: first update counted in the "steady" histogram (end of the warm-up; C2: end of its lambda_D1
     # protocol), from which the clipping threshold is read.
-    def __init__(self, learning_rate, global_clipnorm=None, ema=None, ema_start=0, stats_from=0, **kw):
+    # groups (2026-11-30, K12): {name: variables}: the norm of the gradient of each group is also recorded (mean and
+    # max per epoch, grad_norm_<name>_mean / _max), e.g. K1's encoder and K2's decoder fine-tuned together.
+    def __init__(self, learning_rate, global_clipnorm=None, ema=None, ema_start=0, stats_from=0, groups=None, **kw):
         kw.setdefault("beta_1", 0.9)
         kw.setdefault("beta_2", 0.999)
         kw.setdefault("epsilon", 1e-8)
@@ -80,6 +82,7 @@ class DeblendAdam(keras.optimizers.Adam):
         super().__init__(learning_rate=learning_rate, global_clipnorm=g, use_ema=bool(ema),
                          ema_momentum=float(ema) if ema else 0.99, **kw)
         self.clip_threshold = g or 0.0
+        self.groups = {k: {id(v) for v in vs} for k, vs in (groups or {}).items()}
         self.ema_start = int(ema_start)
         self.stats_from = int(stats_from)
 
@@ -101,8 +104,25 @@ class DeblendAdam(keras.optimizers.Adam):
         self.extra_count = self.add_variable((), name="extra_count")
         self.extra_clipped = self.add_variable((), name="extra_clipped")
         self.extra_norm_sum = self.add_variable((), name="extra_norm_sum")
+        self._group_of = [next((k for k, ids in self.groups.items() if id(v) in ids), None) for v in var_list]
+        self.group_sum = {k: self.add_variable((), name=f"grad_norm_{k}_sum") for k in self.groups}
+        self.group_max = {k: self.add_variable((), name=f"grad_norm_{k}_max") for k in self.groups}
+
+    def _group_norms(self, grads):
+        if not self.groups or len(grads) != len(self._group_of):
+            return
+        for k in self.groups:
+            sq = [ops.sum(ops.square(ops.cast(g, "float32"))) for g, gk in zip(grads, self._group_of)
+                  if gk == k and g is not None]
+            if not sq:
+                continue
+            n = ops.sqrt(sum(sq))
+            nf = ops.where(ops.isfinite(n), n, 0.0)
+            self.group_sum[k].assign(self.group_sum[k] + nf)
+            self.group_max[k].assign(ops.maximum(self.group_max[k], nf))
 
     def _clip_gradients(self, grads):
+        self._group_norms(grads)
         # Norm of the whole gradient before clipping, recorded at every update (sum, max, count, clipped count,
         # non-finite count, and three histograms: this epoch, the whole run, from stats_from on).
         sq = [ops.sum(ops.square(ops.cast(g, "float32"))) for g in grads if g is not None]
@@ -148,6 +168,9 @@ class DeblendAdam(keras.optimizers.Adam):
                    clipped_frac=float(ops.convert_to_numpy(self.gn_clipped)) / max(n, 1.0), updates=n,
                    grad_norm_nonfinite=float(ops.convert_to_numpy(self.gn_nonfinite)))
         out.update({f"grad_norm_{k}": v for k, v in hist_quantiles(ops.convert_to_numpy(self.gn_hist_epoch)).items()})
+        for k in getattr(self, "group_sum", {}):
+            out[f"grad_norm_{k}_mean"] = float(ops.convert_to_numpy(self.group_sum[k])) / max(n, 1.0)
+            out[f"grad_norm_{k}_max"] = float(ops.convert_to_numpy(self.group_max[k]))
         ne = float(ops.convert_to_numpy(self.extra_count))
         if ne > 0:
             out.update(extra_updates=ne, extra_clipped_frac=float(ops.convert_to_numpy(self.extra_clipped)) / ne,
@@ -163,7 +186,8 @@ class DeblendAdam(keras.optimizers.Adam):
 
     def reset_stats(self):
         for v in (self.gn_sum, self.gn_max, self.gn_count, self.gn_clipped, self.gn_nonfinite, self.extra_count,
-                  self.extra_clipped, self.extra_norm_sum):
+                  self.extra_clipped, self.extra_norm_sum, *getattr(self, "group_sum", {}).values(),
+                  *getattr(self, "group_max", {}).values()):
             v.assign(0.0)
         self.gn_hist_epoch.assign(ops.zeros(self.gn_hist_epoch.shape))
 

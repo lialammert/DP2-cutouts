@@ -2226,3 +2226,53 @@ def test_decoded_rubin_images_are_moved_into_the_d2_input_frame():
     cal = np.zeros((1, 3, 9, 9), np.float32)
     cal[:, :, 4, 4] = 1.0
     assert ac.to_rc_frame(cal, np.array([1]), np.array([1]), axes=(-2, -1))[0, 0, 3, 3] == 1.0
+
+
+def test_k12_joint_fine_tuning_of_the_teacher(cfg, tmp_path):
+    # K12 (2026-11-30): K1's encoder and K2's Rubin decoder fine-tuned together from their best checkpoints, K1's VIS
+    # decoder frozen, NLL_R + NLL_VIS + KL; the source runs untouched (fingerprints), the start validated
+    # (start_val.json), the gradient norms of the two groups logged apart; k12_compare.py runs on its output.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.ml.debvader_bridge import weights_fingerprint
+    for st in ("k1", "k2"):
+        if not (train.run_dir(cfg, st) / "DONE").exists():
+            train.train(cfg, st, max_steps=2)
+    rk1, rk2 = train.run_dir(cfg, "k1"), train.run_dir(cfg, "k2")
+    before = {p: p.read_bytes() for p in (rk1 / "encoder_best.weights.h5", rk1 / "decoder_best.weights.h5",
+                                          rk2 / "decoder_best.weights.h5")}
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["k12"] = "t_k12"
+    raw["deblend"]["k12"] = dict(beta=1.0, kl_warmup_frac=0.0, keep_start_if_best=True,
+                                 train=dict(learning_rate=1e-6, warmup_frac=0.0, final_lr_frac=0.1, epochs=1))
+    from dp2_cutouts.mlconfig import MLConfig
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    rd = train.train(cfg2, "k12", max_steps=3)
+    assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+    assert np.isfinite(json.loads((rd / "start_val.json").read_text())["total_loss"])
+    hist = (rd / "history.csv").read_text().splitlines()[0]
+    assert "grad_norm_k1_encoder_mean" in hist and "grad_norm_k2_decoder_mean" in hist
+    assert all(p.read_bytes() == b for p, b in before.items())          # nothing of K1 / K2 overwritten
+    d = int(cfg["deblend"]["latent_dim"])
+    enc, dec_e, dec_r = train.load_k12(cfg2, rd, d)
+    assert weights_fingerprint(dec_e) == weights_fingerprint(train.load_decoder(rk1 / "decoder_best.weights.h5",
+                                                                                int(cfg["euclid"]["stamp_px"]), 1, d))
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    names = ("plot_k1_ellipticity", "flat8_limits", "ab_common", "posterior_refine", "k12_compare")
+    try:
+        mods = {}
+        for name in names:
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        res = mods["k12_compare"].run(cfg2, k12="t_k12", n=8, chunk=4, draws=2, out=tmp_path, n_boot=10)
+    finally:
+        sys.path.remove(str(d_))
+        for name in names:
+            sys.modules.pop(name, None)
+    assert res["n"] == 8 and set(res["nll"]) == {"before", "after"} and "rubin >=80" in res["shapes"]

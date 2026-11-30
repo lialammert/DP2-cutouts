@@ -355,7 +355,7 @@ deblend:
   # Rubin VAE reference (2026-11-29, definitive, Anna): dbl2_rubin_vae_flat8_mlphead, no further training; the ivar
   # input, the extra encoder updates and the amplitude / morphology factorisation are dropped (their runs kept).
   runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
-         c2: dbl3_c2, c3: dbl3_c3}
+         c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
     max_queued: 32                 # jobs of the user in the GPU QoS before the campaign waits (the dev QoS refused
@@ -450,6 +450,17 @@ deblend:
   # unclipped updates on 1 V100 each, from dbl3_k1; scripts/inspect/clip_thresholds.py); dbl2 values in brackets.
   k2: {train: {gpus: 1, global_clipnorm: 2.985e+5}}          # [3.76e5] 1 GPU (2026-11-28): 4 V100 on one node waited
                                                              # ~10 h behind the single-GPU jobs of the queue
+  # K12 (2026-11-30, Anna; trained by hand, outside the campaign): joint fine-tuning of the teacher from the best
+  # checkpoints of K1 and K2 (read only; dbl3_k1 / dbl3_k2 untouched): K1's VIS encoder and K2's Rubin decoder trained,
+  # K1's VIS decoder frozen; one latent draw from q(z | VIS) decoded into both instruments, NLL_Rubin + NLL_VIS + KL,
+  # beta = 1 without KL warm-up; the same normalisation, ivar, PSF conditioning and D4 augmentation. Fresh Adam, peak
+  # lr 1e-6 (5e-7 x sqrt(512 / 128) on 4 GPUs) without warm-up, cosine to 1e-7, at most 2 epochs; the starting point
+  # (K1 + K2 as they are) competes for the best checkpoint. Gradient norms of K1's encoder and of K2's decoder logged
+  # apart (grad_norm_k1_encoder_*, grad_norm_k2_decoder_*). global_clipnorm, no pilot: 3.04e5 = the root sum of squares
+  # of the K2 (2.985e5) and K1 (5.96e4) steady Q95 (watch clipped_frac).
+  k12: {beta: 1.0, kl_warmup_frac: 0.0, keep_start_if_best: true,
+        train: {gpus: 4, learning_rate: 5.0e-7, warmup_frac: 0.0, final_lr_frac: 0.1, epochs: 2,
+                early_stopping_patience: 2, global_clipnorm: 3.04e+5}}
   # Students: D2 and a D1 replay 50 / 50 (replay: true), 60 epochs, best checkpoint on their D2 validation term.
   # dbl3 students: Rubin flat8 -> flatten 8 192 -> Dense 128 + PReLU (A: then the dropout masks, the PSF, Dense 32;
   # B: then the PSF, context 146 for the same velocity field).
