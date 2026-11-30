@@ -25,7 +25,7 @@ META = {
     "x_tract": "x_tract", "y_tract": "y_tract",
     "offset_x": "offset_x", "offset_y": "offset_y",
     "metadata_magnitude": "i_cModel_mag",
-    "metadata_e1": "e1", "metadata_e2": "e2",          # observed adaptive moments in the shape band, after masking
+    "metadata_e1": "e1", "metadata_e2": "e2",    # observed adaptive moments in the shape band, after masking
     "hsm_resolution": "resolution_i",
     "metadata_redshift": "euclid_phz_median",
     "masked_fraction": "masked_fraction",
@@ -33,8 +33,9 @@ META = {
     "has_euclid_counterpart": "has_euclid_counterpart",
     "rubin_deblend_pass": "rubin_deblend_pass",
     "star_galaxy_value": "star_galaxy_value",
+    "masked_fraction_in_ellipse": "masked_fraction_in_ellipse",  # True if the stamp is filled with data
     "has_valid_i_moments": "has_valid_i_moments",      # False: copaings isolation by distance only
-    "inexact_psf_frac_in_k": "inexact_psf_frac_in_k",  # INEXACT_PSF pixels (any band) within k_ellipse; recorded only
+    "inexact_psf_frac_in_k": "inexact_psf_frac_in_k",  # INEXACT_PSF pixels (any band) 
 }
 
 
@@ -105,8 +106,9 @@ def export_isolated(cfg, out_dir):
     images = _memmap(out_dir / "images.npy", (N, size, size, C), np.float32)
     variance = _memmap(out_dir / "variance.npy", (N, size, size, C), np.float32)
     mask = _memmap(out_dir / "mask.npy", (N, size, size, C), bool)
+    filled = _memmap(out_dir / "filled.npy", (N, size, size, C), bool)
     psf = _memmap(out_dir / "psf.npy", (N, p, p, C), np.float32)
-    filled = np.zeros(N, bool)
+    found = np.zeros(N, bool)
     for f in sorted(patch_files_dir(cfg).glob("stamps_*.parquet")):
         log(f"export isolated: reading {f.name}")
         info = json.load(open(f.with_suffix(".json")))
@@ -119,13 +121,16 @@ def export_isolated(cfg, out_dir):
                 continue
             v = _to_hwc(r.variance, C, size)
             images[k] = _to_hwc(r.flux, C, size)
+            maskbits = _to_hwc(r.maskbits, C, size)
             variance[k] = v
-            mask[k] = bad_mask(_to_hwc(r.maskbits, C, size), v, info["plane_bits"], cfg["export"]["mask_planes"])
+            mask[k] = bad_mask(maskbits, v, info["plane_bits"], cfg["export"]["mask_planes"])
+            found[k] = True
             psf[k] = _to_hwc(r.psf, C, p)
-            filled[k] = True
-    if not filled.all():
-        raise RuntimeError(f"{int((~filled).sum())} selected objects have no stamp in the patch files")
-    for a in (images, variance, mask, psf):
+            found[k] = True
+            filled[k] = (maskbits & masks.FILLED_BIT) !=0
+    if not found.all():
+        raise RuntimeError(f"{int((~found).sum())} selected objects have no stamp in the patch files")
+    for a in (images, variance, mask, psf, filled):
         a.flush()
 
     split = np.array([split_of(t, q, cfg["split"], x, y) for t, q, x, y in
