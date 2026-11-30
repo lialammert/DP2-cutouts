@@ -121,8 +121,8 @@ def finished_vae_panels(cfg, stage, n=4, split="val"):
         out = dict(mean=camp.decode(camp.parts["k2"], camp.mu(camp.parts["k1"][0], x["e_in"]), camp.sr, cond))
     else:
         enc, dec_r, dec_e = camp.parts["c1"]
-        mu = camp.mu(enc, x["r_in"], x["e_in"], cond=cond)
-        out = dict(mean_r=camp.decode(dec_r, mu, camp.sr, cond), mean_e=camp.decode(dec_e, mu, camp.se))
+        mu = camp.mu(enc, x["r_in"], x["e_in"], cond=cond, off=camp.off(x))
+        out = dict(mean_r=camp.decode(dec_r, mu, camp.sr, cond), mean_e=camp.decode(dec_e, mu, camp.se, camp.off(x)))
     return panels(x, out)
 
 

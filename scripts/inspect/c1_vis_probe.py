@@ -221,10 +221,8 @@ def make_fns(teacher):
     def terms(mu, lv, eps, xs):
         B, K, d = eps.shape
         z = (mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps).reshape(B * K, d)
-        c = xs.get("r_psf")
-        cc = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
         out = {}
-        for k, img in teacher.decode(z, cc).items():
+        for k, img in teacher.decode(z, pr.cond_keys(xs, K)).items():
             f, w = xs[pr.LIK[k][0]], xs[pr.LIK[k][1]]
             img = img.reshape(B, K, *f.shape[1:])
             out[k] = 0.5 * jnp.sum(w[:, None] * (f[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
@@ -247,7 +245,7 @@ def make_fns(teacher):
         p = tuple(a - lr * (b / (1 - b1 ** t)) / (jnp.sqrt(c / (1 - b2 ** t)) + e) for a, b, c in zip(p, m, v))
         return (p[0], jnp.clip(p[1], -12.0, 8.0)), m, v
 
-    return jax.jit(terms), jax.jit(step), jax.jit(lambda mu, xs: teacher.decode(mu, xs.get("r_psf"))), objective
+    return jax.jit(terms), jax.jit(step), jax.jit(lambda mu, xs: teacher.decode(mu, pr.cond_keys(xs))), objective
 
 
 def optimise(fns, mu0, lv0, xs, key, wr, steps, lr, draws, ev):

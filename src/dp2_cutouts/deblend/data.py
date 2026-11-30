@@ -169,6 +169,70 @@ def psf_features(raw, ks, flips, stats):
     return np.where(np.isfinite(v), v, 0.0).astype(np.float32)
 
 
+# ----------------------------------------------------------------------------- Rubin / VIS frame offset (2026-11-30)
+# The Rubin and VIS stamps of one example are not centred on the same sky position (c1_vis_probe.py, 2026-11-30):
+# the Rubin stamp on the integer pixel nearest to the Rubin catalogue position (D1) or to the Euclid target
+# (D2, then moved by rc_offset to the Rubin object), the VIS stamp on the Euclid catalogue position, which MMU puts
+# between the four central pixels of its 160 px cutouts, so that the 119 px crop is centred half a VIS pixel away
+# (euclid_subpixel_dx = dy = -0.5 on every D1 and D2 row). C1's single latent then has to place the galaxy in two
+# frames (its VIS centroid error followed 40 % of the Rubin - VIS difference). The offset of the VIS stamp centre
+# from the Rubin stamp centre is known from the catalogues and the cutting conventions alone (never from a measured
+# centroid), x along the columns (west), y along the rows (north), in VIS pixels:
+#   D1: (astrometric_west + 0.2 rubin_subpixel_dx - 0.1 euclid_subpixel_dx) / 0.1, the same in y with north;
+#   D2: (0.2 (rubin_subpixel_dx - rc_offset_x_px) - 0.1 euclid_subpixel_dx) / 0.1 (Rubin-centred input; the
+#       sub-pixel is measured from the Euclid target, so no astrometric term), rc_offset 0 with d2_centering euclid.
+# Clipped to +-OFFSET_CLIP_PX (D1 astrometric offsets reach 4" on a few pairs; 1-99 %: +-0.32"). Turned with the
+# images by the D4 augmentation (both stamps have odd sizes: the rotation is about the exact centre, the offset is a
+# displacement, ml/data.py aug_shift). Used by C1 when deblend.c1.frame_offset (fusion input and VIS decoder
+# condition); every other stage ignores it.
+OFFSET_COLUMNS = dict(d1=("astrometric_west_arcsec", "astrometric_north_arcsec", "rubin_subpixel_dx",
+                          "rubin_subpixel_dy", "euclid_subpixel_dx", "euclid_subpixel_dy"),
+                      d2=("rubin_subpixel_dx", "rubin_subpixel_dy", "rc_offset_x_px", "rc_offset_y_px",
+                          "euclid_subpixel_dx", "euclid_subpixel_dy"))
+OFFSET_CLIP_PX = 5.0
+
+
+def frame_offset_enabled(cfg):
+    return bool((cfg["deblend"].get("c1") or {}).get("frame_offset", False))
+
+
+def has_offset_columns(meta, which):
+    return all(c in meta.columns for c in OFFSET_COLUMNS[which])
+
+
+def frame_offset_raw(meta, cfg, which="d1", centering="rubin"):
+    # (N, 2) float32: the VIS stamp centre relative to the Rubin stamp centre, VIS pixels (x column, y row).
+    from ..pairs.common import RUBIN_SCALE
+    rs, vs = float(RUBIN_SCALE), float(cfg["euclid"]["pixel_scale"])
+
+    def g(c):
+        return meta[c].to_numpy(np.float64)
+    if which == "d1":
+        ox = g("astrometric_west_arcsec") + rs * g("rubin_subpixel_dx") - vs * g("euclid_subpixel_dx")
+        oy = g("astrometric_north_arcsec") + rs * g("rubin_subpixel_dy") - vs * g("euclid_subpixel_dy")
+    elif which == "d2":
+        rx, ry = (g("rc_offset_x_px"), g("rc_offset_y_px")) if centering == "rubin" else (0.0, 0.0)
+        ox = rs * (g("rubin_subpixel_dx") - rx) - vs * g("euclid_subpixel_dx")
+        oy = rs * (g("rubin_subpixel_dy") - ry) - vs * g("euclid_subpixel_dy")
+    else:
+        raise ValueError(f"frame offset of {which!r}: d1 or d2")
+    off = np.stack([ox, oy], -1) / vs
+    off = np.where(np.isfinite(off), off, 0.0)
+    return np.clip(off, -OFFSET_CLIP_PX, OFFSET_CLIP_PX).astype(np.float32)
+
+
+def offset_features(raw, ks, flips):
+    # raw (B, 2) displacements (x column, y row) -> the same under the augmentation of each example (aug_shift,
+    # vectorised: a quarter turn sends (dx, dy) to (dy, -dx), the flip of the columns dx to -dx).
+    raw = np.asarray(raw, np.float32)
+    k = np.asarray(ks, int) % 4
+    dx, dy = raw[:, 0], raw[:, 1]
+    x = np.select([k == 0, k == 1, k == 2, k == 3], [dx, dy, -dx, -dy])
+    y = np.select([k == 0, k == 1, k == 2, k == 3], [dy, -dx, -dy, dx])
+    x = np.where(np.asarray(flips, bool), -x, x)
+    return np.stack([x, y], -1).astype(np.float32)
+
+
 # ----------------------------------------------------------------------------- inverse-variance input (2026-11-29)
 def load_ivar_stats(cfg, n_rows=20000, seed=0):
     # Per-band scale of the Rubin inverse variances given to an encoder (deblend.rubin_vae.ivar_input): the median
@@ -451,7 +515,8 @@ D2_TRAIN_COLUMNS = ("split", "group_id", "euclid_object_id", "rc_offset_x_px", "
 
 def train_columns(cfg, which):
     base = D1_TRAIN_COLUMNS if which == "d1" else D2_TRAIN_COLUMNS
-    return tuple(base) + (tuple(psf_columns(cfg)) if psf_enabled(cfg) else ())
+    off = OFFSET_COLUMNS[which] if frame_offset_enabled(cfg) else ()
+    return tuple(base) + (tuple(psf_columns(cfg)) if psf_enabled(cfg) else ()) + tuple(off)
 
 
 class D1Batches(Batches):
@@ -476,6 +541,10 @@ class D1Batches(Batches):
         self.psf, self.psf_stats = None, None
         if psf_enabled(cfg) and "rubin" in self.fields:
             self.psf, self.psf_stats = psf_raw(self.st.meta, cfg), load_psf_stats(cfg)
+        # e_off (frame offset, VIS pixels) whenever the metadata has its columns (the stages that do not use it
+        # ignore it; a training reads them only with deblend.c1.frame_offset, train_columns)
+        self.off = frame_offset_raw(self.st.meta, cfg, "d1") \
+            if "euclid" in self.fields and has_offset_columns(self.st.meta, "d1") else None
 
     def __getitem__(self, i):
         rows = self.rows(i)
@@ -523,6 +592,8 @@ class D1Batches(Batches):
             t = time.perf_counter()
             x["e_in"], x["e_flux"], x["e_w"] = self.prep.euclid_w(f, w, rng, filled=filled)
             self.tick("prepare", t)
+            if self.off is not None:
+                x["e_off"] = offset_features(self.off[rows], ks, fl)
         if not self.train and self.val_noise:
             x.update(fixed_draws(rows, self.val_noise, salt=1))
         return x, np.zeros((len(rows),), np.float32)

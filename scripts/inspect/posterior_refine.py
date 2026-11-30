@@ -64,25 +64,43 @@ class Teacher:
             raise RuntimeError(f"{stage}: no finished run in {self.rd}")
         if stage == "k1":
             self.enc = train.load_k1_encoder(cfg, self.rd, self.d)
-            self.decs = dict(vis=(train.load_decoder(self.rd / "decoder_best.weights.h5", n_e, 1, self.d), se, False))
+            self.decs = dict(vis=(train.load_decoder(self.rd / "decoder_best.weights.h5", n_e, 1, self.d), se, None))
         elif stage == "c1":
-            s = json.loads((self.rd / "run.json").read_text())["settings"]
-            self.enc = train.load_joint_encoder(cfg, self.rd, self.d, s)
-            self.decs = dict(rubin=(train.load_decoder(self.rd / "dec_r_best.weights.h5", n_r, b_r, self.d, cfg), sr,
-                                    True),
-                             vis=(train.load_decoder(self.rd / "dec_e_best.weights.h5", n_e, 1, self.d), se, False))
+            # with frame_offset (2026-11-30): the encoder takes the batch's e_off, the VIS decoder is conditioned on it
+            enc, dec_r, dec_e, self.off = train.load_c1(cfg, self.rd, self.d)
+            self.enc = enc
+            self.decs = dict(rubin=(dec_r, sr, "r_psf"), vis=(dec_e, se, "e_off" if self.off else None))
         else:
             raise ValueError(f"refinement of {stage!r}: k1 or c1")
+        if stage == "k1":
+            self.off = False
 
     def posterior(self, xs):
         if self.stage == "k1":
             return self.enc(xs["e_in"])
-        return self.enc(xs["r_in"], xs["e_in"], cond=xs.get("r_psf"))
+        if self.off and "e_off" not in xs:
+            raise RuntimeError("C1 with frame_offset: the batch has no e_off")
+        return self.enc(xs["r_in"], xs["e_in"], cond=xs.get("r_psf"), off=xs.get("e_off") if self.off else None)
 
-    def decode(self, z, c):
+    def decode(self, z, conds):
+        # conds: {"r_psf": ..., "e_off": ...} aligned with z (cond_keys(xs, K) for K draws per galaxy)
         import jax.numpy as jnp
-        return {k: dec(z, cond=c if cond else None) * jnp.asarray(scale) for k, (dec, scale, cond)
+        return {k: dec(z, cond=conds.get(c) if c else None) * jnp.asarray(scale) for k, (dec, scale, c)
                 in self.decs.items()}
+
+
+COND_KEYS = ("r_psf", "e_off")
+
+
+def cond_keys(xs, K=None):
+    # The conditioning arrays of a batch, repeated K times per galaxy (aligned with z of shape (B * K, d)).
+    import jax.numpy as jnp
+    out = {}
+    for c in COND_KEYS:
+        if xs.get(c) is not None:
+            v = xs[c]
+            out[c] = v if K is None else jnp.repeat(v[:, None], K, 1).reshape(v.shape[0] * K, -1)
+    return out
 
 
 LIK = dict(rubin=("r_flux", "r_w"), vis=("e_flux", "e_w"))
@@ -96,10 +114,8 @@ def make_fns(teacher):
         # per galaxy: NLL averaged over the K draws (all modalities), KL to N(0, I)
         B, K, d = eps.shape
         z = (mu[:, None] + jnp.exp(0.5 * lv)[:, None] * eps).reshape(B * K, d)
-        c = xs.get("r_psf")
-        cc = None if c is None else jnp.repeat(c[:, None], K, 1).reshape(B * K, -1)
         nll = 0.0
-        for k, img in teacher.decode(z, cc).items():
+        for k, img in teacher.decode(z, cond_keys(xs, K)).items():
             f, w = xs[LIK[k][0]], xs[LIK[k][1]]
             img = img.reshape(B, K, *f.shape[1:])
             nll = nll + 0.5 * jnp.sum(w[:, None] * (f[:, None] - img) ** 2, axis=(2, 3, 4)).mean(1)
@@ -125,7 +141,7 @@ def make_fns(teacher):
         return (p[0], jnp.clip(p[1], -12.0, 8.0)), m, v
 
     def decode_mu(mu, xs):
-        return teacher.decode(mu, xs.get("r_psf"))
+        return teacher.decode(mu, cond_keys(xs))
 
     return jax.jit(terms), jax.jit(step), jax.jit(decode_mu)
 
@@ -152,7 +168,8 @@ def refine(fns, mu0, lv0, xs, key, lr, variant, draws, n_steps=max(STEPS)):
 def load_rows(cfg, rows, chunk):
     # D1 examples of the given rows (no augmentation), as numpy batches of `chunk`
     from dp2_cutouts.deblend import data
-    cols = list(dict.fromkeys(list(data.train_columns(cfg, "d1")) + ["snr_i", "psf_sigma_i", "psf_e1_i", "psf_e2_i"]))
+    cols = list(dict.fromkeys(list(data.train_columns(cfg, "d1")) + ["snr_i", "psf_sigma_i", "psf_e1_i", "psf_e2_i"]
+                              + list(data.OFFSET_COLUMNS["d1"])))
     ds = data.D1Batches(cfg, "val", int(chunk), False, indices=np.asarray(rows), meta_columns=cols)
     out = []
     for i in range(len(ds)):
@@ -182,7 +199,8 @@ def pick_rows(cfg, n_val, n_train, psf_dir, seed):
 
 def to_j(x):
     import jax.numpy as jnp
-    return {k: jnp.asarray(v) for k, v in x.items() if k in ("r_in", "r_flux", "r_w", "r_psf", "e_in", "e_flux", "e_w")}
+    return {k: jnp.asarray(v) for k, v in x.items()
+            if k in ("r_in", "r_flux", "r_w", "r_psf", "e_in", "e_flux", "e_w", "e_off")}
 
 
 # ----------------------------------------------------------------------------- 1. tuning on train

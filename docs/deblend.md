@@ -306,6 +306,28 @@ Inference per galaxy:
   - **Settings:** decoders frozen; Adam on (μ, log var), 400 steps, lr 0.03 cosine to 0.003.
   - **Reported:** the NLL of both modalities, KL, ρ², m and c, size, flux and centroid. K1's amortised VIS on the same galaxies is the reference.
 
+**Rubin / VIS frame offset (2026-11-30):**
+- **The half pixel:**
+  - MMU cuts every VIS stamp at 160 px, an even size, with the target between the four central pixels.
+  - The 119 px crop is therefore centred half a VIS pixel away: `euclid_subpixel_dx = dy = −0.5` on every D1 and D2 row (checked on the metadata).
+  - This is a cutting convention, not a WCS error. The Rubin side is consistent: astropy pixel centres at integers, centre `floor(x + 0.5)` at index (59 − 1)/2.
+  - The sub-pixel position of the target inside the MMU cutout is unknown, since MMU cutouts carry no WCS: about ±0.5 VIS px.
+- **The offset** (`data.frame_offset_raw`) is the VIS stamp centre minus the Rubin stamp centre, in VIS pixels, x along the columns (west), y along the rows (north). It comes from the catalogues and cutting conventions only, never from a measured centroid:
+  - **D1:** (`astrometric_west` + 0.2 `rubin_subpixel_dx` − 0.1 `euclid_subpixel_dx`) / 0.1, and the same in y with north;
+  - **D2:** (0.2 (`rubin_subpixel_dx` − `rc_offset_x_px`) − 0.1 `euclid_subpixel_dx`) / 0.1. There is no astrometric term, because the D2 sub-pixel position is measured from the Euclid target.
+  - Values are clipped to ±5 px.
+  - **D4:** the offset is a displacement and is turned with the images (`offset_features` = `aug_shift`). Both stamps have odd sizes, and the test checks the 8 elements on point sources.
+- **C1 option** (`deblend.c1.frame_offset`):
+  - the offset is appended to the fusion input and conditions the VIS decoder;
+  - everything else is unchanged (Rubin decoder, latent, backbones, losses, β);
+  - it is never given to a Rubin-only student. C2 and C3 refuse such a C1 until the D2 offset is wired into their teacher branch only.
+- **Resume** (`init_from: dbl3_c1`):
+  - every weight is copied; the new kernel rows of the fusion and of the VIS decoder start at zero (`train.expand_dense_inputs`);
+  - `warm_start_check` stops the run if the posteriors or either reconstruction differ from `dbl3_c1`'s;
+  - `start_val.json` is the source's validation, and `keep_start_if_best` keeps it as the best checkpoint unless an epoch beats it;
+  - 2 epochs at most, launched by hand.
+- **Comparison:** `scripts/inspect/c1_offset_compare.py` compares both C1 runs and K1 on the same val galaxies, by S/N_i bin: VIS and Rubin R², ρ², m, centroid in arcsec, size, flux and NLL, with a paired bootstrap of ΔR² and Δcentroid.
+
 **K1 figures** (`scripts/inspect/plot_k1_ellipticity.py`, CPU):
 - **Data:** predicted vs observed VIS e1 and e2 from the `objects.parquet` of `check_vaes_val`, the same moments as its summary.
 - **Panels:** S/N_i bins 20–50, 50–80, 80–100 and ≥ 100; hexbin; identity line; N, R², RMSE and bias.

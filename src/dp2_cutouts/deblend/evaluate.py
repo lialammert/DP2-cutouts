@@ -163,11 +163,11 @@ class Campaign:
                                 train.load_decoder(rd / "decoder_best.weights.h5", self.n_e, 1, d))
         if (rd := done("k2")):
             self.parts["k2"] = train.load_decoder(rd / "decoder_best.weights.h5", self.n_r, self.b_r, d, cfg)
+        self.c1_off = False
         if (rd := done("c1")):
-            s_c1 = json.loads((rd / "run.json").read_text())["settings"]
-            self.parts["c1"] = (train.load_joint_encoder(cfg, rd, d, s_c1),
-                                train.load_decoder(rd / "dec_r_best.weights.h5", self.n_r, self.b_r, d, cfg),
-                                train.load_decoder(rd / "dec_e_best.weights.h5", self.n_e, 1, d))
+            # with frame_offset (2026-11-30): the encoder takes off= and the VIS decoder cond= the batch's e_off
+            *self.parts["c1"], self.c1_off = train.load_c1(cfg, rd, d)
+            self.parts["c1"] = tuple(self.parts["c1"])
         ev = cfg["deblend"].get("eval", {}) or {}
         self.samplers = {}
         if not students:
@@ -189,18 +189,28 @@ class Campaign:
     def decode(self, dec, z, scale, cond=None):
         return infer.decode_flat(dec, z, scale, cond)
 
-    def post(self, enc, *inputs, cond=None, w=None):
+    def post(self, enc, *inputs, cond=None, w=None, off=None):
         # Posterior (mean, log variance) of a diagonal encoder. w: the likelihood weights, for an encoder that reads
-        # the inverse variances (ImageEncoder.ivar_scale; ignored otherwise).
+        # the inverse variances (ImageEncoder.ivar_scale; ignored otherwise). off: C1's frame offsets (c1_off).
         from keras import ops
         kw = {} if cond is None else dict(cond=ops.convert_to_tensor(cond))
         if w is not None and getattr(enc, "ivar_scale", None) is not None:
             kw["w"] = ops.convert_to_tensor(w)
+        if off is not None:
+            kw["off"] = ops.convert_to_tensor(off)
         mu, lv = enc(*[ops.convert_to_tensor(a) for a in inputs], **kw)
         return np.asarray(ops.convert_to_numpy(mu)), np.asarray(ops.convert_to_numpy(lv))
 
-    def mu(self, enc, *inputs, cond=None, w=None):
-        return self.post(enc, *inputs, cond=cond, w=w)[0]
+    def mu(self, enc, *inputs, cond=None, w=None, off=None):
+        return self.post(enc, *inputs, cond=cond, w=w, off=off)[0]
+
+    def off(self, x, n=None):
+        # The frame offsets C1 takes (None for a C1 without them); an error when C1 needs them and x has none.
+        if not self.c1_off:
+            return None
+        if "e_off" not in x:
+            raise RuntimeError("C1 was trained with frame_offset: the batch has no e_off (D1 metadata columns?)")
+        return x["e_off"] if n is None else x["e_off"][:n]
 
 
 def _iterate(ds, max_n):
@@ -265,7 +275,8 @@ def eval_d1(cfg, split, seed, students=True, name="d1", only=None):
             paths["k1k2"] = camp.decode(camp.parts["k2"], camp.mu(camp.parts["k1"][0], x["e_in"]), camp.sr, cond)
         if "c1" in camp.parts and want("c1"):
             enc, dec_r, _ = camp.parts["c1"]
-            paths["c1"] = camp.decode(dec_r, camp.mu(enc, x["r_in"], x["e_in"], cond=cond), camp.sr, cond)
+            paths["c1"] = camp.decode(dec_r, camp.mu(enc, x["r_in"], x["e_in"], cond=cond, off=camp.off(x)), camp.sr,
+                                      cond)
         for pname, img in paths.items():
             parts.append(measure_rubin(img, valid, mrows, cfg, pname, ap))
             r2 = x["r_w"] * (x["r_flux"] - img) ** 2
@@ -277,7 +288,8 @@ def eval_d1(cfg, split, seed, students=True, name="d1", only=None):
             vpaths["k1_vis"] = camp.decode(dec, camp.mu(enc, x["e_in"]), camp.se)
         if "c1" in camp.parts and want("c1"):
             enc, _, dec_e = camp.parts["c1"]
-            vpaths["c1_vis"] = camp.decode(dec_e, camp.mu(enc, x["r_in"], x["e_in"], cond=cond), camp.se)
+            vpaths["c1_vis"] = camp.decode(dec_e, camp.mu(enc, x["r_in"], x["e_in"], cond=cond, off=camp.off(x)),
+                                           camp.se, camp.off(x))
         if vpaths:
             ve = x["e_w"] > 0
             parts.append(vis_measure(x["e_flux"], ve, cfg, "vobs", ap_vis))
@@ -815,13 +827,15 @@ def jacobian_analysis(cfg, camp, x, n):
     w_r = 1.0 / np.asarray(st["rubin"]["sky_sigma"], np.float32)
     w_e = 1.0 / np.asarray(st["euclid"]["sky_sigma"], np.float32)
     cond = x.get("r_psf")
-    mu = camp.mu(enc, x["r_in"][:n], x["e_in"][:n], cond=None if cond is None else cond[:n])
-    fe = lambda z: (dec_e(z[None])[0] * camp.se * w_e).reshape(-1)  # noqa: E731
+    off = camp.off(x, n)
+    mu = camp.mu(enc, x["r_in"][:n], x["e_in"][:n], cond=None if cond is None else cond[:n], off=off)
     ratios, effects = [], []
     bands = list(cfg["rubin"]["bands"])
     for i in range(len(mu)):
         ci = None if cond is None else jax.numpy.asarray(cond[i:i + 1])
+        oi = None if off is None else jax.numpy.asarray(off[i:i + 1])
         fr = lambda z, ci=ci: (dec_r(z[None], cond=ci)[0] * camp.sr * w_r).reshape(-1)  # noqa: E731
+        fe = lambda z, oi=oi: (dec_e(z[None], cond=oi)[0] * camp.se * w_e).reshape(-1)  # noqa: E731
         z = jax.numpy.asarray(mu[i])
         Jr = np.asarray(jax.jacfwd(fr)(z))
         Je = np.asarray(jax.jacfwd(fe)(z))

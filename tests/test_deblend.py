@@ -51,6 +51,12 @@ def cfg(tmp_path_factory):
         # The 18 Rubin PSF scalars of the catalogue (deblend.psf_condition).
         common.update({f"psf_sigma_{b}": rng.uniform(0.25, 0.45, n), f"psf_e1_{b}": rng.normal(0.01, 0.03, n),
                        f"psf_e2_{b}": rng.normal(-0.01, 0.03, n)})
+    # Alignment columns of D1 / D2 (frame offset, 2026-11-30); their own generator, so that the draws above are as
+    # before.
+    ra = np.random.default_rng(7)
+    common.update(astrometric_west_arcsec=ra.normal(0, 0.1, n), astrometric_north_arcsec=ra.normal(0, 0.1, n),
+                  rubin_subpixel_dx=ra.uniform(-0.5, 0.5, n), rubin_subpixel_dy=ra.uniform(-0.5, 0.5, n),
+                  euclid_subpixel_dx=np.full(n, -0.5), euclid_subpixel_dy=np.full(n, -0.5))
     _write_store(root / "datasets" / "d1", pd.DataFrame(dict(common, object_id=np.arange(n))), d1)
     # D2: groups of two Euclid targets sharing a Rubin owner; the second one is further from the Rubin centre.
     blend = rf + np.roll(rf, 3, axis=2)
@@ -1969,3 +1975,119 @@ def test_posterior_refine_study_on_the_tiny_k1_and_c1(cfg, tmp_path):
     a = p["states"]["amortised"]["all"]
     assert {"rubin_median", "vis_median", "kl_median", "vis_centroid_arcsec"} <= set(a)
     assert "rubin_median" not in p["states"]["k1"]["all"] and "d_rubin_median" in p["states"]["vis_only"]["all"]
+
+
+def test_frame_offset_follows_the_d4_transforms_of_both_stamps():
+    # data.offset_features (2026-11-30): a source at (a, b) Rubin pixels and (c, e) VIS pixels from the stamp
+    # centres has the frame offset (VIS centre - Rubin centre, VIS pixels) (2a - c, 2b - e); after the same rotation /
+    # flip of both stamps (ml/data.py aug_images, odd sizes 59 and 119) the offset measured on the images equals the
+    # transformed one, for the 8 elements of D4.
+    from dp2_cutouts.deblend.data import offset_features
+    from dp2_cutouts.ml.data import aug_images, aug_shift
+
+    def where(img):
+        r, c = np.unravel_index(np.argmax(img[..., 0]), img.shape[:2])
+        n = img.shape[0]
+        return c - (n - 1) / 2, r - (n - 1) / 2          # (x column, y row) from the centre
+
+    a, b, c, e = 3, -2, 5, -7
+    r_img, v_img = np.zeros((59, 59, 1)), np.zeros((119, 119, 1))
+    r_img[29 + b, 29 + a, 0] = 1.0
+    v_img[59 + e, 59 + c, 0] = 1.0
+    off = np.array([[2 * a - c, 2 * b - e]], np.float32)
+    for k in range(4):
+        for fl in (False, True):
+            ra, rb = where(aug_images(r_img, k, fl))
+            va, vb = where(aug_images(v_img, k, fl))
+            got = offset_features(off, [k], [fl])[0]
+            np.testing.assert_allclose(got, [2 * ra - va, 2 * rb - vb])
+            np.testing.assert_allclose(got, aug_shift(*off[0], k, fl))
+
+
+def test_frame_offset_formulas_of_d1_and_d2():
+    # data.frame_offset_raw: D1 from the astrometric offset and both sub-pixel positions, D2 from the sub-pixel
+    # position of the Euclid target in the Rubin frame minus the integer move to the Rubin object (rc_offset), the same
+    # geometry (a D2 example without rc_offset and without astrometric offset is a D1 one); VIS pixels; clipped.
+    from dp2_cutouts.deblend.data import OFFSET_CLIP_PX, frame_offset_raw
+    cfg = dict(euclid=dict(pixel_scale=0.1))
+    d1 = pd.DataFrame(dict(astrometric_west_arcsec=[0.03, 0.0, 4.0], astrometric_north_arcsec=[-0.02, 0.0, 0.0],
+                           rubin_subpixel_dx=[0.2, 0.3, 0.0], rubin_subpixel_dy=[-0.4, 0.1, 0.0],
+                           euclid_subpixel_dx=[-0.5] * 3, euclid_subpixel_dy=[-0.5] * 3))
+    o1 = frame_offset_raw(d1, cfg, "d1")
+    np.testing.assert_allclose(o1[0], [(0.03 + 0.04 + 0.05) / 0.1, (-0.02 - 0.08 + 0.05) / 0.1], atol=1e-5)
+    assert o1[2, 0] == OFFSET_CLIP_PX
+    d2 = pd.DataFrame(dict(rubin_subpixel_dx=[0.3, 0.3], rubin_subpixel_dy=[0.1, 0.1], rc_offset_x_px=[0, 2],
+                           rc_offset_y_px=[0, -1], euclid_subpixel_dx=[-0.5] * 2, euclid_subpixel_dy=[-0.5] * 2))
+    o2 = frame_offset_raw(d2, cfg, "d2")
+    np.testing.assert_allclose(o2[0], o1[1], atol=1e-5)
+    np.testing.assert_allclose(o2[1], [(0.2 * (0.3 - 2) + 0.05) / 0.1, (0.2 * (0.1 + 1) + 0.05) / 0.1], atol=1e-5)
+    np.testing.assert_allclose(frame_offset_raw(d2, cfg, "d2", centering="euclid")[1], o2[0], atol=1e-5)
+
+
+def test_c1_frame_offset_warm_start_keeps_the_predictions_and_reloads(cfg, tmp_path):
+    # deblend.c1.frame_offset + init_from (2026-11-30): from a finished C1 without offsets, the new kernel rows of the
+    # fusion and of the VIS decoder start at zero: posteriors and both reconstructions exactly the source's
+    # (warm_start_check, start_val.json = the source's validation); the run trains, reloads (load_c1) and feeds the
+    # evaluations (Campaign, posterior_refine.Teacher); C2 refuses such a C1; the students never read e_off.
+    import inspect
+
+    from dp2_cutouts.deblend import evaluate, models, train
+    from dp2_cutouts.mlconfig import MLConfig
+    src = train.run_dir(cfg, "c1")
+    if not (src / "DONE").exists():
+        train.train(cfg, "c1", max_steps=2)
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["c1"] = dict(raw["deblend"].get("c1") or {}, frame_offset=True, init_from=src.name,
+                                keep_start_if_best=True, kl_warmup_frac=0.0)
+    raw["deblend"]["runs"]["c1"] = src.name + "_off"
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    s = train.settings(cfg2, "c1")
+    s["warm_start_check"] = {}
+    model, loaders, _, _ = train.build(cfg2, "c1", s, 3, {})
+    x, _ = loaders[1][0]
+    assert "e_off" in x and x["e_off"].shape == (len(x["e_in"]), 2) and np.abs(x["e_off"]).max() > 0
+    d = int(cfg["deblend"]["latent_dim"])
+    s_src = json.loads((src / "run.json").read_text())["settings"]
+    ref = train.load_joint_encoder(cfg, src, d, s_src)(x["r_in"], x["e_in"], cond=x["r_psf"])
+    got = model.encoder(x["r_in"], x["e_in"], cond=x["r_psf"], off=x["e_off"])
+    for a, b in zip(got, ref):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6, atol=1e-6)
+    dec_src = train.load_decoder(src / "dec_e_best.weights.h5", int(cfg["euclid"]["stamp_px"]), 1, d)
+    np.testing.assert_allclose(np.asarray(model.dec_e(ref[0], cond=x["e_off"])), np.asarray(dec_src(ref[0])),
+                               rtol=1e-5, atol=1e-6)
+    rd = train.train(cfg2, "c1", max_steps=3)
+    run = json.loads((rd / "run.json").read_text())
+    chk = run["settings"]["warm_start_check"]
+    assert chk["frame_offset_widened"] and chk["max_abs_mu"] < 1e-5 and chk["max_abs_recon_rel"] < 1e-5
+    assert np.isfinite(json.loads((rd / "start_val.json").read_text())["total_loss"])
+    enc, dec_r, dec_e, fo = train.load_c1(cfg2, rd, d)
+    assert fo and enc(x["r_in"], x["e_in"], cond=x["r_psf"], off=x["e_off"])[0].shape == (len(x["e_in"]), d)
+    camp = evaluate.Campaign(cfg2, students=False)
+    assert camp.c1_off and camp.off(x) is x["e_off"]
+    with pytest.raises(RuntimeError, match="frame_offset"):
+        train.no_offset_yet("c2", run["settings"])
+    for cls in (models.RunAModel, models.RunBModel, models.C2Model, models.C3Model):
+        assert "e_off" not in inspect.getsource(cls)
+    # scripts/inspect/c1_offset_compare.py: both C1 runs and K1 on the same val galaxies
+    import importlib.util
+    import sys
+    from pathlib import Path
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    names = ("flat8_limits", "posterior_refine", "c1_offset_compare")
+    try:
+        mods = {}
+        for name in names:
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        res = mods["c1_offset_compare"].run(cfg2, base=src.name, new=rd.name, n=8, chunk=4, out=tmp_path / "cmp",
+                                             n_boot=10)
+    finally:
+        sys.path.remove(str(d_))
+        for name in names:
+            sys.modules.pop(name, None)
+    assert res["n"] == 8 and (tmp_path / "cmp" / "compare.json").exists()
+    b0 = next(v for v in res["bins"].values() if v["n"])
+    assert {src.name, rd.name, "k1"} <= set(b0) and "vis_centroid_arcsec" in b0[rd.name]

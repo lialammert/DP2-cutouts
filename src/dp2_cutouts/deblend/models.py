@@ -527,20 +527,26 @@ class JointEncoder(keras.Model):
         self.res = LatentResBlock(int(res_hidden), name="res") if res_hidden else None
         self.head = DiagGaussianHead(d, name="head")
 
-    def call(self, r_in, e_in, cond=None, training=False):
-        h = ops.concatenate([self.r_embed(r_in, cond=cond, training=training),
-                             self.e_embed(e_in, training=training)], -1)
-        h = ops.silu(self.fusion(h))
+    def call(self, r_in, e_in, cond=None, training=False, off=None):
+        # off (B, 2): the Rubin / VIS frame offset (data.frame_offset_raw), appended to the fusion input when given
+        # (C1 with deblend.c1.frame_offset)
+        parts = [self.r_embed(r_in, cond=cond, training=training), self.e_embed(e_in, training=training)]
+        if off is not None:
+            parts.append(ops.cast(off, parts[0].dtype))
+        h = ops.silu(self.fusion(ops.concatenate(parts, -1)))
         return self.head(h if self.res is None else self.res(h))
 
 
 class JointVAE(Tracked):
+    # frame_offset (2026-11-30, deblend.c1.frame_offset): the two scalars of the Rubin / VIS frame offset (x["e_off"])
+    # enter the fusion and condition the VIS decoder; the Rubin decoder, latent, backbones, losses and beta unchanged.
     def __init__(self, n_r, bands_r, n_e, scale_r, scale_e, d=32, embed=128, fusion=(256,), beta=1.0,
-                 weight_r=1.0, weight_e=1.0, seed=0, res_hidden=0, arch="conv", **kw):
+                 weight_r=1.0, weight_e=1.0, seed=0, res_hidden=0, arch="conv", frame_offset=False, **kw):
         super().__init__(**kw)
         self.encoder = JointEncoder(d, embed, fusion, res_hidden, arch, name="encoder")
         self.dec_r = ConvDecoder(n_r, bands_r, name="dec_r")
         self.dec_e = ConvDecoder(n_e, 1, name="dec_e")
+        self.frame_offset = bool(frame_offset)
         self.scale_r, self.scale_e = _t(scale_r), _t(scale_e)
         self.beta, self.w_r, self.w_e = float(beta), float(weight_r), float(weight_e)
         self.kl_warmup = 0
@@ -549,11 +555,17 @@ class JointVAE(Tracked):
 
     def call(self, x, training=False):
         c = x.get("r_psf")
-        mu, lv = self.encoder(x["r_in"], x["e_in"], cond=c, training=training)
+        off = None
+        if self.frame_offset:
+            if "e_off" not in x:
+                raise ValueError("C1 with frame_offset: the batch has no e_off (D1 metadata without the offset "
+                                 "columns?)")
+            off = x["e_off"]
+        mu, lv = self.encoder(x["r_in"], x["e_in"], cond=c, training=training, off=off)
         eps = x.get("eps_z")
         z = draw_diag(mu, lv, eps, self.seed_gen, training) if (training or eps is not None) else mu
         return dict(mu=mu, log_var=lv, mean_r=self.dec_r(z, cond=c) * self.scale_r,
-                    mean_e=self.dec_e(z) * self.scale_e)
+                    mean_e=self.dec_e(z, cond=off) * self.scale_e)
 
     def loss_terms(self, x, out, training=False):
         nr = ops.mean(gaussian_nll(x["r_flux"], out["mean_r"], x["r_w"]))

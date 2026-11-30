@@ -189,10 +189,23 @@ def load_rubin_encoder(cfg, d_run, d):
                  **({} if ivar_scale_of(d_run) is None else dict(w=ops.ones((1, n_r, n_r, b_r)))))
 
 
-def load_decoder(path, n, channels, d, cfg=None):
-    # cfg given: a Rubin decoder (conditioned on the Rubin PSF when deblend.psf_condition); None: no conditioning.
+def load_decoder(path, n, channels, d, cfg=None, cond_dim=None):
+    # cfg given: a Rubin decoder (conditioned on the Rubin PSF when deblend.psf_condition); cond_dim: a decoder
+    # conditioned on that many scalars (C1's VIS decoder with frame_offset: 2); neither: no conditioning.
     dec = ConvDecoder(n, channels, name="decoder")
-    return _load(dec, path, (1, d), cond=_c0(cfg) if cfg is not None else None)
+    cond = _c0(cfg) if cfg is not None else (ops.zeros((1, int(cond_dim))) if cond_dim else None)
+    return _load(dec, path, (1, d), cond=cond)
+
+
+def c1_frame_offset(s):
+    # whether a C1 run (its run.json settings) was trained with the Rubin / VIS frame offset (2026-11-30)
+    return bool((s.get("model") or {}).get("frame_offset", False))
+
+
+def no_offset_yet(stage, s_c1):
+    if c1_frame_offset(s_c1):
+        raise RuntimeError(f"{stage}: C1 was trained with frame_offset, which {stage} does not handle yet (the D2 "
+                           "offset, data.frame_offset_raw(..., 'd2'), is not wired into the C2 / C3 teachers)")
 
 
 def load_joint_encoder(cfg, d_c1, d, s):
@@ -200,10 +213,22 @@ def load_joint_encoder(cfg, d_c1, d, s):
     enc = JointEncoder(d, s["model"].get("embed", 128), tuple(s["model"].get("fusion", [256])),
                        int(s["model"].get("latent_res_hidden") or 0), str(s["model"].get("encoder") or "conv"),
                        name="encoder")
-    enc(ops.zeros((1, n_r, n_r, b_r)), ops.zeros((1, n_e, n_e, 2)), cond=_c0(cfg))
+    enc(ops.zeros((1, n_r, n_r, b_r)), ops.zeros((1, n_e, n_e, 2)), cond=_c0(cfg),
+        off=ops.zeros((1, 2)) if c1_frame_offset(s) else None)
     enc.load_weights(str(d_c1 / "encoder_best.weights.h5"))
     enc.trainable = False
     return enc
+
+
+def load_c1(cfg, d_c1, d):
+    # A finished C1: (joint encoder, Rubin decoder, VIS decoder, frame_offset); with frame_offset the encoder takes
+    # off= and the VIS decoder cond= the batch's e_off.
+    s = json.loads((Path(d_c1) / "run.json").read_text())["settings"]
+    n_r, b_r, n_e = sizes(cfg)
+    fo = c1_frame_offset(s)
+    return (load_joint_encoder(cfg, d_c1, d, s),
+            load_decoder(Path(d_c1) / "dec_r_best.weights.h5", n_r, b_r, d, cfg),
+            load_decoder(Path(d_c1) / "dec_e_best.weights.h5", n_e, 1, d, cond_dim=2 if fo else None), fo)
 
 
 def load_c2_branches(cfg, d_c2, d, s_c2):
@@ -272,6 +297,26 @@ def expand_input_channels(src_w, dst_w):
     return out
 
 
+def expand_dense_inputs(src_w, dst_w, extra):
+    # Weights of a dense stack copied into the same stack whose first layer takes `extra` more inputs, appended last
+    # (C1 frame_offset, 2026-11-30: the two offsets after the embeddings in the fusion, after z in the VIS decoder):
+    # the new kernel rows start at zero, so that the function is unchanged at the start.
+    out, padded = [], 0
+    for a, b in zip(src_w, dst_w):
+        if a.shape == b.shape:
+            out.append(a)
+        elif a.ndim == 2 and b.ndim == 2 and a.shape[1] == b.shape[1] and b.shape[0] == a.shape[0] + int(extra):
+            z = np.zeros(b.shape, a.dtype)
+            z[:a.shape[0]] = a
+            out.append(z)
+            padded += 1
+        else:
+            raise ValueError(f"dense weights of shapes {a.shape} and {b.shape} cannot be matched")
+    if padded != 1:
+        raise ValueError(f"expected one widened input kernel, found {padded}")
+    return out
+
+
 def warm_start(cfg, stage, model, src, freeze_decoders, x0=None, check=None):
     # Copies every weight of the finished VAE run `src` (same stage) into the built `model`: the encoder's parts by
     # name (its new LatentResBlock, absent from the source, keeps its zero start), the decoders whole. A linear source
@@ -280,12 +325,19 @@ def warm_start(cfg, stage, model, src, freeze_decoders, x0=None, check=None):
     # posteriors and reconstructions of the source and of the warm-started model on x0, their largest differences
     # written into check (the run stops if the posteriors differ by more than 1e-4).
     d = int(model.encoder.head.d)
+    # C1 with frame_offset from a C1 without it (2026-11-30): the two offset inputs of the fusion and of the VIS
+    # decoder are new kernel rows at zero (expand_dense_inputs), every other weight copied.
+    widen = stage == "c1" and getattr(model, "frame_offset", False) and \
+        not c1_frame_offset(json.loads((src / "run.json").read_text())["settings"])
     if stage == "c1":
-        enc = load_joint_encoder(cfg, src, d, json.loads((src / "run.json").read_text())["settings"])
+        s_src = json.loads((src / "run.json").read_text())["settings"]
+        enc = load_joint_encoder(cfg, src, d, s_src)
         parts = ("r_embed", "e_embed", "fusion", "res", "head")
         decs = dict(dec_r=(model.dec_r, "dec_r", cfg), dec_e=(model.dec_e, "dec_e", None))
         n_r, b_r, n_e = sizes(cfg)
         shapes = dict(dec_r=(n_r, b_r), dec_e=(n_e, 1))
+        if c1_frame_offset(s_src) != bool(getattr(model, "frame_offset", False)) and not widen:
+            raise RuntimeError(f"deblend c1: init_from {src} was trained with frame_offset; the new run must be too")
     else:
         enc = (load_rubin_encoder if stage == "rubin_vae" else load_k1_encoder)(cfg, src, d)
         parts = ("embed", "res", "head")
@@ -302,16 +354,48 @@ def warm_start(cfg, stage, model, src, freeze_decoders, x0=None, check=None):
                     getattr(enc, "ivar_scale", None) is None:
                 b.set_weights(expand_input_channels(a.get_weights(), b.get_weights()))
                 copied.append("embed (inverse-variance input channels at zero, same function)")
+            elif p == "fusion" and widen:
+                b.set_weights(expand_dense_inputs(a.get_weights(), b.get_weights(), 2))
+                copied.append("fusion (frame-offset inputs at zero, same function)")
             else:
                 b.set_weights(a.get_weights())
                 copied.append(p)
     out = {}
+    src_decs = {}
     for k, (dec, f, c) in decs.items():
-        src_dec = load_decoder(src / f"{f}_best.weights.h5", *shapes[k], d, c)
-        dec.set_weights(src_dec.get_weights())
+        cd = 2 if (k == "dec_e" and stage == "c1" and not widen and getattr(model, "frame_offset", False)) else None
+        src_dec = load_decoder(src / f"{f}_best.weights.h5", *shapes[k], d, c, cond_dim=cd)
+        if k == "dec_e" and widen:
+            dec.set_weights(expand_dense_inputs(src_dec.get_weights(), dec.get_weights(), 2))
+        else:
+            dec.set_weights(src_dec.get_weights())
+        src_decs[k] = src_dec
         if freeze_decoders:
             dec.trainable = False
         out[k] = dec
+    if x0 is not None and check is not None and stage == "c1":
+        # The warm-started C1 against its source on x0: posteriors, both reconstructions (exact conservation of the
+        # source's predictions, frame offsets included).
+        c = x0.get("r_psf")
+        off = x0.get("e_off") if getattr(model, "frame_offset", False) else None
+        if getattr(model, "frame_offset", False) and off is None:
+            raise RuntimeError("deblend c1: frame_offset but the batch has no e_off")
+        mu_a, lv_a = (_n(v) for v in enc(x0["r_in"], x0["e_in"], cond=c, off=None if widen else off))
+        mu_b, lv_b = (_n(v) for v in model.encoder(x0["r_in"], x0["e_in"], cond=c, off=off))
+        ra, rb = _n(src_decs["dec_r"](mu_a, cond=c)), _n(model.dec_r(mu_b, cond=c))
+        ea, eb = _n(src_decs["dec_e"](mu_a, cond=None if widen else off)), _n(model.dec_e(mu_b, cond=off))
+        check.update(n=int(len(mu_a)), frame_offset_widened=bool(widen),
+                     max_abs_mu=float(np.max(np.abs(mu_a - mu_b))),
+                     max_abs_log_var=float(np.max(np.abs(lv_a - lv_b))),
+                     max_abs_recon_r=float(np.max(np.abs(ra - rb))), max_abs_recon_e=float(np.max(np.abs(ea - eb))),
+                     max_abs_recon_rel=float(max(np.max(np.abs(ra - rb)) / max(np.max(np.abs(ra)), 1e-30),
+                                                 np.max(np.abs(ea - eb)) / max(np.max(np.abs(ea)), 1e-30))))
+        print(f"deblend c1: warm-start check on {len(mu_a)} validation examples (frame offsets "
+              f"{'new, at zero' if widen else 'as the source'}): max |d mu| {check['max_abs_mu']:.2e}, max |d log var| "
+              f"{check['max_abs_log_var']:.2e}, max |d Rubin| {check['max_abs_recon_r']:.2e}, max |d VIS| "
+              f"{check['max_abs_recon_e']:.2e} ({check['max_abs_recon_rel']:.2e} of the largest value)", flush=True)
+        if max(check["max_abs_mu"], check["max_abs_log_var"]) > 1e-4 or check["max_abs_recon_rel"] > 1e-5:
+            raise RuntimeError(f"deblend c1: the warm-started model differs from {src}: {check}")
     print(f"deblend {stage}: warm start from {src} (encoder parts {copied}, decoders {sorted(out)}"
           + (", frozen" if freeze_decoders else "") + ")", flush=True)
     if x0 is not None and check is not None and stage in ("rubin_vae", "k1"):
@@ -562,11 +646,13 @@ def build(cfg, stage, s, seed, deps):
     elif stage == "c1":
         model = JointVAE(n_r, b_r, n_e, sr, se, d, int(m.get("embed", 128)), tuple(m.get("fusion", [256])),
                          float(m.get("beta", 1.0)), float(m.get("weight_r", 1.0)), float(m.get("weight_e", 1.0)),
-                         seed, int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"), name="c1")
+                         seed, int(m.get("latent_res_hidden") or 0), str(m.get("encoder") or "conv"),
+                         frame_offset=bool(m.get("frame_offset", False)), name="c1")
         subs = dict(encoder=model.encoder, dec_r=model.dec_r, dec_e=model.dec_e)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage == "c2":
         s_c1 = json.loads((deps["c1"] / "run.json").read_text())["settings"]
+        no_offset_yet(stage, s_c1)
         inherit_encoder(stage, m, s_c1, "c1")
         if int(m.get("embed", 128)) != int(s_c1["model"].get("embed", 128)):
             raise RuntimeError("deblend.c2.embed must be C1's (its embedders are copied in)")
@@ -588,6 +674,7 @@ def build(cfg, stage, s, seed, deps):
     elif stage == "c3":
         s_c1 = json.loads((deps["c1"] / "run.json").read_text())["settings"]
         s_c2 = json.loads((deps["c2"] / "run.json").read_text())["settings"]
+        no_offset_yet(stage, s_c1)
         inherit_encoder(stage, m, s_c2, "c2")
         if m.get("init_context_from_c2", True) and m["encoder"] == "flat8" and \
                 int(m.get("context", 128)) != int(s_c2["model"].get("embed", 128)):
