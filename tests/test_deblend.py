@@ -2108,3 +2108,42 @@ def test_c1_frame_offset_warm_start_keeps_the_predictions_and_reloads(cfg, tmp_p
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert (tmp_path / "fig" / "compare_vis_e1.png").exists() and (tmp_path / "fig" / "compare_rubin_e2.pdf").exists()
+
+
+def test_previews_from_the_best_checkpoint_of_a_run_still_training(cfg, tmp_path):
+    # evaluate.Campaign(allow_unfinished=...) and deblend_gallery.py --allow-unfinished (2026-11-30): a K2 without DONE
+    # (copy of a finished one) is left out by default and taken from its best checkpoint when allowed.
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import evaluate, train
+    from dp2_cutouts.mlconfig import MLConfig
+    for st in ("k1", "k2"):
+        if not (train.run_dir(cfg, st) / "DONE").exists():
+            train.train(cfg, st, max_steps=2)
+    src = train.run_dir(cfg, "k2")
+    dst = src.parent / (src.name + "_running")
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(src, dst)
+    (dst / "DONE").unlink()
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["k2"] = dst.name
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    camp = evaluate.Campaign(cfg2, students=False)
+    assert "k2" in camp.missing and "k2" not in camp.parts
+    camp = evaluate.Campaign(cfg2, students=False, allow_unfinished=("k2",))
+    assert camp.unfinished == ["k2"] and "k2" in camp.parts
+    cfg2.path.parent.mkdir(parents=True, exist_ok=True)
+    p = tmp_path / "cfg.yaml"
+    import yaml
+    p.write_text(yaml.safe_dump(raw))
+    script = Path(__file__).parents[1] / "scripts" / "inspect" / "deblend_gallery.py"
+    env = dict(os.environ, KERAS_BACKEND="jax", PYTHONPATH=str(Path(__file__).parents[1] / "src"))
+    r = subprocess.run([sys.executable, str(script), str(p), str(tmp_path / "g.pdf"), "--n", "2", "--k", "2",
+                        "--allow-unfinished", "k2"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "still training: ['k2']" in r.stdout and (tmp_path / "g.pdf").exists()

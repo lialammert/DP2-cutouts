@@ -135,8 +135,11 @@ def summary_stats(d):
 # ----------------------------------------------------------------------------- loading the trained runs
 class Campaign:
     # Everything trained, loaded once; missing stages are skipped (listed in .missing).
-    def __init__(self, cfg, seed=None, students=True):
+    # allow_unfinished (2026-11-30, previews only, never the evaluations): stages taken from the best checkpoint of a
+    # run still training (no DONE yet), listed in .unfinished.
+    def __init__(self, cfg, seed=None, students=True, allow_unfinished=()):
         self.cfg, self.seed = cfg, seed
+        self.unfinished = []
         self.d = int(cfg["deblend"]["latent_dim"])
         self.n_r, self.b_r, self.n_e = train.sizes(cfg)
         st = data.load_norm_stats(cfg)
@@ -149,6 +152,10 @@ class Campaign:
             if not (rd / "DONE").exists():
                 rd = train.run_dir(cfg, stage)
             ok = (rd / "DONE").exists()
+            if not ok and stage in allow_unfinished and (rd / "run.json").exists() and \
+                    any(rd.glob("*_best.weights.h5")):
+                self.unfinished.append(stage)
+                return rd
             if not ok:
                 self.missing.append(stage)
             return rd if ok else None

@@ -15,6 +15,11 @@
 # within this many arcsec) or --min-sb (Rubin blendedness); without them, random among all.
 # Usage: python scripts/inspect/deblend_gallery.py <ML config> <out.pdf> [--suffix _pilot] [--n 12] [--k 10]
 #            [--split val] [--seed 0] [--min-snr-vis 50] [--max-sep 1.5] [--min-sb 0.3]
+# Preview during a training (2026-11-30): --allow-unfinished k2 B uses the best checkpoint of runs not finished yet;
+# --wandb also logs every page as an image to the W&B run "deblend_preview" (images/target_<j>, the same targets every
+# time: fixed seed), at the step --step (default: the number of epochs K2 has finished, history.csv), so that
+# re-running it after each K2 epoch shows the deblends of A and B through the K2 decoder as it trains (DP2_WANDB=1
+# and DP2_WANDB_IMAGES=1, offline like the trainings).
 
 import argparse
 import os
@@ -50,6 +55,32 @@ def pick_rows(ds, args):
     return np.sort(np.random.default_rng(args.seed).choice(rows, min(args.n, len(rows)), replace=False))
 
 
+def wandb_run(cfg, train, args):
+    # The W&B run of the previews (one id kept in <deblend>/diagnostics/deblend_preview_wandb_id) and its step.
+    import uuid
+
+    from dp2_cutouts.deblend import data, tracking
+    if not tracking.images_enabled():
+        raise SystemExit("--wandb needs DP2_WANDB=1 and DP2_WANDB_IMAGES=1")
+    wandb = tracking._import_wandb()
+    os.environ.setdefault("WANDB_MODE", "offline")
+    step = args.step
+    if step is None:
+        h = train.run_dir(cfg, "k2") / "history.csv"
+        step = max(len(h.read_text().splitlines()) - 1, 0) if h.exists() else 0
+    idf = data.deblend_dir(cfg) / "diagnostics" / "deblend_preview_wandb_id"
+    idf.parent.mkdir(parents=True, exist_ok=True)
+    rid = idf.read_text().strip() if idf.exists() else ""
+    if not rid:
+        rid = uuid.uuid4().hex[:8]
+        idf.write_text(rid + "\n")
+    run = wandb.init(project=os.environ.get("WANDB_PROJECT", "dp2-deblend"), entity=os.environ.get("WANDB_ENTITY") or None,
+                     name="deblend_preview", id=rid, resume="allow", dir=os.environ.get("WANDB_DIR") or None,
+                     config=dict(n=args.n, k=args.k, split=args.split, seed=args.seed,
+                                 allow_unfinished=list(args.allow_unfinished)))
+    return wandb, run, int(step)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
@@ -62,6 +93,9 @@ def main():
     ap.add_argument("--min-snr-vis", type=float)
     ap.add_argument("--max-sep", type=float)
     ap.add_argument("--min-sb", type=float)
+    ap.add_argument("--allow-unfinished", nargs="*", default=[])
+    ap.add_argument("--wandb", action="store_true")
+    ap.add_argument("--step", type=int)
     args = ap.parse_args()
     sets = [f"deblend.run_suffix={args.suffix}"] if args.suffix else []
     cfg = MLConfig.load(args.config, sets)
@@ -75,9 +109,13 @@ def main():
 
     from dp2_cutouts.deblend import data, train
     from dp2_cutouts.deblend.evaluate import Campaign
-    camp = Campaign(cfg)
+    camp = Campaign(cfg, allow_unfinished=tuple(args.allow_unfinished))
     if camp.missing:
         print(f"stages not trained (left out): {camp.missing}")
+    if camp.unfinished:
+        print(f"stages from the best checkpoint of a run still training: {camp.unfinished}")
+    wb = wandb_run(cfg, train, args) if args.wandb else None
+    logged = {}
     rows = pick_rows(data.D2Batches(cfg, args.split, 1, False), args)
     ds = data.D2Batches(cfg, args.split, len(rows), False, indices=rows)
     x, _ = ds[0]
@@ -168,7 +206,15 @@ def main():
             fig.suptitle(txt, fontsize=8)
             fig.tight_layout()
             pdf.savefig(fig, dpi=110)
+            if wb is not None:
+                fig.canvas.draw()
+                img = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
+                logged[f"images/target_{j}"] = wb[0].Image(img, caption=txt)
             plt.close(fig)
+    if wb is not None and logged:
+        wb[1].log(dict(logged, k2_epochs=wb[2]), step=wb[2])
+        wb[1].finish()
+        print(f"[wandb] {len(logged)} pages logged to deblend_preview at step {wb[2]}")
     print(f"-> {args.out} ({len(rows)} targets, runs {sorted(means)}, steps {sorted(rubin) + sorted(vis)})")
 
 
