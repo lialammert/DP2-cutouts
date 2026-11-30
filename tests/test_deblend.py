@@ -2212,6 +2212,11 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
                          big=tmp_path, poc=tmp_path, cache_split="val", skip=("1", "2", "4"))
         assert "test2" not in sd3 and "test1" not in sd3 and sd3["test3_counts"]["val"] > 0
         assert "n_e1" in sd3["test3"]["A"]["b2_pre"] and "e1_hi_ci68" in sd3["test3"]["A"]["dense_post"]
+        ms = sd3["test3"]["A"]["multiscale"]
+        assert set(ms) == {"e1", "e2", "teacher_mu"} and "multi_minus_dilated" in ms["e1"]["snr50"]
+        sdg = sd_mod.run_from_grams(tmp_path / "sd3" / "probe_grams.npz", n_boot=5)
+        assert sdg["test3"]["A"]["multiscale"]["teacher_mu"]["all"]["multi"]["R2"] == \
+            pytest.approx(ms["teacher_mu"]["all"]["multi"]["R2"], nan_ok=True)
         spec = importlib.util.spec_from_file_location("audit_frugal", d_ / "audit_frugal.py")
         af_mod = importlib.util.module_from_spec(spec)
         sys.modules["audit_frugal"] = af_mod

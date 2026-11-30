@@ -359,18 +359,126 @@ def kr_probe(K, P, Y, tr, va, lams=(1e-3, 1e-2, 1e-1, 1, 10, 100, 1e3), folds=5,
     return np.stack([preds[best[j]][:, j] for j in range(Y.shape[1])], 1), [lams[b] for b in best]
 
 
-def probes(acts, c, eu, tr, va, dec, n_boot, rng):
-    # targets: Euclid central e1, e2 (REGAUSS), size, centroid x, y; the teacher mean latent (32 dims)
+MS_LAYERS = ("b2_pre", "dilated")            # 15 x 15 x 128 before the last stride, 8 x 8 x 128 after the dilation
+
+
+def _m3(y, p):
+    # R^2, rho^2, RMSE of the predictions p of y (finite pairs)
+    y, p = np.asarray(y, float), np.asarray(p, float)
+    ok = np.isfinite(y) & np.isfinite(p)
+    if ok.sum() < 6:
+        return np.full(3, np.nan)
+    y, p = y[ok], p[ok]
+    ss = np.sum((y - y.mean()) ** 2)
+    rho2 = np.corrcoef(y, p)[0, 1] ** 2 if np.std(p) > 0 else np.nan
+    return np.array([1 - np.sum((y - p) ** 2) / ss if ss > 0 else np.nan, rho2, np.sqrt(np.mean((y - p) ** 2))])
+
+
+def _m3_lat(Y, Pm):
+    # the same, averaged over the latent dimensions
+    return np.nanmean(np.stack([_m3(Y[:, j], Pm[:, j]) for j in range(Y.shape[1])]), 0)
+
+
+def _paired(fn, y, pa, pb, rng, n_boot):
+    # fn(y, pa) - fn(y, pb) on the same galaxies, 95 % bootstrap over the galaxies
+    n = len(y)
+    pt = fn(y, pa) - fn(y, pb)
+    bs = []
+    for _ in range(int(n_boot)):
+        i = rng.integers(0, n, n)
+        bs.append(fn(y[i], pa[i]) - fn(y[i], pb[i]))
+    lo, hi = np.nanpercentile(np.asarray(bs), [2.5, 97.5], axis=0) if n_boot else (pt * np.nan, pt * np.nan)
+    return {k: dict(value=float(pt[j]), ci=[float(lo[j]), float(hi[j])]) for j, k in enumerate(("R2", "rho2", "rmse"))}
+
+
+def multiscale(Kr, d, tr, va, hi, rng, n_boot):
+    # one dual probe on the two scales (kernels normalised to a unit mean train diagonal, averaged: the same
+    # image / PSF weight as a single-scale probe, one PSF kernel), against each scale alone; same galaxies, same CV
+    # folds and lambda grid. e1, e2 (Euclid VIS REGAUSS) and the teacher mean latent; all val and S/N_i >= 50.
+    def nk(K):
+        return K / max(float(np.mean(np.diag(K)[tr])), 1e-12)
+    kern = {L: nk(Kr[L]) for L in MS_LAYERS}
+    kern["multi"] = 0.5 * (kern[MS_LAYERS[0]] + kern[MS_LAYERS[1]])
+    P = d["psf"]
+    out = {}
+    for t in ("e1", "e2", "teacher_mu"):
+        if t == "teacher_mu":
+            Y, trk, vak, fn = d["mu"], tr, va, _m3_lat
+            preds = {kk: kr_probe(K, P, Y, trk, vak)[0] for kk, K in kern.items()}
+            yv = Y[vak]
+        else:
+            y = d[t]
+            ok = np.isfinite(y)
+            trk, vak, fn = tr[ok[tr]], va[ok[va]], _m3
+            preds = {kk: kr_probe(K, P, np.nan_to_num(y), trk, vak)[0][:, 0] for kk, K in kern.items()}
+            yv = y[vak]
+        o = {}
+        for sname, s in (("all", np.ones(len(vak), bool)), ("snr50", hi[vak])):
+            x = dict(n=int(s.sum()), n_train=int(len(trk)))
+            for kk, p in preds.items():
+                x[kk] = dict(zip(("R2", "rho2", "rmse"), (float(v) for v in fn(yv[s], p[s]))))
+            for L in MS_LAYERS:
+                x[f"multi_minus_{L}"] = _paired(fn, yv[s], preds["multi"][s], preds[L][s], rng, n_boot)
+            o[sname] = x
+        out[t] = o
+    return out
+
+
+def probe_inputs(c, eu, dec):
+    # everything the probes need besides the Gram matrices (saved with them: probes rerun without the GPU)
     n_e = c["e_flux"].shape[1]
-    T = dict(e1=eu["e1_rg"], e2=eu["e2_rg"], size=eu["sigma"], cx=eu["x"] - (n_e - 1) / 2.0,
-             cy=eu["y"] - (n_e - 1) / 2.0)
-    P = c["psf"]
-    hi = c["snr"] >= 50.0                       # shapes measurable in Rubin (the D1 Rubin / VIS ceiling R^2 ~ 0.5-0.8)
-    res = {}
+    d = dict(e1=eu["e1_rg"], e2=eu["e2_rg"], size=eu["sigma"], cx=eu["x"] - (n_e - 1) / 2.0,
+             cy=eu["y"] - (n_e - 1) / 2.0, psf=c["psf"], mu=c["mu"], snr=c["snr"], rows=c["rows"])
+    for r in dec:
+        for q in ("e1_rg", "e2_rg", "sigma", "x", "y"):
+            d[f"s{r}_{q}"] = dec[r][q]
+        d[f"zmean{r}"] = c[f"z{r}"].mean(1)
+    d["n_e"] = np.int64(n_e)
+    return d
+
+
+def probes(acts, c, eu, tr, va, dec, n_boot, rng, save=None):
+    # Gram matrices of every layer (dual formulation), saved with the targets when `save`, then the probes
+    Ks, dims = {}, {}
     for r, A in acts.items():
+        Ks[r] = {}
+        for L in LAYERS:
+            Ks[r][L], dims[f"{r}__{L}"] = gram(A[L], tr)
+            A[L] = None                          # the activations are freed as they go
+    d = probe_inputs(c, eu, dec)
+    if save is not None:
+        np.savez(save, tr=tr, va=va, **{f"K__{r}__{L}": K.astype(np.float32) for r in Ks for L, K in Ks[r].items()},
+                 **{f"dims__{kk}": np.int64(v) for kk, v in dims.items()}, **d)
+        note(f"Gram matrices saved in {save}")
+    return probes_k(Ks, dims, d, tr, va, n_boot, rng)
+
+
+def load_grams(path):
+    z = np.load(path)
+    Ks, dims, d = {}, {}, {}
+    for kk in z.files:
+        if kk.startswith("K__"):
+            _, r, L = kk.split("__")
+            Ks.setdefault(r, {})[L] = z[kk]
+        elif kk.startswith("dims__"):
+            dims[kk[6:]] = int(z[kk])
+        elif kk not in ("tr", "va"):
+            d[kk] = z[kk]
+    return Ks, dims, d, z["tr"], z["va"]
+
+
+def probes_k(Ks, dims, d, tr, va, n_boot, rng):
+    # targets: Euclid central e1, e2 (REGAUSS), size, centroid x, y; the teacher mean latent (32 dims)
+    n_e = int(d["n_e"])
+    T = {t: d[t] for t in ("e1", "e2", "size", "cx", "cy")}
+    P = d["psf"]
+    mu = d["mu"]
+    hi = d["snr"] >= 50.0                       # shapes measurable in Rubin (the D1 Rubin / VIS ceiling R^2 ~ 0.5-0.8)
+    res = {}
+    for r in Ks:
         rr = {}
         for L in LAYERS:
-            K, p = gram(A[L], tr)
+            K, p = Ks[r][L], dims[f"{r}__{L}"]
             o = dict(dims=p)
             for t, y in T.items():
                 ok = np.isfinite(y)
@@ -381,8 +489,8 @@ def probes(acts, c, eu, tr, va, dec, n_boot, rng):
                     o[f"{t}_hi"] = r2(y[vak][hi[vak]], pred[hi[vak], 0])
                     o[f"{t}_hi_ci68"] = r2_ci(y[vak][hi[vak]], pred[hi[vak], 0], rng, n_boot)
                     o[f"n_{t}"] = dict(train=int(len(trk)), val=int(len(vak)), val_snr50=int(hi[vak].sum()))
-            pred, _ = kr_probe(K, P, c["mu"], tr, va)
-            o["teacher_mu"] = float(np.nanmean([r2(c["mu"][va, j], pred[:, j]) for j in range(c["mu"].shape[1])]))
+            pred, _ = kr_probe(K, P, mu, tr, va)
+            o["teacher_mu"] = float(np.nanmean([r2(mu[va, j], pred[:, j]) for j in range(mu.shape[1])]))
             rr[L] = o
             note(f"Test 3: {r} {L} ({p} features): " + ", ".join(f"{t} {o[t]:.2f}" for t in list(T) + ["teacher_mu"]))
         # PSF only, and the full student on the same val galaxies
@@ -395,7 +503,7 @@ def probes(acts, c, eu, tr, va, dec, n_boot, rng):
             if t in ("e1", "e2"):
                 o[f"{t}_hi"] = r2(y[vak][hi[vak]], pred[hi[vak], 0])
         rr["psf_only"] = o
-        s = dec[r]
+        s = {q: d[f"s{r}_{q}"] for q in ("e1_rg", "e2_rg", "sigma", "x", "y")}
         vh = va[hi[va]]
         rr["student"] = dict(e1=r2(T["e1"][va], s["e1_rg"][va]), e2=r2(T["e2"][va], s["e2_rg"][va]),
                              e1_hi=r2(T["e1"][vh], s["e1_rg"][vh]), e2_hi=r2(T["e2"][vh], s["e2_rg"][vh]),
@@ -405,8 +513,11 @@ def probes(acts, c, eu, tr, va, dec, n_boot, rng):
                                        val_snr50=int((np.isfinite(T["e1"][vh]) & np.isfinite(s["e1_rg"][vh])).sum())),
                              size=r2(T["size"][va], s["sigma"][va]), cx=r2(T["cx"][va], s["x"][va] - (n_e - 1) / 2.0),
                              cy=r2(T["cy"][va], s["y"][va] - (n_e - 1) / 2.0),
-                             teacher_mu=float(np.nanmean([r2(c["mu"][va, j], c[f"z{r}"][va].mean(1)[:, j])
-                                                          for j in range(c["mu"].shape[1])])))
+                             teacher_mu=float(np.nanmean([r2(mu[va, j], d[f"zmean{r}"][va, j])
+                                                          for j in range(mu.shape[1])])))
+        if all(L in Ks[r] for L in MS_LAYERS):
+            rr["multiscale"] = multiscale(Ks[r], d, tr, va, hi, rng, n_boot)
+            note(f"Test 3: {r} multiscale probe done")
         res[r] = rr
     return res
 
@@ -631,7 +742,7 @@ def run(cfg, gpu_minutes=18.0, n_probe_train=2000, n_val=500, n2=500, k=32, chun
                                val_with_euclid_shape=int(ok_e[va].sum()))
     note(f"Test 3 sample: {res['test3_counts']}")
     note(f"GPU part done ({(time.time() - T0) / 60:.1f} min); probes on CPU")
-    t3 = probes(acts, c, eu, tr, va, dec, n_boot, rng)
+    t3 = probes(acts, c, eu, tr, va, dec, n_boot, rng, save=outd / "probe_grams.npz")
     res["test3"] = t3
     t4 = None if "4" in skip else test4(cfg, ac.cache_dir(cfg, big or base / "ab_eval_3000"), cache_split)
     res["test4"] = t4
@@ -642,6 +753,31 @@ def run(cfg, gpu_minutes=18.0, n_probe_train=2000, n_val=500, n2=500, k=32, chun
     figures(ac.style(usetex), t1, t3, t4, outd / "figures")
     print_res(res)
     note(f"written to {outd}")
+    return res
+
+
+def counts(d, tr, va):
+    hi = d["snr"] >= 50.0
+    ok_e = np.isfinite(d["e1"])
+    return dict(train=int(len(tr)), val=int(len(va)), train_snr50=int(hi[tr].sum()), val_snr50=int(hi[va].sum()),
+                val_snr50_with_euclid_shape=int((hi & ok_e)[va].sum()), val_with_euclid_shape=int(ok_e[va].sum()))
+
+
+def run_from_grams(path, out=None, n_boot=200, seed=0):
+    # Test 3 again from the saved Gram matrices and targets (no model, no GPU)
+    rng = np.random.default_rng(seed)
+    path = Path(path)
+    Ks, dims, d, tr, va = load_grams(path)
+    note(f"Gram matrices read from {path}")
+    res = dict(from_grams=str(path), test3_counts=counts(d, tr, va))
+    res["test3"] = probes_k(Ks, dims, d, tr, va, n_boot, rng)
+    rows = verdicts(None, None, res["test3"], None)
+    res["hypotheses"] = [dict(hypothesis=a, verdict=b, numbers=c_) for a, b, c_ in rows]
+    res["recommendation"] = recommendation(rows)
+    o = Path(out or path.parent / "student_diagnostics_from_grams.json")
+    o.write_text(json.dumps(res, indent=1, default=float))
+    print_res(res)
+    note(f"written to {o}")
     return res
 
 
@@ -706,6 +842,23 @@ def print_t3(res, f):
                 f(o.get(t), "{:+.2f}") for t in ("e1", "e2", "size", "cx", "cy", "teacher_mu")) + " | " + " ".join(
                 f(o.get(t), "{:+.2f}") + ci(o.get(f"{t}_ci68")) for t in ("e1_hi", "e2_hi"))
                 + (f"  n {o['n_e1']}" if "n_e1" in o and L == "student" else ""))
+        if "multiscale" in p:
+            print_multiscale(m, p["multiscale"])
+
+
+def print_multiscale(m, ms):
+    print(f"  {m}: multiscale probe ({' + '.join(MS_LAYERS)}, normalised kernels, one PSF kernel) vs each scale alone; "
+          f"R2 / rho2 / RMSE, paired multi - single [95 % CI]")
+    for t, o in ms.items():
+        for sname, x in o.items():
+            print(f"    {t:10s} {sname:6s} n {x['n']} (train {x['n_train']}): " + "; ".join(
+                f"{kk} {x[kk]['R2']:+.3f} / {x[kk]['rho2']:.3f} / {x[kk]['rmse']:.3f}"
+                for kk in MS_LAYERS + ("multi",)))
+            for L in MS_LAYERS:
+                dd = x[f"multi_minus_{L}"]
+                print(f"    {'':17s} multi - {L:8s}: " + "; ".join(
+                    f"d{q} {dd[q]['value']:+.3f} [{dd[q]['ci'][0]:+.3f},{dd[q]['ci'][1]:+.3f}]"
+                    for q in ("R2", "rho2", "rmse")))
 
 
 def print_t4(t4):
@@ -731,7 +884,12 @@ def main():
     ap.add_argument("--big")
     ap.add_argument("--usetex", action="store_true")
     ap.add_argument("--skip", nargs="*", default=[], help="tests to skip: 1, 2 and / or 4 (Test 3, the probes, always runs)")
+    ap.add_argument("--from-grams", help="rerun Test 3 from a saved probe_grams.npz (CPU, no model)")
+    ap.add_argument("--n-boot", type=int, default=200)
     a = ap.parse_args()
+    if a.from_grams:
+        run_from_grams(a.from_grams, a.out, a.n_boot)
+        return
     run(MLConfig.load(a.config), a.gpu_minutes, a.n_probe_train, a.n_val, a.n_sub, a.k, a.chunk, 0, a.out, a.big,
         usetex=a.usetex, skip=tuple(a.skip))
 
