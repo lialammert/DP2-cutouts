@@ -2249,6 +2249,18 @@ def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
         assert "A draws (VIS)" in ao["test2"]["table"] and "A" in ao["test2"]["k2_difference_in_differences"]
         assert "centroids_two_draws" in ao["test3"]["A"] and "A" in ao["test4"]["d1"]
         sys.modules.pop("alignment_origin", None)
+        spec = importlib.util.spec_from_file_location("posthoc_mlp", d_ / "posthoc_mlp.py")
+        pm_mod = importlib.util.module_from_spec(spec)
+        sys.modules["posthoc_mlp"] = pm_mod
+        sys.modules["student_diagnostics"] = sd_mod
+        spec.loader.exec_module(pm_mod)
+        pm = pm_mod.run(cfg, grams=tmp_path / "sd3" / "probe_grams.npz", cache=tmp_path, out=tmp_path / "pm",
+                        c_train="val", c_eval="val", n_boot=5)
+        for sname, mk in (("set_G", "A MLP1 (embedding)"), ("set_C", "A MLP2 (draw moments)")):
+            assert mk in pm[sname]["latent_R2"], pm[sname]
+            assert "vis" in pm[sname]["shapes"]["metrics"][mk]
+        assert "A student (mean of draw shapes)" in pm["set_C"]["shapes"]["metrics"]
+        sys.modules.pop("posthoc_mlp", None)
         sys.modules.pop("student_diagnostics", None)
         sys.modules.pop("central_shapes", None)
         fit = mods["unrecognized_blends"].run(cfg, fit=True, out=tmp_path, val="val")
