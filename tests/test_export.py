@@ -64,3 +64,66 @@ def test_bad_mask():
     m = bad_mask(maskbits, var, bits, ["NO_DATA", "SATURATED"])
     # DETECTED and FILLED_SKY (bit 16) are valid pixels; zero variance is not
     assert list(m) == [False, True, True, False, False, True]
+
+
+# ----------------------------------------------------------------------------- export_isolated, filled.npy
+def _synthetic_patch_files(tmp_path, n=4, size=9, p=5, bands="gr"):
+    """Minimal stamps patch files: one table, one stamps file and its json, as written by the stamps step."""
+    import json
+
+    import pandas as pd
+
+    from dp2_cutouts.common import masks
+    from dp2_cutouts.config import TABLES_DIR, Config
+    from dp2_cutouts.stages.export_debvader import patch_files_dir
+
+    C = len(bands)
+    cfg = Config(raw=dict(name="test", data_root=str(tmp_path), bands=list(bands), pixel_scale=0.2, psf_px=p,
+                          cuts=dict(stamp_px=size), split=dict(train=1.0, val=0.0, test=0.0, seed=0),
+                          export=dict(apply=["fill"], mask_planes=["NO_DATA"])), path=tmp_path / "cfg.yaml")
+    plane_bits = {"NO_DATA": 1, "DETECTED": 32}
+    rng = np.random.default_rng(0)
+    maskbits = np.zeros((n, C, size, size), np.int32)
+    maskbits[:, :, :2, :3] |= masks.FILLED_BIT                 # filled corner, every band
+    maskbits[1, 0, -1, :] |= masks.FILLED_BIT | 32             # filled and DETECTED, one band
+    maskbits[2, 1, 4, 4] = 1                                   # NO_DATA, not filled
+    maskbits[3, 0, 0, 0] |= 1                                  # filled AND NO_DATA
+    d = patch_files_dir(cfg)
+    d.mkdir(parents=True, exist_ok=True)
+    table = pd.DataFrame(dict(object_id=np.arange(n) + 100, tract=5063, patch=34, x_tract=100.0 * np.arange(n),
+                              y_tract=50.0, sigma_hsm=2.0, fill_pass=[True, True, True, False],
+                              masked_fraction_in_ellipse=[0.0, 0.1, 0.05, 0.6],
+                              **{f"psf_fwhm_{b}": 0.7 for b in bands}))
+    table.to_parquet(d / "table_5063_34.parquet", index=False)
+    stamps = pd.DataFrame(dict(
+        object_id=table["object_id"],
+        flux=[rng.normal(size=C * size * size).astype(np.float32) for _ in range(n)],
+        variance=[np.ones(C * size * size, np.float32) for _ in range(n)],
+        maskbits=[m.ravel() for m in maskbits],
+        psf=[np.full(C * p * p, 1.0 / p ** 2, np.float32) for _ in range(n)]))
+    stamps.to_parquet(d / "stamps_5063_34.parquet", index=False)
+    json.dump(dict(psf_px=p, plane_bits=plane_bits), open(d / "stamps_5063_34.json", "w"))
+    return cfg, maskbits, table
+
+
+def test_export_writes_filled_flags(tmp_path):
+    from dp2_cutouts.common import masks
+    from dp2_cutouts.stages.export_debvader import export_isolated
+
+    cfg, maskbits, table = _synthetic_patch_files(tmp_path)
+    out = tmp_path / "isolated"
+    n = export_isolated(cfg, out)
+    keep = table["fill_pass"].to_numpy()
+    assert n == keep.sum()                                    # the fill cut removed object 3
+
+    filled = np.load(out / "filled.npy")
+    mask = np.load(out / "mask.npy")
+    expected = np.moveaxis((maskbits[keep] & masks.FILLED_BIT) != 0, 1, -1)   # (n, size, size, C)
+    assert filled.dtype == bool and filled.shape == mask.shape
+    np.testing.assert_array_equal(filled, expected)
+    # mask.npy is unchanged by the fill flag: only NO_DATA (the listed plane) is masked here
+    np.testing.assert_array_equal(mask, np.moveaxis((maskbits[keep] & 1) != 0, 1, -1))
+    assert not mask[filled].any()
+
+    meta = np.load(out / "meta.npz")
+    np.testing.assert_allclose(meta["masked_fraction_in_ellipse"], table["masked_fraction_in_ellipse"][keep])

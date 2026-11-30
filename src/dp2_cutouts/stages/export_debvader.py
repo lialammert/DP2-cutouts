@@ -33,9 +33,9 @@ META = {
     "has_euclid_counterpart": "has_euclid_counterpart",
     "rubin_deblend_pass": "rubin_deblend_pass",
     "star_galaxy_value": "star_galaxy_value",
-    "masked_fraction_in_ellipse": "masked_fraction_in_ellipse",  # True if the stamp is filled with data
+    "masked_fraction_in_ellipse": "masked_fraction_in_ellipse",  # sky-filled fraction within k_ellipse (cut fill)
     "has_valid_i_moments": "has_valid_i_moments",      # False: copaings isolation by distance only
-    "inexact_psf_frac_in_k": "inexact_psf_frac_in_k",  # INEXACT_PSF pixels (any band) 
+    "inexact_psf_frac_in_k": "inexact_psf_frac_in_k",  # INEXACT_PSF pixels (any band) within k_ellipse; recorded only
 }
 
 
@@ -124,10 +124,9 @@ def export_isolated(cfg, out_dir):
             maskbits = _to_hwc(r.maskbits, C, size)
             variance[k] = v
             mask[k] = bad_mask(maskbits, v, info["plane_bits"], cfg["export"]["mask_planes"])
-            found[k] = True
             psf[k] = _to_hwc(r.psf, C, p)
             found[k] = True
-            filled[k] = (maskbits & masks.FILLED_BIT) !=0
+            filled[k] = (maskbits & masks.FILLED_BIT) != 0     # companions replaced by sky: filled.npy
     if not found.all():
         raise RuntimeError(f"{int((~found).sum())} selected objects have no stamp in the patch files")
     for a in (images, variance, mask, psf, filled):
