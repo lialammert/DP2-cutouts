@@ -458,7 +458,9 @@ deblend:
   # (K1 + K2 as they are) competes for the best checkpoint. Gradient norms of K1's encoder and of K2's decoder logged
   # apart (grad_norm_k1_encoder_*, grad_norm_k2_decoder_*). global_clipnorm, no pilot: 3.04e5 = the root sum of squares
   # of the K2 (2.985e5) and K1 (5.96e4) steady Q95 (watch clipped_frac).
-  k12: {beta: 1.0, kl_warmup_frac: 0.0, keep_start_if_best: true,
+  # weight_e: the weight of NLL_VIS in the loss (1: dbl3_k12; 0: dbl3_k12_rubinonly, L = NLL_Rubin + KL, the VIS
+  # decoder not run in training), set at launch with --set deblend.k12.weight_e=0.0.
+  k12: {beta: 1.0, kl_warmup_frac: 0.0, keep_start_if_best: true, weight_e: 1.0,
         train: {gpus: 4, learning_rate: 5.0e-7, warmup_frac: 0.0, final_lr_frac: 0.1, epochs: 2,
                 early_stopping_patience: 2, global_clipnorm: 3.04e+5}}
   # Students: D2 and a D1 replay 50 / 50 (replay: true), 60 epochs, best checkpoint on their D2 validation term.

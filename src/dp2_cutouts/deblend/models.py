@@ -519,9 +519,12 @@ class K12Model(Tracked):
     # (trainable) from their best checkpoints, K1's VIS decoder frozen; one latent draw from q(z | VIS) decoded into
     # both instruments; L = NLL_Rubin + NLL_VIS + beta KL(q(z | VIS) || N(0, I)), beta = 1 without KL warm-up. The
     # encoder still reads the VIS image and its validity only (no Rubin input): a latent made for both instruments.
-    def __init__(self, encoder, dec_e, dec_r, scale_r, scale_e, beta=1.0, seed=0, **kw):
+    # weight_e (2026-11-30, K12_RubinOnly): 0 drops NLL_VIS from the loss (L = NLL_Rubin + KL) and the frozen VIS
+    # decoder is not run in training (only in validation, where NLL_VIS is still reported).
+    def __init__(self, encoder, dec_e, dec_r, scale_r, scale_e, beta=1.0, seed=0, weight_e=1.0, **kw):
         super().__init__(**kw)
         self.encoder, self.dec_e, self.dec_r = encoder, dec_e, dec_r
+        self.weight_e = float(weight_e)
         self.encoder.trainable = True
         self.dec_r.trainable = True
         self.dec_e.trainable = False
@@ -539,17 +542,23 @@ class K12Model(Tracked):
         mu, lv = self.encoder(x["e_in"], training=training)
         eps = x.get("eps_z")
         z = draw_diag(mu, lv, eps, self.seed_gen, training) if (training or eps is not None) else mu
-        return dict(mu=mu, log_var=lv, mean_r=self.dec_r(z, cond=x.get("r_psf")) * self.scale_r,
-                    mean_e=self.dec_e(z) * self.scale_e)
+        out = dict(mu=mu, log_var=lv, mean_r=self.dec_r(z, cond=x.get("r_psf")) * self.scale_r)
+        if self.weight_e > 0 or not training:
+            out["mean_e"] = self.dec_e(z) * self.scale_e
+        return out
 
     def loss_terms(self, x, out, training=False):
         nr = ops.mean(gaussian_nll(x["r_flux"], out["mean_r"], x["r_w"]))
-        ne = ops.mean(gaussian_nll(x["e_flux"], out["mean_e"], x["e_w"]))
         kl = ops.mean(kl_diag_std(out["mu"], out["log_var"]))
-        return dict(total_loss=nr + ne + self.beta * kl, nll_r=nr, nll_e=ne, kl=kl,
-                    chi2_r=ops.mean(chi2_per_pixel(x["r_flux"], out["mean_r"], x["r_w"])),
-                    chi2_e=ops.mean(chi2_per_pixel(x["e_flux"], out["mean_e"], x["e_w"])),
-                    active_dims=active_dims(out["mu"]))
+        t = dict(nll_r=nr, kl=kl, chi2_r=ops.mean(chi2_per_pixel(x["r_flux"], out["mean_r"], x["r_w"])),
+                 active_dims=active_dims(out["mu"]))
+        total = nr + self.beta * kl
+        if "mean_e" in out:
+            ne = ops.mean(gaussian_nll(x["e_flux"], out["mean_e"], x["e_w"]))
+            t.update(nll_e=ne, chi2_e=ops.mean(chi2_per_pixel(x["e_flux"], out["mean_e"], x["e_w"])))
+            total = total + self.weight_e * ne
+        t["total_loss"] = total
+        return t
 
 
 class JointEncoder(keras.Model):

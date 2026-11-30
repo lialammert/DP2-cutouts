@@ -2270,9 +2270,15 @@ def test_k12_joint_fine_tuning_of_the_teacher(cfg, tmp_path):
             mods[name] = importlib.util.module_from_spec(spec)
             sys.modules[name] = mods[name]
             spec.loader.exec_module(mods[name])
-        res = mods["k12_compare"].run(cfg2, k12="t_k12", n=8, chunk=4, draws=2, out=tmp_path, n_boot=10)
+        raw["deblend"]["runs"]["k12"] = "t_k12_ro"
+        raw["deblend"]["k12"]["weight_e"] = 0.0           # K12_RubinOnly: L = NLL_Rubin + KL
+        cfg3 = MLConfig(raw=raw, path=cfg.path)
+        rd3 = train.train(cfg3, "k12", max_steps=2)
+        assert (rd3 / "DONE").exists() and "nll_e" not in (rd3 / "history.csv").read_text().splitlines()[0].split(",")[:3]
+        res = mods["k12_compare"].run(cfg2, k12=("t_k12", "t_k12_ro"), n=8, chunk=4, draws=2, out=tmp_path, n_boot=10)
     finally:
         sys.path.remove(str(d_))
         for name in names:
             sys.modules.pop(name, None)
-    assert res["n"] == 8 and set(res["nll"]) == {"before", "after"} and "rubin >=80" in res["shapes"]
+    assert res["n"] == 8 and set(res["nll"]) == {"before", "t_k12", "t_k12_ro"} and "rubin >=80" in res["shapes"]
+    assert set(res["nll_change"]) == {"t_k12", "t_k12_ro"}

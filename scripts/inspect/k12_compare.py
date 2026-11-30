@@ -9,7 +9,9 @@
 #   centroids; residuals normalised by the noise (chi2 per band, std and core mean of (obs - model) * sqrt(ivar));
 #   the VIS reconstructions (is K1's excellent VIS kept?). Paired bootstrap (95 %) of the changes after - before.
 # Nothing trained; one GPU job of minutes (or CPU on a few hundred galaxies).
-# Usage: python scripts/inspect/k12_compare.py <ML config> [--n 3000] [--k12 dbl3_k12]
+# Several K12 runs at once (--k12 dbl3_k12 dbl3_k12_rubinonly): each against the same 'before', the VIS always through
+# K1's original (frozen) VIS decoder.
+# Usage: python scripts/inspect/k12_compare.py <ML config> [--n 3000] [--k12 dbl3_k12 dbl3_k12_rubinonly]
 
 import argparse
 import json
@@ -44,22 +46,25 @@ def metric(y, x, key):
     return np.nan if v is None else float(v)
 
 
-def run(cfg, k12="dbl3_k12", n=3000, chunk=64, draws=4, seed=0, out=None, n_boot=300):
+def run(cfg, k12=("dbl3_k12",), n=3000, chunk=64, draws=4, seed=0, out=None, n_boot=300):
     from keras import ops
 
     from dp2_cutouts.deblend import data, train
     from dp2_cutouts.deblend.evaluate import psf_sigma_arcsec_from_fwhm
     d = int(cfg["deblend"]["latent_dim"])
-    rk12 = data.deblend_dir(cfg) / "runs" / k12
-    if not (rk12 / "encoder_best.weights.h5").exists():
-        raise SystemExit(f"no K12 weights in {rk12}")
+    k12 = [k12] if isinstance(k12, str) else list(k12)
+    for r in k12:
+        if not (data.deblend_dir(cfg) / "runs" / r / "encoder_best.weights.h5").exists():
+            raise SystemExit(f"no K12 weights in runs/{r}")
     st = data.load_norm_stats(cfg)
     sr, se = np.asarray(st["rubin"]["scale"], np.float32), np.asarray(st["euclid"]["scale"], np.float32)
     rk1, rk2 = train.run_dir(cfg, "k1"), train.run_dir(cfg, "k2")
     n_r, b_r, n_e = train.sizes(cfg)
     models = {"before": (train.load_k1_encoder(cfg, rk1, d), train.load_decoder(rk1 / "decoder_best.weights.h5", n_e, 1, d),
-                         train.load_decoder(rk2 / "decoder_best.weights.h5", n_r, b_r, d, cfg)),
-              "after": train.load_k12(cfg, rk12, d)}
+                         train.load_decoder(rk2 / "decoder_best.weights.h5", n_r, b_r, d, cfg))}
+    for r in k12:
+        models[r] = train.load_k12(cfg, data.deblend_dir(cfg) / "runs" / r, d)
+    NAMES = list(models)
     out = Path(out or data.deblend_dir(cfg) / "diagnostics" / "k12_compare")
     out.mkdir(parents=True, exist_ok=True)
     stv = data.Store(cfg.dataset_dir("d1"), ["split", "object_id"], shared=False)
@@ -72,7 +77,7 @@ def run(cfg, k12="dbl3_k12", n=3000, chunk=64, draws=4, seed=0, out=None, n_boot
     t = lambda a: ops.convert_to_tensor(np.asarray(a))  # noqa: E731
     npy = lambda a: np.asarray(ops.convert_to_numpy(a))  # noqa: E731
     rng_d = np.random.default_rng(seed + 1)
-    acc = {k: {} for k in ("before", "after", "obs")}
+    acc = {k: {} for k in NAMES + ["obs"]}
     snr_all = []
     for bi, (x, brow) in enumerate(batches):
         m = meta.iloc[brow].reset_index(drop=True)
@@ -115,7 +120,7 @@ def run(cfg, k12="dbl3_k12", n=3000, chunk=64, draws=4, seed=0, out=None, n_boot
         jobs, keys = [], []
         for i in range(B):
             wr, we = x["r_w"][i, ..., ac.IB] > 0, x["e_w"][i, ..., 0] > 0
-            for name in ("obs", "before", "after"):
+            for name in ["obs"] + NAMES:
                 ir, ie = imgs[name]
                 jobs.append((np.asarray(ir[i, ..., ac.IB], np.float64), wr if name == "obs" else np.ones_like(wr), tr_[i],
                              float(sig[i]), float(pe1[i]), float(pe2[i])))
@@ -129,7 +134,7 @@ def run(cfg, k12="dbl3_k12", n=3000, chunk=64, draws=4, seed=0, out=None, n_boot
                 a.setdefault(f"{side}_{q}", []).append(s[q])
         ap = 6.0
         yy, xx = np.indices((n_r, n_r))
-        for name in ("obs", "before", "after"):
+        for name in ["obs"] + NAMES:
             ir = imgs[name][0]
             f = np.stack([(ir[i] * (np.hypot(xx - tr_[i, 0], yy - tr_[i, 1]) <= ap)[..., None]).sum((0, 1))
                           for i in range(B)])
@@ -143,36 +148,37 @@ def run(cfg, k12="dbl3_k12", n=3000, chunk=64, draws=4, seed=0, out=None, n_boot
             for q in ("e1_rg", "e2_rg", "sigma", "x", "y"):
                 A[k][f"{side}_{q}"] = np.asarray(acc[k][f"{side}_{q}"], float)
     rng = np.random.default_rng(seed)
-    res = dict(n=int(len(snr)), k12=k12, draws=int(draws))
+    res = dict(n=int(len(snr)), k12=k12, models=NAMES, draws=int(draws))
     res["nll"] = {name: {q: float(np.median(A[name][q])) for q in ("nll_r", "nll_e", "nll_r_mean", "nll_e_mean", "kl")}
-                  for name in ("before", "after")}
-    res["nll_change"] = {q: boot(lambda v: float(np.median(v)), (A["after"][q],), (A["before"][q],), n_boot, rng)
-                         for q in ("nll_r", "nll_e", "kl")}
+                  for name in NAMES}
+    res["nll_change"] = {r: {q: boot(lambda v: float(np.median(v)), (A[r][q],), (A["before"][q],), n_boot, rng)
+                             for q in ("nll_r", "nll_e", "kl")} for r in k12}
     res["chi2_band_median"] = {name: dict(zip(BANDS, np.median(A[name]["chi2_band"], 0).round(4).tolist()))
-                               for name in ("before", "after")}
+                               for name in NAMES}
     res["flux_bias_band_median"] = {name: dict(zip(BANDS, np.nanmedian(A[name]["flux"] / A["obs"]["flux"] - 1, 0)
-                                                   .round(4).tolist())) for name in ("before", "after")}
+                                                   .round(4).tolist())) for name in NAMES}
     res["resid_norm"] = {name: dict(core_mean=float(np.median(A[name]["resid_core_mean"])),
-                                    std=float(np.median(A[name]["resid_std"]))) for name in ("before", "after")}
+                                    std=float(np.median(A[name]["resid_std"]))) for name in NAMES}
     sh = {}
     for side, sc in (("r", ac.RS), ("e", vs)):
         for lo, hi in zip(EDGES[:-1], EDGES[1:]):
             sel = (snr >= lo) & (snr < hi)
             lab = f"{lo:g}-{hi:g}" if hi < 1e9 else f">={lo:g}"
             o = {}
-            for name in ("before", "after"):
+            for name in NAMES:
                 o[name] = {q: {k: metric(A[name][f"{side}_{q}_rg"][sel], A["obs"][f"{side}_{q}_rg"][sel], k)
                                for k in ("R2", "rho2", "m", "c")} for q in ("e1", "e2")}
                 o[name]["size"] = float(np.nanmedian(A[name][f"{side}_sigma"][sel] / A["obs"][f"{side}_sigma"][sel] - 1))
                 o[name]["centroid_arcsec"] = float(np.nanmedian(np.hypot(A[name][f"{side}_x"][sel] - A["obs"][f"{side}_x"][sel],
                                                                          A[name][f"{side}_y"][sel] - A["obs"][f"{side}_y"][sel]))) * sc
             if sel.sum() >= 20:
-                for q in ("e1", "e2"):
-                    for k in ("R2", "m"):
-                        o[f"d_{q}_{k}"] = boot(lambda y, x, k=k: metric(y, x, k),
-                                               (A["after"][f"{side}_{q}_rg"][sel], A["obs"][f"{side}_{q}_rg"][sel]),
-                                               (A["before"][f"{side}_{q}_rg"][sel], A["obs"][f"{side}_{q}_rg"][sel]),
-                                               n_boot, rng)
+                for r in k12:
+                    for q in ("e1", "e2"):
+                        for k in ("R2", "m", "c"):
+                            o[f"d_{r}_{q}_{k}"] = boot(lambda y, x, k=k: metric(y, x, k),
+                                                       (A[r][f"{side}_{q}_rg"][sel], A["obs"][f"{side}_{q}_rg"][sel]),
+                                                       (A["before"][f"{side}_{q}_rg"][sel],
+                                                        A["obs"][f"{side}_{q}_rg"][sel]), n_boot, rng)
             o["n"] = int(sel.sum())
             sh[f"{'rubin' if side == 'r' else 'vis'} {lab}"] = o
     res["shapes"] = sh
@@ -184,32 +190,37 @@ def run(cfg, k12="dbl3_k12", n=3000, chunk=64, draws=4, seed=0, out=None, n_boot
 
 def print_res(res):
     f = lambda v, fm="{:+.3f}": "-" if v is None or not np.isfinite(v) else fm.format(v)  # noqa: E731
-    print(f"\n========== teacher before / after K12 ({res['k12']}), {res['n']} D1 val galaxies ==========")
+    names = res["models"]
+    print(f"\n========== teacher: K1 -> K2 (before) vs {', '.join(res['k12'])}, {res['n']} D1 val galaxies ==========")
     for name, v in res["nll"].items():
-        print(f"  {name:6s} NLL Rubin {v['nll_r']:.1f} (at the mean {v['nll_r_mean']:.1f})  NLL VIS {v['nll_e']:.1f} "
+        print(f"  {name:22s} NLL Rubin {v['nll_r']:.1f} (at the mean {v['nll_r_mean']:.1f})  NLL VIS {v['nll_e']:.1f} "
               f"(at the mean {v['nll_e_mean']:.1f})  KL {v['kl']:.2f}")
-    print("  change after - before (median, 95 %): " + "; ".join(
-        f"{q} {v['value']:+.2f} [{v['ci'][0]:+.2f}, {v['ci'][1]:+.2f}]" for q, v in res["nll_change"].items()))
-    for name in ("before", "after"):
-        print(f"  {name:6s} chi2 per band {res['chi2_band_median'][name]}  flux bias {res['flux_bias_band_median'][name]}"
-              f"  residual/sigma core mean {res['resid_norm'][name]['core_mean']:+.2f} std {res['resid_norm'][name]['std']:.2f}")
-    print("  shapes (REGAUSS) vs the observation: R2 / rho2 / m / c of e1 | e2, size, centroid; change of R2 and m")
+    for r, ch in res["nll_change"].items():
+        print(f"  {r} - before (median, 95 %): " + "; ".join(
+            f"{q} {v['value']:+.2f} [{v['ci'][0]:+.2f}, {v['ci'][1]:+.2f}]" for q, v in ch.items()))
+    for name in names:
+        print(f"  {name:22s} chi2 per band {res['chi2_band_median'][name]}")
+        print(f"  {'':22s} flux bias {res['flux_bias_band_median'][name]}  residual/sigma core mean "
+              f"{res['resid_norm'][name]['core_mean']:+.2f} std {res['resid_norm'][name]['std']:.2f}")
+    print("  shapes (REGAUSS) vs the observation: R2 / rho2 / m / c of e1 | e2, size, centroid; changes vs before")
     for key, o in res["shapes"].items():
-        for name in ("before", "after"):
+        for name in names:
             s = o[name]
-            print(f"    {key:14s} n {o['n']:5d} {name:6s} " + " ".join(f(s['e1'][k]) for k in ("R2", "rho2", "m", "c"))
+            print(f"    {key:14s} n {o['n']:5d} {name:22s} " + " ".join(f(s['e1'][k]) for k in ("R2", "rho2", "m", "c"))
                   + " | " + " ".join(f(s['e2'][k]) for k in ("R2", "rho2", "m", "c"))
                   + f"  size {f(s['size'])}  centroid {f(s['centroid_arcsec'], '{:.3f}')}\"")
-        if "d_e1_R2" in o:
-            print(f"    {key:14s}   after - before: R2 {pr.ci(o['d_e1_R2'])} / {pr.ci(o['d_e2_R2'])}, m {pr.ci(o['d_e1_m'])}"
-                  f" / {pr.ci(o['d_e2_m'])}")
+        for r in res["k12"]:
+            if f"d_{r}_e1_R2" in o:
+                print(f"    {key:14s}   {r} - before: R2 {pr.ci(o[f'd_{r}_e1_R2'])} / {pr.ci(o[f'd_{r}_e2_R2'])}, "
+                      f"m {pr.ci(o[f'd_{r}_e1_m'])} / {pr.ci(o[f'd_{r}_e2_m'])}, c {pr.ci(o[f'd_{r}_e1_c'], '{:+.4f}')} / "
+                      f"{pr.ci(o[f'd_{r}_e2_c'], '{:+.4f}')}")
 
 
 def main():
     from dp2_cutouts.mlconfig import MLConfig
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("--k12", default="dbl3_k12")
+    ap.add_argument("--k12", nargs="+", default=["dbl3_k12"])
     ap.add_argument("--n", type=int, default=3000)
     ap.add_argument("--chunk", type=int, default=64)
     ap.add_argument("--draws", type=int, default=4)

@@ -642,7 +642,8 @@ def build(cfg, stage, s, seed, deps):
         enc = load_k1_encoder(cfg, deps["k1"], d)
         dec_e = load_decoder(deps["k1"] / "decoder_best.weights.h5", n_e, 1, d)
         dec_r = load_decoder(deps["k2"] / "decoder_best.weights.h5", n_r, b_r, d, cfg)
-        model = K12Model(enc, dec_e, dec_r, sr, se, float(m.get("beta", 1.0)), seed, name="k12")
+        model = K12Model(enc, dec_e, dec_r, sr, se, float(m.get("beta", 1.0)), seed,
+                         weight_e=float(m.get("weight_e", 1.0)), name="k12")
         frozen, subs = dict(dec_e=dec_e), dict(encoder=model.encoder, dec_r=model.dec_r)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
         s["init_from_run"] = str(deps["k1"])          # validation before the first update (start_val.json)
