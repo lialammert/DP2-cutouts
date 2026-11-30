@@ -128,6 +128,7 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
 
         def put(key, v):
             acc.setdefault(key, []).append(np.asarray(v))
+        sig_all = None
         for bi in range(len(ds)):
             x, _ = ds[bi]
             br = np.asarray(ds.rows(bi), int)
@@ -139,27 +140,58 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
                 rc = lambda a, axes=(-3, -2): ac.to_rc_frame(np.asarray(a), rcx, rcy, axes)  # noqa: E731
             else:
                 rc = lambda a, axes=(-3, -2): np.asarray(a)  # noqa: E731
+            # positions of the target (and partner) in both stamps, from the catalogues
+            if dset == "d2":
+                part = partner_table(meta, m)
+                put("meta_partner_ra", part["euclid_ra"].to_numpy(float))
+                put("meta_partner_dec", part["euclid_dec"].to_numpy(float))
+                pos = ac.positions_d2(m, part, n_r, n_e, vs)
+                for kk_, vv in (("pos_t_r", pos["t_r"]), ("pos_p_r", pos["p_r"]), ("pos_t_e", pos["t_e"]),
+                                ("pos_p_e", pos["p_e"]), ("sep_arcsec", pos["sep_arcsec"]), ("angle", pos["angle"]),
+                                ("partner_exact", pos["exact"])):
+                    put(kk_, vv)
+                t_r, t_e = pos["t_r"], pos["t_e"]
+            else:
+                cr, ce = (n_r - 1) / 2.0, (n_e - 1) / 2.0
+                g = lambda kk_: m[kk_].to_numpy(float) if kk_ in m else np.zeros(len(m))  # noqa: E731
+                t_r = np.stack([cr + g("rubin_subpixel_dx"), cr + g("rubin_subpixel_dy")], 1)
+                t_e = np.stack([ce + (g("euclid_subpixel_dx") if "euclid_subpixel_dx" in m else -0.5),
+                                ce + (g("euclid_subpixel_dy") if "euclid_subpixel_dy" in m else -0.5)], 1)
+                put("pos_t_r", t_r)
+                put("pos_t_e", t_e)
+            sig = m["psf_sigma_i"].to_numpy(float) / ac.RS if "psf_sigma_i" in m else np.full(len(m), 3.5)
+            pe1 = m["psf_e1_i"].to_numpy(float) if "psf_e1_i" in m else np.zeros(len(m))
+            pe2 = m["psf_e2_i"].to_numpy(float) if "psf_e2_i" in m else np.zeros(len(m))
             # teacher: K1 posterior of the VIS target, decoded by K2 (Rubin) and K1 (VIS)
             mu, lv = camp.post(k1e, x["e_in"])
             put("z_teacher_mu", mu)
             put("z_teacher_lv", lv)
             put("rubin_teacher", rc(camp.decode(k2d, mu, camp.sr, cond)))
             put("vis_teacher", camp.decode(k1d, mu, camp.se)[..., 0])
-            # students: K draws from the Rubin input alone
+            # students: K draws from the Rubin input alone; the shapes of k_cal single draws measured here, batch by
+            # batch (keeping the draw images for the whole sample did not fit the job's memory at 3 000 galaxies)
             for run in ("A", "B"):
                 z, imgs = camp.samplers[run](x[p_in], int(k), cond=cond)
                 z = np.asarray(z)
                 imgs = rc(imgs)
                 put(f"z_{run}", z)
                 put(f"rubin_{run}_mean", imgs.mean(1))
-                put(f"rubin_{run}_std", imgs.std(1))
-                put(f"rubin_{run}_draws", imgs[:, :2])
+                put(f"rubin_{run}_std", imgs.std(1).astype(np.float16))
+                put(f"rubin_{run}_draws", imgs[:, :2].astype(np.float16))
                 B, K, dd = z.shape
                 v = camp.decode(k1d, z.reshape(B * K, dd), camp.se)[..., 0].reshape(B, K, n_e, n_e)
                 put(f"vis_{run}_mean", v.mean(1))
-                put(f"vis_{run}_std", v.std(1))
-                put(f"_rubin_{run}_cal", imgs[:, :k_cal, ..., ac.IB])
-                put(f"_vis_{run}_cal", v[:, :k_cal])
+                put(f"vis_{run}_std", v.std(1).astype(np.float16))
+                Kc = min(int(k_cal), K)
+                ones_r, ones_e = np.ones(imgs.shape[2:4], bool), np.ones((n_e, n_e), bool)
+                items_r = [(imgs[i, j, ..., ac.IB], ones_r, t_r[i], float(sig[i]), float(pe1[i]), float(pe2[i]))
+                           for i in range(B) for j in range(Kc)]
+                items_e = [(v[i, j], ones_e, t_e[i], float(vis_psf_px)) for i in range(B) for j in range(Kc)]
+                for side, items in (("rubin", items_r), ("vis", items_e)):
+                    sh = ac.shapes_at_many(items)
+                    for q in ("e1_rg", "e2_rg", "sigma"):
+                        put(f"cal_{side}_{run}_{q}", np.array([s_[q] for s_ in sh], float).reshape(B, Kc))
+                del imgs, v
             put("rubin_obs", x[p_flux])
             put("rubin_w", x[p_w])
             # D2: the VIS stamp before masking (euclid_flux is the masked E_c: the partner replaced by sky)
@@ -170,50 +202,16 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
                 else np.zeros((len(br), n_e, n_e), bool))
             put("vis_w_target", x["e_w"][..., 0])
             put("rows", br)
-            for c in (META_D2 if dset == "d2" else META_D1):
-                if c in m:
-                    v = m[c].to_numpy()
-                    put(f"meta_{c}", v.astype(str) if v.dtype == object else
-                        (v.astype(np.int64) if v.dtype.kind in "iu" else v.astype(float)))
-            if dset == "d2":
-                part = partner_table(meta, m)
-                put("meta_partner_ra", part["euclid_ra"].to_numpy(float))
-                put("meta_partner_dec", part["euclid_dec"].to_numpy(float))
+            for c_ in (META_D2 if dset == "d2" else META_D1):
+                if c_ in m:
+                    vv = m[c_].to_numpy()
+                    put(f"meta_{c_}", vv.astype(str) if vv.dtype == object else
+                        (vv.astype(np.int64) if vv.dtype.kind in "iu" else vv.astype(float)))
             note(f"{dset} {sp}: batch {bi + 1}/{len(ds)}")
-        c = {kk: np.concatenate(v) for kk, v in acc.items()}
-        mm = pd.DataFrame({kk[5:]: v for kk, v in c.items() if kk.startswith("meta_")})
-        if dset == "d2":
-            pos = ac.positions_d2(mm, pd.DataFrame(dict(euclid_ra=c["meta_partner_ra"],
-                                                        euclid_dec=c["meta_partner_dec"])), n_r, n_e, vs)
-            c.update(pos_t_r=pos["t_r"], pos_p_r=pos["p_r"], pos_t_e=pos["t_e"], pos_p_e=pos["p_e"],
-                     sep_arcsec=pos["sep_arcsec"], angle=pos["angle"], partner_exact=pos["exact"])
-        else:
-            cr, ce = (n_r - 1) / 2.0, (n_e - 1) / 2.0
-            g = lambda kk: mm[kk].to_numpy(float) if kk in mm else np.zeros(len(mm))  # noqa: E731
-            c.update(pos_t_r=np.stack([cr + g("rubin_subpixel_dx"), cr + g("rubin_subpixel_dy")], 1),
-                     pos_t_e=np.stack([ce + (g("euclid_subpixel_dx") if "euclid_subpixel_dx" in mm else -0.5),
-                                       ce + (g("euclid_subpixel_dy") if "euclid_subpixel_dy" in mm else -0.5)], 1))
-        # calibration: the shapes of k_cal single draws (Rubin i, VIS) at the target position
-        sig = c["meta_psf_sigma_i"] / ac.RS if "meta_psf_sigma_i" in c else np.full(len(c["rows"]), 3.5)
-        pe1 = c.get("meta_psf_e1_i", np.zeros(len(sig)))
-        pe2 = c.get("meta_psf_e2_i", np.zeros(len(sig)))
-        for run in ("A", "B"):
-            for side in ("rubin", "vis"):
-                imgs = c.pop(f"_{side}_{run}_cal")
-                N, Kc = imgs.shape[:2]
-                items = []
-                for i in range(N):
-                    xy = c["pos_t_r"][i] if side == "rubin" else c["pos_t_e"][i]
-                    wgt = np.ones(imgs.shape[2:], bool)
-                    for j in range(Kc):
-                        if side == "rubin":
-                            items.append((imgs[i, j], wgt, xy, float(sig[i]), float(pe1[i]), float(pe2[i])))
-                        else:
-                            items.append((imgs[i, j], wgt, xy, float(vis_psf_px)))
-                sh = ac.shapes_at_many(items)
-                for q in ("e1_rg", "e2_rg", "sigma"):
-                    c[f"cal_{side}_{run}_{q}"] = np.array([s[q] for s in sh], float).reshape(N, Kc)
-            note(f"{dset} {sp}: calibration shapes of {run} measured")
+        c = {}
+        for kk in list(acc):                     # concatenated key by key, the parts freed as it goes
+            c[kk] = np.concatenate(acc.pop(kk))
+        _ = sig_all
         for kk in list(c):                      # float16 for the spreads and single draws only (not the residuals)
             if kk.endswith(("_std", "_draws")):
                 c[kk] = c[kk].astype(np.float16)
