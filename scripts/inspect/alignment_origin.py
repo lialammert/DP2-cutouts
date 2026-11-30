@@ -560,12 +560,19 @@ def lineage(cfg, max_patches, workers, rng, n_boot, cache, split):
         patches = [patches[i] for i in sorted(rng.choice(len(patches), max_patches, replace=False))]
     note(f"Test 1: {len(patches)} patches")
     jobs = [(str(cfg.path), p) for p in patches]
+    parts = []
     if workers > 1:
         import multiprocessing as mp
         with mp.get_context("spawn").Pool(workers) as pool:
-            parts = pool.map(_patch_targets, jobs, chunksize=1)
+            for k, p in enumerate(pool.imap_unordered(_patch_targets, jobs, chunksize=1)):
+                parts.append(p)
+                if (k + 1) % 10 == 0 or k + 1 == len(jobs):
+                    note(f"Test 1: {k + 1}/{len(jobs)} patches read")
     else:
-        parts = [_patch_targets(j) for j in jobs]
+        for k, j in enumerate(jobs):
+            parts.append(_patch_targets(j))
+            if (k + 1) % 10 == 0 or k + 1 == len(jobs):
+                note(f"Test 1: {k + 1}/{len(jobs)} patches read")
     errors = [p for p in parts if isinstance(p, dict)]
     T = pd.concat([p for p in parts if p is not None and not isinstance(p, dict)], ignore_index=True) \
         if any(p is not None and not isinstance(p, dict) for p in parts) else None
