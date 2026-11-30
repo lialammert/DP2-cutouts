@@ -446,18 +446,19 @@ deblend:
   # and validation); the conv encoder's was 6.68e4.
   k1: {beta: 1.0, kl_warmup_frac: 0.1, mask_augment_prob: 0.0, mask_pool_size: 5000, encoder: flat8, embed_proj: 128,
        train: {gpus: 4, global_clipnorm: 5.96e+4}}           # pilot: Q50 1.5e4, Q99 9.4e4, max 1.5e5
-  k2: {train: {gpus: 1, global_clipnorm: 3.76e+5}}           # Q50 5.3e4, Q99 1.9e6, measured at B = 128. 1 GPU
-                                                             # (2026-11-28): 4 V100 on one node waited ~10 h behind
-                                                             # the single-GPU jobs of the queue
+  # K2, A, B dbl3 (2026-11-30): global_clipnorm = steady Q95 of their dbl3 pilots (jobs 1000868-1000870, 300
+  # unclipped updates on 1 V100 each, from dbl3_k1; scripts/inspect/clip_thresholds.py); dbl2 values in brackets.
+  k2: {train: {gpus: 1, global_clipnorm: 2.985e+5}}          # [3.76e5] 1 GPU (2026-11-28): 4 V100 on one node waited
+                                                             # ~10 h behind the single-GPU jobs of the queue
   # Students: D2 and a D1 replay 50 / 50 (replay: true), 60 epochs, best checkpoint on their D2 validation term.
   # dbl3 students: Rubin flat8 -> flatten 8 192 -> Dense 128 + PReLU (A: then the dropout masks, the PSF, Dense 32;
   # B: then the PSF, context 146 for the same velocity field).
   A: {embed: 128, dropout: 0.1, draws: 8, val_draws: 32, replay: true, lambda_replay: 1.0, standardise: true,
-      stats_batches: 100, encoder: flat8, train: {epochs: 60, global_clipnorm: 11.9}}   # Q50 6.7, Q99 13.3; energy score of
+      stats_batches: 100, encoder: flat8, train: {epochs: 60, global_clipnorm: 10.59}}  # [11.9] energy score of
                                                                          # 8 dropout draws against one K1 draw
   B: {context: 128, hidden: [128, 128, 128, 128, 128], time_dim: 32, standardise: true, stats_batches: 100,
       replay: true, lambda_replay: 1.0, ema: 0.999, val_triplets: 8, encoder: flat8,
-      train: {epochs: 60, global_clipnorm: 13.3}}                # Q50 1.3, Q99 94
+      train: {epochs: 60, global_clipnorm: 2.113}}               # [13.3]
   # C1 dbl3: Rubin flat8 and Euclid flat15 branches, each -> Dense 128 + PReLU (PSF after the Rubin one: 146 + 128),
   # the same fusion (Dense 256 + SiLU x 2), diagonal head and decoders (one latent draw for both); from scratch on
   # D1; NLL_Rubin + NLL_VIS + beta KL, unweighted. C2 and C3 take the architecture of the run they start from
