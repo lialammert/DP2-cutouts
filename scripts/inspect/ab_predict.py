@@ -41,10 +41,18 @@ def note(msg):
     print(f"[{time.time() - T0:7.1f} s] {msg}", flush=True)
 
 
+def columns(cfg, dset):
+    # only the metadata columns used (the whole D1 metadata, 1.5 M rows, does not fit a login node's memory)
+    from dp2_cutouts.deblend import data
+    base = list(data.train_columns(cfg, dset)) + list(data.psf_columns(cfg)) + list(data.OFFSET_COLUMNS[dset])
+    extra = META_D2 + ("partner_kept", "partner_dx_px", "partner_dy_px") if dset == "d2" else META_D1
+    return list(dict.fromkeys(base + list(extra)))
+
+
 def d2_candidates(cfg, split):
     # the campaign's D2 targets of the split that are unrecognized blends with a located partner
     from dp2_cutouts.deblend import data
-    ds = data.D2Batches(cfg, split, 1, False)
+    ds = data.D2Batches(cfg, split, 1, False, meta_columns=columns(cfg, "d2"))
     meta = ds.st.meta
     rows = np.asarray(ds.rows_all, int)
     m = meta.iloc[rows]
@@ -54,7 +62,7 @@ def d2_candidates(cfg, split):
         ok &= m["n_rubin_in_group"].to_numpy(int) == 1
     info["one_rubin_object"] = int(ok.sum())
     if "partner_euclid_object_id" in m:
-        ok &= m["partner_euclid_object_id"].to_numpy(np.int64) >= 0
+        ok &= m["partner_euclid_object_id"].to_numpy(np.int64) != -1      # -1: no single partner (ids < 0)
     info["single_partner"] = int(ok.sum())
     part = partner_table(meta, m)
     exact = np.isfinite(part["euclid_ra"].to_numpy(float))
@@ -86,7 +94,7 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
         note(f"D2 {sp}: {info}")
         plan[("d2", sp)] = (np.sort(rng.choice(rows, size=min(int(n_d2), len(rows)), replace=False)), ds)
     if n_d1:
-        ds1 = data.D1Batches(cfg, d1_split, 1, False)
+        ds1 = data.D1Batches(cfg, d1_split, 1, False, meta_columns=columns(cfg, "d1"))
         r1 = np.asarray(ds1.rows_all, int)
         note(f"D1 {d1_split}: {len(r1)} isolated galaxies")
         plan[("d1", d1_split)] = (np.sort(rng.choice(r1, size=min(int(n_d1), len(r1)), replace=False)), ds1)
@@ -113,7 +121,7 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
         st = ds_all.st
         meta = st.meta
         cls = data.D2Batches if dset == "d2" else data.D1Batches
-        ds = cls(cfg, sp, int(chunk), False, indices=rows)
+        ds = cls(cfg, sp, int(chunk), False, indices=rows, meta_columns=columns(cfg, dset))
         p_in, p_flux, p_w, p_psf = ("x_in", "x_flux", "x_w", "x_psf") if dset == "d2" else \
             ("r_in", "r_flux", "r_w", "r_psf")
         acc = {}
