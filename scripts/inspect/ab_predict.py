@@ -1,0 +1,234 @@
+# ab_predict.py
+# Anna Preto
+# AstroDeep Project
+# The one GPU pass of the A / B evaluation plan (2026-11-30): for a few hundred examples, every model output that
+# ab_eval.py and unrecognized_blends.py need, computed once and cached (no evaluation re-runs the students):
+#   D2 (unrecognized blends: 2 Euclid objects, 1 Rubin object, the partner position known from the catalogue; the
+#   campaign's D2 selection and target choice; --d2-splits, val for the choices, test for the results) and D1
+#   (isolated galaxies, the controls; --d1-split);
+#   per example: the Rubin input (the 6 bands and their likelihood weights), the raw VIS stamp (unmasked), its inverse
+#   variance and the neighbour map (euclid_fill), the target's VIS weight; the K1 posterior of the VIS target (the
+#   teacher, privileged information), K draws of the latents of A and B from the Rubin input alone; decoded by K2
+#   (Rubin, 6 bands): teacher, mean and standard deviation of A and of B, 2 single draws each; decoded by K1's frozen
+#   VIS decoder: teacher, mean and standard deviation of A and of B; the shapes (REGAUSS, Gaussian PSF) of
+#   --k-cal single draws of A and B, Rubin i and VIS, at the target position (calibration of the predicted shape
+#   distributions); positions of the target and of the partner in both stamps (ab_common.positions_d2).
+# Writes <deblend>/diagnostics/ab_eval/cache_<d1|d2>_<split>.npz. --count: the numbers available, no model run.
+# Usage: python scripts/inspect/ab_predict.py <ML config> [--n-d2 300] [--n-d1 300] [--k 32] [--count]
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ab_common as ac  # noqa: E402
+
+T0 = time.time()
+META_D2 = ("object_id", "euclid_object_id", "group_id", "tract", "patch", "snr_i", "snr_vis", "sb_rubin",
+           "euclid_vis_mag", "partner_vis_mag", "partner_sep_arcsec", "partner_euclid_object_id", "n_rubin_in_group",
+           "rc_offset_x_px", "rc_offset_y_px", "rubin_subpixel_dx", "rubin_subpixel_dy", "euclid_subpixel_dx",
+           "euclid_subpixel_dy", "ix_tract", "iy_tract", "x_tract", "y_tract", "euclid_ra", "euclid_dec",
+           "psf_sigma_i", "psf_e1_i", "psf_e2_i", "resolution_i")
+META_D1 = ("object_id", "tract", "patch", "snr_i", "snr_vis_aper", "euclid_vis_mag", "rubin_subpixel_dx",
+           "rubin_subpixel_dy", "euclid_subpixel_dx", "euclid_subpixel_dy", "astrometric_west_arcsec",
+           "astrometric_north_arcsec", "x_tract", "y_tract", "psf_sigma_i", "psf_e1_i", "psf_e2_i", "resolution_i")
+
+
+def note(msg):
+    print(f"[{time.time() - T0:7.1f} s] {msg}", flush=True)
+
+
+def d2_candidates(cfg, split):
+    # the campaign's D2 targets of the split that are unrecognized blends with a located partner
+    from dp2_cutouts.deblend import data
+    ds = data.D2Batches(cfg, split, 1, False)
+    meta = ds.st.meta
+    rows = np.asarray(ds.rows_all, int)
+    m = meta.iloc[rows]
+    ok = np.ones(len(rows), bool)
+    info = dict(selected=int(len(rows)))
+    if "n_rubin_in_group" in m:
+        ok &= m["n_rubin_in_group"].to_numpy(int) == 1
+    info["one_rubin_object"] = int(ok.sum())
+    if "partner_euclid_object_id" in m:
+        ok &= m["partner_euclid_object_id"].to_numpy(np.int64) >= 0
+    info["single_partner"] = int(ok.sum())
+    part = partner_table(meta, m)
+    exact = np.isfinite(part["euclid_ra"].to_numpy(float))
+    approx = m["partner_kept"].to_numpy(bool) if "partner_kept" in m else np.zeros(len(m), bool)
+    ok &= exact | approx
+    info["partner_located"] = int(ok.sum())
+    info["partner_exact"] = int((ok & exact).sum())
+    return rows[ok], info, ds
+
+
+def partner_table(meta, m):
+    import pandas as pd
+    if "partner_euclid_object_id" not in m or "euclid_ra" not in meta:
+        return pd.DataFrame(dict(euclid_ra=np.full(len(m), np.nan), euclid_dec=np.full(len(m), np.nan)))
+    pos = meta.drop_duplicates("euclid_object_id").set_index("euclid_object_id")[["euclid_ra", "euclid_dec"]]
+    return pos.reindex(m["partner_euclid_object_id"].to_numpy(np.int64)).reset_index(drop=True)
+
+
+def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=32, k_cal=16, chunk=16, seed=0,
+        out=None, count=False, allow_unfinished=()):
+    import pandas as pd
+
+    from dp2_cutouts.deblend import data
+    d = ac.cache_dir(cfg, out)
+    rng = np.random.default_rng(seed)
+    plan = {}
+    for sp in d2_splits:
+        rows, info, ds = d2_candidates(cfg, sp)
+        note(f"D2 {sp}: {info}")
+        plan[("d2", sp)] = (np.sort(rng.choice(rows, size=min(int(n_d2), len(rows)), replace=False)), ds)
+    if n_d1:
+        ds1 = data.D1Batches(cfg, d1_split, 1, False)
+        r1 = np.asarray(ds1.rows_all, int)
+        note(f"D1 {d1_split}: {len(r1)} isolated galaxies")
+        plan[("d1", d1_split)] = (np.sort(rng.choice(r1, size=min(int(n_d1), len(r1)), replace=False)), ds1)
+    if count:
+        return {f"{a}_{b}": int(len(v[0])) for (a, b), v in plan.items()}
+    from keras import ops
+
+    from dp2_cutouts.deblend import evaluate
+    camp = evaluate.Campaign(cfg, allow_unfinished=tuple(allow_unfinished))
+    need = [s for s in ("k1", "k2", "A", "B") if s in camp.missing]
+    if need:
+        raise RuntimeError(f"stages not trained: {need} (K2 unfinished: --allow-unfinished k2, previews only)")
+    k1e, k1d = camp.parts["k1"]
+    k2d = camp.parts["k2"]
+    vs = float(cfg["euclid"]["pixel_scale"])
+    vis = list(cfg["euclid"]["bands"]).index(cfg["deblend"]["euclid_band"])
+    from dp2_cutouts.deblend.evaluate import psf_sigma_arcsec_from_fwhm
+    vis_psf_px = psf_sigma_arcsec_from_fwhm(cfg["euclid"].get("vis_psf_fwhm", 0.16)) / vs
+    n_r, b_r, n_e = int(cfg["rubin"]["stamp_px"]), len(cfg["rubin"]["bands"]), int(cfg["euclid"]["stamp_px"])
+    res = {}
+    for (dset, sp), (rows, ds_all) in plan.items():
+        if not len(rows):
+            continue
+        st = ds_all.st
+        meta = st.meta
+        cls = data.D2Batches if dset == "d2" else data.D1Batches
+        ds = cls(cfg, sp, int(chunk), False, indices=rows)
+        p_in, p_flux, p_w, p_psf = ("x_in", "x_flux", "x_w", "x_psf") if dset == "d2" else \
+            ("r_in", "r_flux", "r_w", "r_psf")
+        acc = {}
+
+        def put(key, v):
+            acc.setdefault(key, []).append(np.asarray(v))
+        for bi in range(len(ds)):
+            x, _ = ds[bi]
+            br = np.asarray(ds.rows(bi), int)
+            m = meta.iloc[br].reset_index(drop=True)
+            cond = x.get(p_psf)
+            # teacher: K1 posterior of the VIS target, decoded by K2 (Rubin) and K1 (VIS)
+            mu, lv = camp.post(k1e, x["e_in"])
+            put("z_teacher_mu", mu)
+            put("z_teacher_lv", lv)
+            put("rubin_teacher", camp.decode(k2d, mu, camp.sr, cond))
+            put("vis_teacher", camp.decode(k1d, mu, camp.se)[..., 0])
+            # students: K draws from the Rubin input alone
+            for run in ("A", "B"):
+                z, imgs = camp.samplers[run](x[p_in], int(k), cond=cond)
+                z = np.asarray(z)
+                imgs = np.asarray(imgs)
+                put(f"z_{run}", z)
+                put(f"rubin_{run}_mean", imgs.mean(1))
+                put(f"rubin_{run}_std", imgs.std(1))
+                put(f"rubin_{run}_draws", imgs[:, :2])
+                B, K, dd = z.shape
+                v = camp.decode(k1d, z.reshape(B * K, dd), camp.se)[..., 0].reshape(B, K, n_e, n_e)
+                put(f"vis_{run}_mean", v.mean(1))
+                put(f"vis_{run}_std", v.std(1))
+                put(f"_rubin_{run}_cal", imgs[:, :k_cal, ..., ac.IB])
+                put(f"_vis_{run}_cal", v[:, :k_cal])
+            put("rubin_obs", x[p_flux])
+            put("rubin_w", x[p_w])
+            put("vis_raw", st.take("euclid_flux", br)[..., vis])
+            put("vis_ivar", st.take("euclid_ivar", br)[..., vis])
+            put("vis_fill", st.take("euclid_fill", br) if "euclid_fill" in st.names()
+                else np.zeros((len(br), n_e, n_e), bool))
+            put("vis_w_target", x["e_w"][..., 0])
+            put("rows", br)
+            for c in (META_D2 if dset == "d2" else META_D1):
+                if c in m:
+                    v = m[c].to_numpy()
+                    put(f"meta_{c}", v.astype(str) if v.dtype == object else
+                        (v.astype(np.int64) if v.dtype.kind in "iu" else v.astype(float)))
+            if dset == "d2":
+                part = partner_table(meta, m)
+                put("meta_partner_ra", part["euclid_ra"].to_numpy(float))
+                put("meta_partner_dec", part["euclid_dec"].to_numpy(float))
+            note(f"{dset} {sp}: batch {bi + 1}/{len(ds)}")
+        c = {kk: np.concatenate(v) for kk, v in acc.items()}
+        mm = pd.DataFrame({kk[5:]: v for kk, v in c.items() if kk.startswith("meta_")})
+        if dset == "d2":
+            pos = ac.positions_d2(mm, pd.DataFrame(dict(euclid_ra=c["meta_partner_ra"],
+                                                        euclid_dec=c["meta_partner_dec"])), n_r, n_e, vs)
+            c.update(pos_t_r=pos["t_r"], pos_p_r=pos["p_r"], pos_t_e=pos["t_e"], pos_p_e=pos["p_e"],
+                     sep_arcsec=pos["sep_arcsec"], angle=pos["angle"], partner_exact=pos["exact"])
+        else:
+            cr, ce = (n_r - 1) / 2.0, (n_e - 1) / 2.0
+            g = lambda kk: mm[kk].to_numpy(float) if kk in mm else np.zeros(len(mm))  # noqa: E731
+            c.update(pos_t_r=np.stack([cr + g("rubin_subpixel_dx"), cr + g("rubin_subpixel_dy")], 1),
+                     pos_t_e=np.stack([ce + (g("euclid_subpixel_dx") if "euclid_subpixel_dx" in mm else -0.5),
+                                       ce + (g("euclid_subpixel_dy") if "euclid_subpixel_dy" in mm else -0.5)], 1))
+        # calibration: the shapes of k_cal single draws (Rubin i, VIS) at the target position
+        sig = c["meta_psf_sigma_i"] / ac.RS if "meta_psf_sigma_i" in c else np.full(len(c["rows"]), 3.5)
+        pe1 = c.get("meta_psf_e1_i", np.zeros(len(sig)))
+        pe2 = c.get("meta_psf_e2_i", np.zeros(len(sig)))
+        for run in ("A", "B"):
+            for side in ("rubin", "vis"):
+                imgs = c.pop(f"_{side}_{run}_cal")
+                N, Kc = imgs.shape[:2]
+                items = []
+                for i in range(N):
+                    xy = c["pos_t_r"][i] if side == "rubin" else c["pos_t_e"][i]
+                    wgt = np.ones(imgs.shape[2:], bool)
+                    for j in range(Kc):
+                        if side == "rubin":
+                            items.append((imgs[i, j], wgt, xy, float(sig[i]), float(pe1[i]), float(pe2[i])))
+                        else:
+                            items.append((imgs[i, j], wgt, xy, float(vis_psf_px)))
+                sh = ac.shapes_at_many(items)
+                for q in ("e1_rg", "e2_rg", "sigma"):
+                    c[f"cal_{side}_{run}_{q}"] = np.array([s[q] for s in sh], float).reshape(N, Kc)
+            note(f"{dset} {sp}: calibration shapes of {run} measured")
+        for kk in list(c):                      # float16 for the spreads and single draws only (not the residuals)
+            if kk.endswith(("_std", "_draws")):
+                c[kk] = c[kk].astype(np.float16)
+        c.update(k=np.int64(k), k_cal=np.int64(k_cal), vis_psf_px=np.float64(vis_psf_px), vs=np.float64(vs),
+                 unfinished=np.array(camp.unfinished, dtype=str))
+        p = ac.cache_path(d, dset, sp)
+        np.savez_compressed(p, **c)
+        res[f"{dset}_{sp}"] = dict(n=int(len(c["rows"])), path=str(p))
+        note(f"{dset} {sp}: {len(c['rows'])} examples cached in {p}")
+    return res
+
+
+def main():
+    from dp2_cutouts.mlconfig import MLConfig
+    ap = argparse.ArgumentParser()
+    ap.add_argument("config")
+    ap.add_argument("--n-d2", type=int, default=300)
+    ap.add_argument("--n-d1", type=int, default=300)
+    ap.add_argument("--d2-splits", nargs="+", default=["val", "test"])
+    ap.add_argument("--d1-split", default="test")
+    ap.add_argument("--k", type=int, default=32)
+    ap.add_argument("--k-cal", type=int, default=16)
+    ap.add_argument("--chunk", type=int, default=16)
+    ap.add_argument("--out")
+    ap.add_argument("--count", action="store_true")
+    ap.add_argument("--allow-unfinished", nargs="*", default=[])
+    a = ap.parse_args()
+    r = run(MLConfig.load(a.config), a.n_d2, a.n_d1, tuple(a.d2_splits), a.d1_split, a.k, a.k_cal, a.chunk, 0, a.out,
+            a.count, a.allow_unfinished)
+    print(r)
+
+
+if __name__ == "__main__":
+    main()

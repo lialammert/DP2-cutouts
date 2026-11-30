@@ -2147,3 +2147,48 @@ def test_previews_from_the_best_checkpoint_of_a_run_still_training(cfg, tmp_path
                         "--allow-unfinished", "k2"], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr[-2000:]
     assert "still training: ['k2']" in r.stdout and (tmp_path / "g.pdf").exists()
+
+
+def test_ab_evaluation_plan_runs_on_the_tiny_campaign(cfg, tmp_path):
+    # ab_predict.py (one pass of the models, cached), ab_eval.py (central galaxy, VIS decoding of the student latents)
+    # and unrecognized_blends.py (blind detection in the residuals, matching radius fixed on val, partner morphology,
+    # stacking, D1 controls) on the tiny datasets (2026-11-30): they run end to end and write their outputs.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import train
+    for st in ("k1", "k2", "A", "B"):
+        if not (train.run_dir(cfg, st) / "DONE").exists():
+            train.train(cfg, st, max_steps=2)
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    names = ("plot_k1_ellipticity", "flat8_limits", "ab_common", "ab_predict", "ab_eval", "unrecognized_blends")
+    try:
+        mods = {}
+        for name in names:
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        cnt = mods["ab_predict"].run(cfg, n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", out=tmp_path,
+                                     count=True)
+        assert cnt["d2_val"] > 0 and cnt["d1_val"] > 0
+        r = mods["ab_predict"].run(cfg, n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=4, k_cal=3, chunk=4,
+                                   out=tmp_path)
+        assert set(r) == {"d2_val", "d1_val"}
+        c = np.load(tmp_path / "cache_d2_val.npz")
+        assert {"rubin_A_mean", "vis_B_std", "z_A", "pos_p_r", "cal_vis_A_e1_rg", "vis_fill"} <= set(c.files)
+        assert c["z_A"].shape[1] == 4 and c["cal_vis_A_e1_rg"].shape[1] == 3
+        ev = mods["ab_eval"].run(cfg, sets=("d2_val", "d1_val"), n_gallery=2, out=tmp_path)
+        assert "vis" in ev["d2_val"] and "by_snr" in ev["d1_val"]["rubin"]["A"]
+        fit = mods["unrecognized_blends"].run(cfg, fit=True, out=tmp_path, val="val")
+        assert 0.1 <= fit["radius_arcsec"] <= 2.0
+        ub = mods["unrecognized_blends"].run(cfg, thresholds=(3.0, 5.0), n_gallery=2, out=tmp_path, test="val",
+                                             d1_split="val")
+        assert set(ub["detection"]) == {"obs", "teacher", "A", "B"} and "stacking" in ub
+        assert (tmp_path / "figures" / "ub_recovery.png").exists() and (tmp_path / "figures" / "d2_val_gallery.png").exists()
+    finally:
+        sys.path.remove(str(d_))
+        for name in names:
+            sys.modules.pop(name, None)
