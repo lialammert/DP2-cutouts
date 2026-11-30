@@ -476,8 +476,12 @@ deblend:
   # deblend.c1.init_from=dbl3_c1 deblend.c1.keep_start_if_best=true deblend.c1.kl_warmup_frac=0.0
   # deblend.c1.train.{epochs: 2, learning_rate: 3.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1,
   # early_stopping_patience: 2}.
+  # (frame_offset, init_from, keep_start_if_best and the train keys below are written out, at the values dbl3_c1 ran
+  # with, so that --set can change them: an override of an absent key is refused.)
   c1: {embed: 128, fusion: [256], beta: 1.0, kl_warmup_frac: 0.1, weight_r: 1.0, weight_e: 1.0, encoder: flat8,
-       train: {gpus: 4, global_clipnorm: 6.68e+5}}           # pilot: Q50 1.3e5, Q99 1.9e6, max 2.3e6
+       frame_offset: false, init_from: null, keep_start_if_best: false,
+       train: {gpus: 4, global_clipnorm: 6.68e+5,            # pilot: Q50 1.3e5, Q99 1.9e6, max 2.3e6
+               epochs: 20, learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, early_stopping_patience: 10}}
   # lambda_d1 auto: 1 for 500 updates, gradient norms measured over the next 200, ramp to their median ratio over
   # 200, then fixed (models.LAMBDA_PROTOCOL; <run>/lambda_d1.json); checkpoints counted from then on.
   c2: {embed: 128, fusion: [256], lambda_d1: auto,
