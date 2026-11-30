@@ -2444,6 +2444,13 @@ def test_bgeo_pullback_metrics_match_finite_differences(cfg, tmp_path):
         t1 = rel["test1_sensitivity"]
         assert t1["n_galaxies"] == 4 and {"de", "dsize", "dcentroid", "dflux"} <= set(t1)
         assert "correlations" in rel["test2_relevance"] or "missing" not in rel["test2_relevance"]
+        # orientation_bias.py runs on what exists (here: no audit shapes, no Test 1 pickles: reported missing)
+        spec = importlib.util.spec_from_file_location("orientation_bias", d_ / "orientation_bias.py")
+        mods["orientation_bias"] = importlib.util.module_from_spec(spec)
+        sys.modules["orientation_bias"] = mods["orientation_bias"]
+        spec.loader.exec_module(mods["orientation_bias"])
+        ob = mods["orientation_bias"].run(cfg, cache=tmp_path / "abB", out=tmp_path / "ob", split="val", t1=tmp_path)
+        assert {"selection_retention_d2_catalogue", "b_errors"} <= set(ob)
     finally:
         for name in mods:
             sys.modules.pop(name, None)
