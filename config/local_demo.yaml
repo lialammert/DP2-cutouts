@@ -51,6 +51,7 @@ cuts:
   shape_band: i
   sky_tries: 5000          # empty-sky window attempts per stamp
   seed: 12345
+  fill_center_max: 0.2      # masking: maximum masked fraction inside the target's half-light ellipse
 
 # Companion masking. "ellipse": half-light ellipse, as in the recipe. "footprint" (deviation from the recipe,
 # validated on 2026-11-06): the half-light ellipse left the bright wings of companions around sky-filled holes.
@@ -64,7 +65,7 @@ masking:
 
 # Packaging: cuts applied to the final dataset and planes counted in the MMU boolean mask.
 package:
-  apply: [cut1, cut2, in_region, cut3, cut4, cut5, cut6, cut7, cut8, mask]
+  apply: [cut1, cut2, in_region, cut3, cut4, cut5, cut6, cut7, cut8, mask,, psf, fill]
   mmu_mask_planes: [NO_DATA, SATURATED, COSMIC_RAY, INTERPOLATED, DETECTION_EDGE]
   max_rows_per_file: 500
 
