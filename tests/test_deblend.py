@@ -3036,6 +3036,7 @@ def test_hrvae_stage1a_targets_gradients_overfit(cfg, tmp_path):
     import keras
     from dp2_cutouts.deblend import hrdata, train
     from dp2_cutouts.deblend.models import hr_grad_audit
+    _partner_table(cfg)                       # the foreign-source masking reads the companions (2026-12-01)
     rng = np.random.default_rng(0)
     fill = np.zeros((1, 33, 33), bool)
     fill[0, 10:20, 20:30] = True

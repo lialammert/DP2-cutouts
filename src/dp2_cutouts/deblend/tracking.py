@@ -49,7 +49,11 @@ def images_enabled():
 
 # (observed key, model output key, channel, title) of the reconstructions shown, when both keys exist.
 PANELS = (("r_flux", "mean", 3, "Rubin i"), ("e_flux", "mean", 0, "VIS"), ("r_flux", "mean_r", 3, "Rubin i"),
-          ("e_flux", "mean_e", 0, "VIS"), ("d2_e_flux", "mean_e", 0, "VIS of the D2 target"))
+          ("e_flux", "mean_e", 0, "VIS"), ("d2_e_flux", "mean_e", 0, "VIS of the D2 target"),
+          # HR-VAE Stage 1A (2026-12-01): scene vs E_c^ + E_r^, central target vs E_c^, residual target vs E_r^
+          ("d2_e_scene", "scene_d2", 0, "HR D2 scene | central + residual"), ("d2_e_c", "ec_d2", 0, "HR D2 central"),
+          ("d2_e_r", "er_d2", 0, "HR D2 residual"), ("d1_e_scene", "scene_d1", 0, "HR D1 scene | central + residual"),
+          ("d1_e_r", "er_d1", 0, "HR D1 residual (target 0)"))
 
 
 def panels(x, out, rubin_scale=None, vis_input=False):

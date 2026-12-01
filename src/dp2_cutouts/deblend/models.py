@@ -1360,7 +1360,7 @@ class HRVAE1AModel(Tracked):
             er = er * self.scale
             out.update({f"{k}_{name}": v for k, v in dict(mu_c=mu_c, lv_c=lv_c, mu_r=mu_r, lv_r=lv_r, ec=ec,
                                                           er=er, lv_c0=lv_c0, lv_r0=lv_r0, z_c=z_c, z_r=z_r,
-                                                          raw_c=raw_c, raw_r=raw_r).items()})
+                                                          raw_c=raw_c, raw_r=raw_r, scene=ec + er).items()})
         return out
 
     def terms(self, x, out):
