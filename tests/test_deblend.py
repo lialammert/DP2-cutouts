@@ -2983,3 +2983,39 @@ def test_hrvae_masks_check_runs(cfg, tmp_path):
     finally:
         for name in mods:
             sys.modules.pop(name, None)
+
+
+def test_hrvae_contamination_profiles(cfg, tmp_path):
+    # HR-VAE step 0b (2026-12-01): elliptical profiles recover the central flux falling in the companion's mask and the
+    # companion's wings left outside it, on two noiseless Gaussian galaxies (exact sums known), and run on the toy D2
+    import importlib.util
+    import sys
+    from pathlib import Path
+    _partner_table(cfg)
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("ab_common", "hrvae_masks_check", "hrvae_contamination"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        hc = mods["hrvae_contamination"]
+        n = 119
+        yy, xx = np.indices((n, n))
+        c0, p0 = (59.0, 59.0), (71.0, 59.0)
+        C = 100 * np.exp(-(((xx - c0[0]) / 4.0) ** 2 + ((yy - c0[1]) / 2.5) ** 2) / 2)
+        P = 60 * np.exp(-np.hypot(xx - p0[0], yy - p0[1]) / 1.5)          # exponential disc (galaxy-like wings)
+        fill = np.hypot(xx - p0[0], yy - p0[1]) <= 5.0
+        o = hc.analyse_one(C + P, fill, np.zeros((n, n), bool), c0, p0)
+        assert o["frac_central_in_Mr"] == pytest.approx(C[fill].sum() / C.sum(), abs=0.01)
+        # the companion's wings beyond its segment come from an exponential extrapolation: conservative (higher)
+        exp_left = P[~fill].sum() / P.sum()
+        assert exp_left <= o["companion_left_in_Mc"] <= 1.4 * exp_left
+        assert o["central_rel_segment"] == pytest.approx(C[fill].sum() / (C + P)[fill].sum(), abs=0.02)
+        s = hc.run(cfg, "val", out=tmp_path)
+        assert s["n"] > 0 and "separation" in s["by"]
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
