@@ -67,13 +67,21 @@ class CFMSampler:
         self.nfe, self.method = int(nfe), method
         self.seed_gen = keras.random.SeedGenerator(seed)
 
-    def latents(self, x_in, k, cond=None, nfe=None, method=None):
+    @property
+    def needs_geometry(self):
+        # B-Oracle (2026-12-01): its student takes the blend geometry (geometry.py)
+        return hasattr(self.student, "geo_inputs")
+
+    def latents(self, x_in, k, cond=None, nfe=None, method=None, geo=None):
+        kw = dict(geo=ops.convert_to_tensor(np.asarray(geo, np.float32))) if self.needs_geometry else {}
+        if self.needs_geometry and geo is None:
+            raise ValueError("B-Oracle samples need the blend geometry (geo=)")
         z = self.student.sample(np.asarray(x_in), None if cond is None else ops.convert_to_tensor(cond), int(k),
-                                int(nfe or self.nfe), method or self.method, self.seed_gen)
+                                int(nfe or self.nfe), method or self.method, self.seed_gen, **kw)
         return ops.convert_to_numpy(z)
 
-    def __call__(self, x_in, k, cond=None, nfe=None, method=None):
-        z = self.latents(x_in, k, cond, nfe, method)
+    def __call__(self, x_in, k, cond=None, nfe=None, method=None, geo=None):
+        z = self.latents(x_in, k, cond, nfe, method, geo)
         return z, _decode(self.decoder, self.scale, z, cond)
 
 

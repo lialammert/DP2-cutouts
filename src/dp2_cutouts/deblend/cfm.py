@@ -46,6 +46,31 @@ class VelocityField(keras.Model):
         return self.out(x)
 
 
+class GeoVelocityField(VelocityField):
+    # B-Oracle (2026-12-01): VelocityField whose context h ends with n_geo standardised geometry values; they enter the
+    # first hidden layer through their own kernel (no bias), added to the pre-activation of the original layer:
+    #   SiLU(W [z, t, h] + b + G g),  G = 0 at the start
+    # so that, with B's weights copied in, the field is exactly B's until G moves (the original layer keeps its
+    # shape and B's weights load unchanged).
+    def __init__(self, latent_dim=32, hidden=(128, 128), time_dim=0, n_geo=7, **kw):
+        super().__init__(latent_dim, hidden, time_dim, **kw)
+        self.n_geo = int(n_geo)
+        self.geo = layers.Dense(int(hidden[0]), use_bias=False, kernel_initializer="zeros", name="geo")
+
+    def call(self, z, t, h):
+        te = time_embedding(t, self.time_dim) if self.time_dim else t
+        g = h[:, -self.n_geo:]
+        x = ops.concatenate([z, te, h[:, :-self.n_geo]], axis=-1)
+        first = self.hidden[0]
+        if not first.built:
+            first.build(tuple(x.shape))
+        pre = ops.matmul(x, first.kernel) + first.bias + self.geo(g)
+        x = first.activation(pre)
+        for lay in self.hidden[1:]:
+            x = lay(x)
+        return self.out(x)
+
+
 def cfm_pair(z1, seed):
     # (z_t, t, u) for a batch of targets z1 (B, d).
     B = ops.shape(z1)[0]

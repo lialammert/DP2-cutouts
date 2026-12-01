@@ -44,7 +44,9 @@ def note(msg):
 def columns(cfg, dset):
     # only the metadata columns used (the whole D1 metadata, 1.5 M rows, does not fit a login node's memory)
     from dp2_cutouts.deblend import data
-    base = list(data.train_columns(cfg, dset)) + list(data.psf_columns(cfg)) + list(data.OFFSET_COLUMNS[dset])
+    from dp2_cutouts.deblend import geometry
+    base = list(data.train_columns(cfg, dset)) + list(data.psf_columns(cfg)) + list(data.OFFSET_COLUMNS[dset]) + \
+        list(geometry.D2_COLUMNS if dset == "d2" else geometry.D1_COLUMNS) + list(data.SHAPE_COLUMNS)
     extra = META_D2 + ("partner_kept", "partner_dx_px", "partner_dy_px") if dset == "d2" else META_D1
     return list(dict.fromkeys(base + list(extra)))
 
@@ -119,6 +121,8 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
     from dp2_cutouts.deblend.evaluate import psf_sigma_arcsec_from_fwhm
     vis_psf_px = psf_sigma_arcsec_from_fwhm(cfg["euclid"].get("vis_psf_fwhm", 0.16)) / vs
     n_r, b_r, n_e = int(cfg["rubin"]["stamp_px"]), len(cfg["rubin"]["bands"]), int(cfg["euclid"]["stamp_px"])
+    # B-Oracle standing for B (deblend.runs.B overridden, 2026-12-01): its samples take the true geometry
+    geo = any(getattr(camp.samplers.get(r), "needs_geometry", False) for r in students)
     res = {}
     for (dset, sp), (rows, ds_all) in plan.items():
         if not len(rows):
@@ -126,7 +130,7 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
         st = ds_all.st
         meta = st.meta
         cls = data.D2Batches if dset == "d2" else data.D1Batches
-        ds = cls(cfg, sp, int(chunk), False, indices=rows, meta_columns=columns(cfg, dset))
+        ds = cls(cfg, sp, int(chunk), False, indices=rows, meta_columns=columns(cfg, dset), geometry=geo)
         p_in, p_flux, p_w, p_psf = ("x_in", "x_flux", "x_w", "x_psf") if dset == "d2" else \
             ("r_in", "r_flux", "r_w", "r_psf")
         acc = {}
@@ -176,7 +180,8 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
             # students: K draws from the Rubin input alone; the shapes of k_cal single draws measured here, batch by
             # batch (keeping the draw images for the whole sample did not fit the job's memory at 3 000 galaxies)
             for run in students:
-                z, imgs = camp.samplers[run](x[p_in], int(k), cond=cond)
+                gk = dict(geo=x["geo"]) if getattr(camp.samplers[run], "needs_geometry", False) else {}
+                z, imgs = camp.samplers[run](x[p_in], int(k), cond=cond, **gk)
                 z = np.asarray(z)
                 imgs = rc(imgs)
                 put(f"z_{run}", z)
@@ -194,7 +199,8 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
                 items_e = [(v[i, j], ones_e, t_e[i], float(vis_psf_px)) for i in range(B) for j in range(Kc)]
                 for side, items in (("rubin", items_r), ("vis", items_e)):
                     sh = ac.shapes_at_many(items)
-                    for q in ("e1_rg", "e2_rg", "sigma"):
+                    # e1, e2: adaptive moments (2026-12-01: the convention of e1_vis / e2_vis, NoRecon's target)
+                    for q in ("e1_rg", "e2_rg", "sigma", "e1", "e2"):
                         put(f"cal_{side}_{run}_{q}", np.array([s_[q] for s_ in sh], float).reshape(B, Kc))
                 del imgs, v
             put("rubin_obs", x[p_flux])
@@ -207,7 +213,9 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
                 else np.zeros((len(br), n_e, n_e), bool))
             put("vis_w_target", x["e_w"][..., 0])
             put("rows", br)
-            for c_ in (META_D2 if dset == "d2" else META_D1):
+            if "geo" in x:
+                put("geo", x["geo"])
+            for c_ in (META_D2 if dset == "d2" else META_D1) + ("e1_vis", "e2_vis", "hsm_vis_ok"):
                 if c_ in m:
                     vv = m[c_].to_numpy()
                     put(f"meta_{c_}", vv.astype(str) if vv.dtype == object else

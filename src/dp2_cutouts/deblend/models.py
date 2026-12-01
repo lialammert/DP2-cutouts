@@ -1024,3 +1024,186 @@ class C3Model(Tracked):
                 total = total + w * t[f"cfm_{name}"]
         t["total_loss"] = total
         return t
+
+
+# ----------------------------------------------------------------------------- B-Oracle and NoRecon-CFM (2026-12-01)
+class OracleCFMStudent(CFMStudent):
+    # B-Oracle (Anna, 2026-12-01): Run B's student (flat8 context + PSF -> velocity field) given the true blend
+    # geometry measured in Euclid (geometry.py: central / companion positions, log flux ratio, log companion size,
+    # presence; raw (B, 7) values, standardised here with the training statistics kept as weights):
+    #   (1) two localisation maps (central, companion) at the resolution of the last ConvBlock's input (15 x 15 for
+    #       the Rubin stamps), Gaussians of one feature step (4 Rubin pixels) at the two positions, the companion's
+    #       zero where it is absent; injected before the last downsampling by a 3x3 convolution added to that block's
+    #       first convolution (= concatenated input channels), kernel zero at the start; localisation hints, not
+    #       flux-attribution masks;
+    #   (2) the 7 standardised values appended to the CFM context [embedding, PSF], entering the field's first layer
+    #       through their own zero kernel (cfm.GeoVelocityField).
+    # With B's weights copied in (oracle_from_b), the student is exactly B at the start.
+    def __init__(self, d=32, context=128, hidden=(128, 128), stats=None, time_dim=0, arch="flat8", n_in=59,
+                 geo_stats=None, **kw):
+        keras.Model.__init__(self, **kw)
+        from . import geometry
+        from .layers import FLAT8, make_embedder
+        if arch != "flat8":
+            raise ValueError("B-Oracle needs the flat8 backbone (its maps enter before the last downsampling)")
+        self.context = make_embedder(arch, "rubin", int(context), name="context")
+        self.field = cfm.GeoVelocityField(d, hidden, time_dim, geometry.N_GEO, name="field")
+        self.stats = stats
+        levels = len(FLAT8["rubin"]["filters"]) - 1
+        c, self.m = geometry.feature_centres(int(n_in), levels)
+        self.centres = c.astype(np.float32)
+        self.map_sigma = float(c[1] - c[0]) if len(c) > 1 else 1.0
+        self.geo_conv = layers.Conv2D(int(FLAT8["rubin"]["filters"][-1]), 3, padding="same", use_bias=False,
+                                      kernel_initializer="zeros", name="geo_conv")
+        gs = geo_stats or dict(pos_scale=1.0, mean=[0.0, 0.0], std=[1.0, 1.0])
+        cst = keras.initializers.Constant
+        self.pos_scale = self.add_weight(shape=(), initializer=cst(float(gs["pos_scale"])), trainable=False,
+                                         name="pos_scale")
+        self.g_mean = self.add_weight(shape=(2,), initializer=cst(np.asarray(gs["mean"], np.float32)),
+                                      trainable=False, name="g_mean")
+        self.g_std = self.add_weight(shape=(2,), initializer=cst(np.asarray(gs["std"], np.float32)),
+                                     trainable=False, name="g_std")
+
+    def geo_inputs(self, geo):
+        # raw (B, 7) -> standardised (B, 7), maps (B, m, m, 2) (rows = y, columns = x)
+        geo = ops.cast(geo, "float32")
+        pres = geo[:, 6:7]
+        pos = geo[:, 0:4] / self.pos_scale
+        sc = (geo[:, 4:6] - self.g_mean) / self.g_std
+        std = ops.concatenate([pos[:, 0:2], pos[:, 2:4] * pres, sc * pres, pres], axis=-1)
+        c = ops.convert_to_tensor(self.centres)
+        s2 = 2.0 * self.map_sigma ** 2
+
+        def blob(x, y):
+            gx = ops.exp(-((c[None, :] - x[:, None]) ** 2) / s2)          # (B, m) along the columns
+            gy = ops.exp(-((c[None, :] - y[:, None]) ** 2) / s2)          # (B, m) along the rows
+            return gy[:, :, None] * gx[:, None, :]
+        maps = ops.stack([blob(geo[:, 0], geo[:, 1]), blob(geo[:, 2], geo[:, 3]) * pres[:, :, None]], axis=-1)
+        return std, maps
+
+    def embed(self, x_in, cond=None, geo=None, training=False):
+        std, maps = self.geo_inputs(geo)
+        h = self.context(x_in, cond=cond, training=training, extra=self.geo_conv(maps))
+        return ops.concatenate([h, std], axis=-1)
+
+    def call(self, x_in, cond=None, geo=None, training=False):
+        h = self.embed(x_in, cond, geo, training)
+        if not self.field.built:
+            n = ops.shape(h)[0]
+            self.field(ops.zeros((n, self.field.d)), ops.zeros((n, 1)), h)
+        return h
+
+    def sample(self, x_in, cond, k, nfe, method, seed, geo=None):
+        h = self.embed(x_in, cond, geo, training=False)
+        return cfm.sample(self.field, h, k, nfe, method, seed, self.stats)
+
+
+def oracle_from_b(oracle, b_student):
+    # B's weights into B-Oracle (both built): the context and every field layer as they are; geo_conv and the field's
+    # geometry kernel stay zero.
+    oracle.context.set_weights(b_student.context.get_weights())
+    for a, b in zip(oracle.field.hidden, b_student.field.hidden):
+        a.set_weights(b.get_weights())
+    oracle.field.out.set_weights(b_student.field.out.get_weights())
+    for v in (oracle.geo_conv.kernel, oracle.field.geo.kernel):
+        if float(np.max(np.abs(ops.convert_to_numpy(v)))) != 0.0:
+            raise RuntimeError("B-Oracle: the geometry kernels must start at zero")
+
+
+class RunBOracleModel(Tracked):
+    # B-Oracle: Run B's loss (CFM on draws of the frozen K1 teacher, D2 + lambda_replay D1, no auxiliary loss), the
+    # student given the true geometry (x[p + "geo"], D4-transformed by the loader; D1: the central only).
+    def __init__(self, k1_encoder, student, lambda_replay=1.0, seed=0, **kw):
+        super().__init__(**kw)
+        self.teacher = k1_encoder
+        self.teacher.trainable = False
+        self.student = student
+        self.lambda_replay = float(lambda_replay)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1"])
+
+    def grad_groups(self):
+        geo = self.student.geo_conv.trainable_variables + self.student.field.geo.trainable_variables
+        ids = {id(v) for v in geo}
+        return dict(backbone=self.student.context.trainable_variables,
+                    field=[v for v in self.student.field.trainable_variables if id(v) not in ids], geo=geo)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            mu, lv = self.teacher(x[p + "e_in"], training=False)
+            mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+            out[f"h_{name}"] = self.student(x[p + side + "_in"], cond=x.get(p + side + "_psf"), geo=x[p + "geo"],
+                                            training=training)
+            _cfm_targets(out, name, x, p, training, self.student.stats, self.seed_gen, mu, lv)
+        return out
+
+    def loss_terms(self, x, out, training=False):
+        t, total = {}, 0.0
+        for name, w in (("d2", 1.0), ("d1", self.lambda_replay)):
+            if f"h_{name}" in out:
+                t[f"cfm_{name}"] = _cfm_loss(self.student.field, out, name, self.seed_gen)
+                total = total + w * t[f"cfm_{name}"]
+        t["total_loss"] = total
+        return t
+
+
+def _masked_mean(v, ok):
+    return ops.sum(v * ok) / ops.maximum(ops.sum(ok), 1.0)
+
+
+class RunNoReconModel(Tracked):
+    # NoRecon-CFM (Anna, 2026-12-01): direct probabilistic inference of the central's observed VIS ellipticity, end
+    # to end, no VAE, no teacher latent, no decoder: Rubin blend -> flat8 CNN -> embedding 128 + PSF -> CFM in 2-D ->
+    # (e1, e2). Flow matching on the VIS adaptive-moment distortion of the central (data.shape_targets_of: e1_vis,
+    # e2_vis, valid measurements only, D4-turned as spin 2), standardised with the training statistics (stats):
+    #   z0 ~ N(0, I_2), z1 = (e - mean) / std, z_t = (1 - t) z0 + t z1, L = |v(z_t, t, h) - (z1 - z0)|^2
+    # averaged over the examples with a valid target, D2 + lambda_replay D1. Validation: M fixed (t, z0) per example
+    # (the loader's cfm_u, cfm_z0). The draws estimate the distribution of the observed (noisy) VIS ellipticity, not
+    # of the intrinsic one.
+    def __init__(self, student, lambda_replay=1.0, seed=0, **kw):
+        super().__init__(**kw)
+        self.student = student
+        self.lambda_replay = float(lambda_replay)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "n_valid_e_d2", "n_valid_e_d1"])
+
+    def grad_groups(self):
+        return dict(backbone=self.student.context.trainable_variables, field=self.student.field.trainable_variables)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            out[f"h_{name}"] = self.student(x[p + side + "_in"], cond=x.get(p + side + "_psf"), training=training)
+            y = x[p + "e_shape"]
+            ok = ops.cast(ops.all(ops.isfinite(y), axis=-1), "float32")
+            out[f"ok_{name}"] = ok
+            out[f"z1_{name}"] = cfm.standardise(ops.nan_to_num(y), self.student.stats) * ok[:, None]
+            if not training and (p + "cfm_u") in x:
+                out[f"u_{name}"], out[f"z0_{name}"] = x[p + "cfm_u"], x[p + "cfm_z0"]
+        return out
+
+    def _per_example(self, name, out):
+        f, z1, h = self.student.field, out[f"z1_{name}"], out[f"h_{name}"]
+        if f"u_{name}" in out:
+            u, z0 = out[f"u_{name}"], out[f"z0_{name}"]
+            B, M, d = ops.shape(z0)[0], z0.shape[1], z0.shape[2]
+            t = ((ops.convert_to_tensor(np.arange(M, dtype=np.float32))[None, :] + u) / float(M))[..., None]
+            zt = (1.0 - t) * z0 + t * z1[:, None, :]
+            hh = ops.reshape(ops.repeat(h[:, None, :], M, axis=1), (B * M, ops.shape(h)[-1]))
+            v = f(ops.reshape(zt, (B * M, d)), ops.reshape(t, (B * M, 1)), hh)
+            r = ops.reshape(v, (B, M, d)) - (z1[:, None, :] - z0)
+            return ops.mean(ops.square(r), axis=(1, 2))
+        zt, t, u = cfm.cfm_pair(z1, self.seed_gen)
+        return ops.mean(ops.square(f(zt, t, h) - u), axis=-1)
+
+    def loss_terms(self, x, out, training=False):
+        t, total = {}, 0.0
+        for name, w in (("d2", 1.0), ("d1", self.lambda_replay)):
+            if f"h_{name}" in out:
+                ok = out[f"ok_{name}"]
+                t[f"cfm_{name}"] = _masked_mean(self._per_example(name, out), ok)
+                t[f"n_valid_e_{name}"] = ops.sum(ok)
+                total = total + w * t[f"cfm_{name}"]
+        t["total_loss"] = total
+        return t

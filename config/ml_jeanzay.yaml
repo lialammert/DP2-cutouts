@@ -356,7 +356,7 @@ deblend:
   # input, the extra encoder updates and the amplitude / morphology factorisation are dropped (their runs kept).
   runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
          c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12, b2: dbl3_b2, b3: dbl3_b3,
-         a2: dbl3_a2}
+         a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
     max_queued: 32                 # jobs of the user in the GPU QoS before the campaign waits (the dev QoS refused
@@ -513,6 +513,25 @@ deblend:
        pixel_noise: analytic, remat: false,
        train: {learning_rate: 3.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1, epochs: 5, early_stopping_patience: 5,
                global_clipnorm: 21.2}}
+  # B-Oracle (2026-12-01, Anna; by hand: dp2-ml <cfg> deblend-train boracle): Run B resumed from its best checkpoint
+  # (backbone + CFM field, all trainable; B's architecture, latent standardisation, replay 50 / 50, selections, D4,
+  # EMA and validation triplets read from dbl3_runB's run.json), given the true blend geometry measured in Euclid
+  # (deblend/geometry.py: central and companion positions in the Rubin frame, log VIS flux ratio, log companion size,
+  # presence; D1: the central only): two localisation maps injected before the last downsampling (3x3 convolution,
+  # zero at the start) and the 7 standardised values in the CFM context (zero kernel): exactly B at the start
+  # (ema_start_check). B's CFM loss only, no auxiliary term. Needs <D2>/partner_geometry.parquet
+  # (scripts/inspect/partner_geometry.py). An oracle: the true geometry is also given at evaluation.
+  # lr: B's peak (the zero kernels must learn), short warm-up (the EMA copies the weights during it), cosine to 1 %.
+  boracle: {train: {learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 30,
+                    early_stopping_patience: 6, global_clipnorm: 7.5}}
+  # NoRecon-CFM (2026-12-01, Anna; by hand: dp2-ml <cfg> deblend-train norecon): Rubin blend -> B's flat8 backbone
+  # (from B's best checkpoint, all trainable) -> embedding 128 + PSF -> a new CFM field (B's: 5 x 128, time
+  # embedding 32) on the central's observed VIS ellipticity (e1_vis, e2_vis: adaptive moments, valid only,
+  # D4-turned as spin 2), standardised with the training RMS per component (mean 0 by the D4 symmetry); no VAE, no
+  # teacher, no decoder, no Euclid input; replay 50 / 50, B's selections and EMA (copied during the warm-up).
+  norecon: {unphysical_batches: 4, unphysical_k: 16, unphysical_nfe: 20,
+            train: {learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 60,
+                    early_stopping_patience: 8, global_clipnorm: 7.5}}
   # C1 dbl3: Rubin flat8 and Euclid flat15 branches, each -> Dense 128 + PReLU (PSF after the Rubin one: 146 + 128),
   # the same fusion (Dense 256 + SiLU x 2), diagonal head and decoders (one latent draw for both); from scratch on
   # D1; NLL_Rubin + NLL_VIS + beta KL, unweighted. C2 and C3 take the architecture of the run they start from

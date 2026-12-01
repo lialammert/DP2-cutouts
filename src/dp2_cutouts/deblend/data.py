@@ -523,7 +523,8 @@ class D1Batches(Batches):
     # D1 examples: Rubin isolated R and Euclid isolated E. fields: which of "rubin", "euclid" to read.
     # meta_columns: metadata columns to load (None: all), shared between the loaders of one process.
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("rubin", "euclid"),
-                 mask_pool=None, mask_prob=0.0, meta_columns=None, val_noise=None, shape_targets=False, **kw):
+                 mask_pool=None, mask_prob=0.0, meta_columns=None, val_noise=None, shape_targets=False,
+                 geometry=False, **kw):
         self.st = Store(cfg.dataset_dir("d1"), meta_columns, shared=True)
         self.shapes = shape_targets_of(self.st.meta) if shape_targets else None
         self.keep, self.selection = d1_keep(cfg, self.st.meta)
@@ -546,6 +547,11 @@ class D1Batches(Batches):
         # ignore it; a training reads them only with deblend.c1.frame_offset, train_columns)
         self.off = frame_offset_raw(self.st.meta, cfg, "d1") \
             if "euclid" in self.fields and has_offset_columns(self.st.meta, "d1") else None
+        # B-Oracle (2026-12-01): the blend geometry (geometry.py; D1: the central's position only)
+        self.geo = None
+        if geometry:
+            from . import geometry as geo_
+            self.geo = geo_.raw_d1(self.st.meta)
 
     def __getitem__(self, i):
         rows = self.rows(i)
@@ -597,6 +603,9 @@ class D1Batches(Batches):
                 x["e_off"] = offset_features(self.off[rows], ks, fl)
         if self.shapes is not None:
             x["e_shape"] = aug_shape(self.shapes[rows], ks, fl)
+        if self.geo is not None:
+            from . import geometry as geo_
+            x["geo"] = geo_.augment(self.geo[rows], ks, fl)
         if not self.train and self.val_noise:
             x.update(fixed_draws(rows, self.val_noise, salt=1))
         return x, np.zeros((len(rows),), np.float32)
@@ -626,7 +635,7 @@ def aug_shape(e, ks, flips):
 class D2Batches(Batches):
     # D2 examples: Rubin blend X (input) and the masked Euclid central E_c (teacher input / likelihood target).
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("blend", "euclid"),
-                 meta_columns=None, val_noise=None, shape_targets=False, **kw):
+                 meta_columns=None, val_noise=None, shape_targets=False, geometry=False, **kw):
         self.st = Store(cfg.dataset_dir("d2"), meta_columns, shared=True)
         self.shapes = shape_targets_of(self.st.meta) if shape_targets else None
         self.centering = cfg["deblend"]["d2_centering"]
@@ -642,6 +651,11 @@ class D2Batches(Batches):
         self.psf, self.psf_stats = None, None
         if psf_enabled(cfg) and "blend" in self.fields:
             self.psf, self.psf_stats = psf_raw(self.st.meta, cfg), load_psf_stats(cfg)
+        # B-Oracle (2026-12-01): the blend geometry of every row (geometry.py, the partner table of the D2 folder)
+        self.geo = None
+        if geometry:
+            from . import geometry as geo_
+            self.geo = geo_.raw_d2(self.st.meta, geo_.load_partner_table(cfg), self.centering)
 
     def __getitem__(self, i):
         rows = self.rows(i)
@@ -679,6 +693,9 @@ class D2Batches(Batches):
                 x["e_in"], x["e_flux"], x["e_w"] = self.prep.euclid(f, iv, m, fill, rng)
         if self.shapes is not None:
             x["e_shape"] = aug_shape(self.shapes[rows], ks, fl)
+        if self.geo is not None:
+            from . import geometry as geo_
+            x["geo"] = geo_.augment(self.geo[rows], ks, fl)
         if not self.train and self.val_noise:
             x.update(fixed_draws(rows, self.val_noise, salt=2))
         return x, np.zeros((len(rows),), np.float32)

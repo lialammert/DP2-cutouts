@@ -56,13 +56,14 @@ from .layers import ConvDecoder
 from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, FactorizedRubinVAE, ImageEncoder,
                      AuxHead, ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel,
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
-                     RunBModel, halves)
+                     RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
 
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
-MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss")
+MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
+               boracle="val_cfm_d2", norecon="val_cfm_d2")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -268,13 +269,23 @@ def load_student(cfg, stage, d_run, d, s):
     m = s["model"]
     stats = json.loads((d_run / "latent_stats.json").read_text()) if (d_run / "latent_stats.json").exists() \
         else None
+    kw = {}
     if stage == "A":
         st = RubinBlendRegressor(d, m.get("embed", 128), float(m.get("dropout", 0.1)),
                                  str(m.get("encoder") or "conv"), name="student")
         st.stats = stats
+    elif m.get("geometry"):
+        # B-Oracle (2026-12-01), also when it stands for B (deblend.runs.B overridden): the geometry is an input
+        from . import geometry
+        st = OracleCFMStudent(d, m.get("context", 128), tuple(m.get("hidden", [128, 128])), stats,
+                              int(m.get("time_dim", 0)), str(m.get("encoder") or "conv"), n_r,
+                              json.loads((d_run / "geo_stats.json").read_text()), name="student")
+        kw = dict(geo=ops.zeros((1, geometry.N_GEO)))
+    elif m.get("shape_targets"):
+        st = _cfm_student(m, 2, stats)          # NoRecon-CFM: the flow runs on (e1, e2)
     else:
         st = _cfm_student(m, d, stats)
-    st(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+    st(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg), **kw)
     st.load_weights(str(d_run / "student_best.weights.h5"))
     st.trainable = False
     return st
@@ -507,7 +518,11 @@ def val_noise(stage, s):
     if stage in ("A", "a2"):
         sp = dict(eps_t=("normal", (d,)), a_masks=("uniform", (int(m.get("val_draws", 32)), int(m.get("embed", 128)))))
         return dict(d2=sp, d1=sp)
-    if stage in ("B", "c3", "b2", "b3"):
+    if stage == "norecon":
+        M = int(m.get("val_triplets", 8))
+        sp = dict(cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, 2)))
+        return dict(d2=sp, d1=sp)
+    if stage in ("B", "c3", "b2", "b3", "boracle"):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_eps=("normal", (M, d)), cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, d)))
         return dict(d2=sp, d1=sp)
@@ -531,9 +546,12 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     # every epoch of dbl2_rubin_vae_flat8 left the GPU at ~20 % for ~2.5 min while 20 000 val galaxies were read from
     # Lustre). Same batches in the same order (no `block`: validation rows keep their order), so the same results.
     vkw = {k: v for k, v in kw.items() if k != "block"}
-    shp = s["model"].get("aux") == "shape"
+    shp = s["model"].get("aux") == "shape" or bool(s["model"].get("shape_targets"))
+    geo = bool(s["model"].get("geometry"))
+    from . import geometry as geo_
     if which == "d1":
-        cols = tuple(data.train_columns(cfg, "d1")) + (data.SHAPE_COLUMNS if shp else ())
+        cols = tuple(data.train_columns(cfg, "d1")) + (data.SHAPE_COLUMNS if shp else ()) + \
+            (geo_.D1_COLUMNS if geo else ())
         vmin = tr.get("val_min_snr")
         if vmin is not None:
             cols = tuple(cols) + ("snr_i",)
@@ -560,11 +578,14 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         pool = s.get("mask_pool")
         prob = float(s["model"].get("mask_augment_prob", 0.0))
         return (data.D1Batches(cfg, "train", bs, True, seed, fields=fields, mask_pool=pool, mask_prob=prob,
-                               meta_columns=cols, shape_targets=shp, **kw),
+                               meta_columns=cols, shape_targets=shp, geometry=geo, **kw),
                 data.D1Batches(cfg, "val", bs, False, seed, indices=vidx, fields=fields, meta_columns=cols,
-                               val_noise=noise.get("d1"), shape_targets=shp, **vkw))
+                               val_noise=noise.get("d1"), shape_targets=shp, geometry=geo, **vkw))
     if which == "d2":
-        cols = tuple(data.train_columns(cfg, "d2")) + (data.SHAPE_COLUMNS if shp else ())
+        cols = tuple(data.train_columns(cfg, "d2")) + (data.SHAPE_COLUMNS if shp else ()) + \
+            (geo_.D2_COLUMNS if geo else ())
+        cols = tuple(dict.fromkeys(cols))
+        f2 = tuple(s.get("d2_fields", ("blend", "euclid")))
         st = data.Store(cfg.dataset_dir("d2"), cols, shared=True)
         keep, info = data.d2_keep(cfg, st.meta)
         print(f"D2 selection (deblend.d2_selection): {info or 'none'}")
@@ -573,9 +594,10 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         if mx and len(rows) > int(mx):
             rows = np.sort(np.random.default_rng(seed).choice(rows, int(mx), replace=False))
         rows = _trim(rows, g)
-        return (data.D2Batches(cfg, "train", bs, True, seed, meta_columns=cols, shape_targets=shp, **kw),
-                data.D2Batches(cfg, "val", bs, False, seed, indices=rows, meta_columns=cols,
-                               val_noise=noise.get("d2"), shape_targets=shp, **vkw))
+        return (data.D2Batches(cfg, "train", bs, True, seed, fields=f2, meta_columns=cols, shape_targets=shp,
+                               geometry=geo, **kw),
+                data.D2Batches(cfg, "val", bs, False, seed, indices=rows, fields=f2, meta_columns=cols,
+                               val_noise=noise.get("d2"), shape_targets=shp, geometry=geo, **vkw))
     if which == "mixed":
         # Balanced D2 / D1 batches (deblend.<stage>.d1_batch_size, default = batch_size): an epoch is one pass
         # over D2; the D1 batch of step i is batch i of D1's own order, reshuffled at every epoch.
@@ -603,8 +625,8 @@ def build(cfg, stage, s, seed, deps):
     sr, se = stats["rubin"]["scale"], stats["euclid"]["scale"]
     d, m = s["d"], s["model"]
     frozen, subs = {}, {}
-    if stage in ("b2", "b3"):
-        # B2 / B3 take B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
+    if stage in ("b2", "b3", "boracle", "norecon"):
+        # B2 / B3 (and B-Oracle, NoRecon-CFM: 2026-12-01) take B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
         # draws are set: the same fixed triplets as B, so that its start validates exactly as B's best checkpoint)
         s_b = json.loads((deps["B"] / "run.json").read_text())["settings"]
         for k in ("context", "hidden", "time_dim", "encoder", "standardise", "stats_batches", "replay", "lambda_replay",
@@ -731,6 +753,61 @@ def build(cfg, stage, s, seed, deps):
                            name="run_b3")
         frozen, subs = dict(k1_encoder=enc, shape_head=head), dict(student=student, aux=aux, shape_head=head)
         s["latent_stats"] = stats_b
+        s["init_from_run"] = str(deps["B"])
+    elif stage == "boracle":
+        # B-Oracle (2026-12-01, Anna): Run B's student from B's best checkpoint, trainable, given the true blend
+        # geometry measured in Euclid (models.OracleCFMStudent; geometry.py); B's loss, data, D4, replay and EMA;
+        # the geometry standardised with the training rows only (geo_stats.json); exactly B at the start.
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        stats_b = json.loads((deps["B"] / "latent_stats.json").read_text())
+        b_st = _cfm_student(m, d, stats_b)
+        b_st(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        b_st.load_weights(str(deps["B"] / "student_best.weights.h5"))
+        m["geometry"] = True
+        loaders = _loaders(cfg, s, replay, seed, noise=noise)
+        t2, t1 = (loaders[0].a, loaders[0].b) if replay == "mixed" else (loaders[0], None)
+        from . import geometry
+        gstats = geometry.stats(t2.geo[np.asarray(t2.rows_all, int)],
+                                t1.geo[np.asarray(t1.rows_all, int)] if t1 is not None else np.zeros((0, 7)))
+        print(f"B-Oracle geometry (train rows): {gstats}", flush=True)
+        student = OracleCFMStudent(d, int(m.get("context", 128)), tuple(m.get("hidden", [128, 128])), stats_b,
+                                   int(m.get("time_dim", 0)), str(m.get("encoder") or "conv"), n_r, gstats,
+                                   name="student")
+        student(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg), geo=ops.zeros((1, geometry.N_GEO)))
+        oracle_from_b(student, b_st)
+        student.trainable = True
+        model = RunBOracleModel(enc, student, float(m.get("lambda_replay", 1.0)), seed=seed, name="run_boracle")
+        frozen, subs = dict(k1_encoder=enc), dict(student=student)
+        s["latent_stats"], s["geo_stats"] = stats_b, gstats
+        s["init_from_run"] = str(deps["B"])
+    elif stage == "norecon":
+        # NoRecon-CFM (2026-12-01, Anna): B's flat8 backbone (embedding 128 + PSF) from B's best checkpoint, all
+        # trainable, and a new velocity field on the 2-D VIS ellipticity of the central (models.RunNoReconModel);
+        # no VAE, no teacher, no decoder: the loaders read the Rubin stamps and the shape targets only.
+        stats_b = json.loads((deps["B"] / "latent_stats.json").read_text())
+        b_st = _cfm_student(m, d, stats_b)
+        b_st(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        b_st.load_weights(str(deps["B"] / "student_best.weights.h5"))
+        m["shape_targets"] = True
+        s["fields"], s["d2_fields"] = ("rubin",), ("blend",)
+        loaders = _loaders(cfg, s, replay, seed, noise=noise)
+        t2, t1 = (loaders[0].a, loaders[0].b) if replay == "mixed" else (loaders[0], None)
+        e_all = [t2.shapes[np.asarray(t2.rows_all, int)]] + \
+            ([t1.shapes[np.asarray(t1.rows_all, int)]] if t1 is not None else [])
+        e_tr = np.concatenate(e_all)
+        e_tr = e_tr[np.all(np.isfinite(e_tr), 1)]
+        # D4 makes the training distribution symmetric (e -> -e under a quarter turn): mean 0, std = RMS per
+        # component of the valid training targets
+        estats = dict(mean=[0.0, 0.0], std=[float(np.sqrt(np.mean(e_tr[:, j] ** 2))) for j in (0, 1)],
+                      n=int(len(e_tr)), raw_mean=[float(v) for v in e_tr.mean(0)])
+        print(f"NoRecon-CFM targets (valid train VIS shapes): {estats}", flush=True)
+        student = _cfm_student(m, 2, estats)
+        student(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        student.context.set_weights(b_st.context.get_weights())
+        student.trainable = True
+        model = RunNoReconModel(student, float(m.get("lambda_replay", 1.0)), seed=seed, name="run_norecon")
+        frozen, subs = {}, dict(student=student)
+        s["latent_stats"] = estats
         s["init_from_run"] = str(deps["B"])
     elif stage == "a2":
         # A2 (2026-12-01): Run A's student (flat8 CNN, Dense 128, PSF, MC dropout, Dense 32) from A's best checkpoint,
@@ -977,7 +1054,35 @@ def aux_init(model, ds, m, run_dir=None, ridge=True):
     return dict(ridge=ridge, calibration={k: v for k, v in c.items() if k != "records"})
 
 
-def ema_start_check(cfg, model, opt, src, d, va):
+class UnphysicalDraws(keras.callbacks.Callback):
+    # NoRecon-CFM (2026-12-01): at the end of every epoch, the fraction of non-physical draws (|e| >= 1 for the
+    # distortion e = (a^2 - b^2) / (a^2 + b^2) of the adaptive moments) among k draws of the first n validation batches
+    # (EMA weights when they are used, Euler with nfe steps), logged as val_unphysical_frac_d2 / _d1.
+    def __init__(self, student, va, opt, n_batches=4, k=16, nfe=20, seed=0):
+        super().__init__()
+        self.student, self.va, self.opt = student, va, opt
+        self.n, self.k, self.nfe = int(n_batches), int(k), int(nfe)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+
+    def on_epoch_end(self, epoch, logs=None):
+        cnt = {}
+        with EMAWeights(self.opt):
+            for b in range(min(self.n, len(self.va))):
+                x, _ = self.va[b]
+                for name, p, side in halves(x):
+                    z = _n(self.student.sample(x[p + side + "_in"], x.get(p + side + "_psf"), self.k, self.nfe,
+                                               "euler", self.seed_gen))
+                    a = cnt.setdefault(name, [0, 0])
+                    a[0] += int((np.hypot(z[..., 0], z[..., 1]) >= 1).sum())
+                    a[1] += int(z[..., 0].size)
+        for name, (bad, n) in cnt.items():
+            if logs is not None:
+                logs[f"val_unphysical_frac_{name}"] = bad / max(n, 1)
+        print("non-physical draws (|e| >= 1): " + ", ".join(f"{k_} {b_ / max(n_, 1):.4f} of {n_}"
+                                                            for k_, (b_, n_) in cnt.items()), flush=True)
+
+
+def ema_start_check(cfg, model, opt, src, d, va, outputs=True):
     # B2 / B3 (2026-12-01): before the first update, the optimizer's EMA weights of the student must be exactly B's
     # checkpoint: every average equal to its weight, and the student's outputs (embedding h, velocity field on fixed
     # inputs) with the EMA weights swapped in identical to those of B's student loaded afresh from its best weights,
@@ -985,6 +1090,14 @@ def ema_start_check(cfg, model, opt, src, d, va):
     opt.build(model.trainable_variables)
     pairs = list(zip(opt._trainable_variables, opt._model_variables_moving_average))
     diff_w = max(float(np.max(np.abs(_n(a.value) - _n(v.value)))) for v, a in pairs if a is not None)
+    if not outputs:
+        # NoRecon-CFM (new field: no reference model): the averages must start exactly at the weights
+        res = dict(max_abs_diff_weights=diff_w, exact=diff_w == 0.0)
+        print(f"EMA start check: weights max |avg - w| {diff_w:g}" + (" -> exact" if res["exact"] else
+                                                                       " -> NOT EXACT"), flush=True)
+        if not res["exact"]:
+            raise RuntimeError(f"EMA start check failed: {res}")
+        return res
     s_b = json.loads((src / "run.json").read_text())["settings"]
     ref = load_student(cfg, "B", src, d, s_b)
     x, _ = va[0]
@@ -995,11 +1108,13 @@ def ema_start_check(cfg, model, opt, src, d, va):
         rng = np.random.default_rng(0)
         zt = ops.convert_to_tensor(rng.normal(size=(n, d)).astype(np.float32))
         tt = ops.convert_to_tensor(rng.uniform(size=(n, 1)).astype(np.float32))
+        kw = dict(geo=x[p + "geo"]) if (p + "geo") in x else {}
         with EMAWeights(opt, force=True):
-            h1 = _n(model.student(xin, cond=c))
+            h1 = _n(model.student(xin, cond=c, **kw))
             v1 = _n(model.student.field(zt, tt, ops.convert_to_tensor(h1)))
         h0 = _n(ref(xin, cond=c))
         v0 = _n(ref.field(zt, tt, ops.convert_to_tensor(h0)))
+        h1 = h1[:, :h0.shape[1]]          # B-Oracle: B's context, then the geometry
         out[name] = dict(max_abs_diff_embedding=float(np.max(np.abs(h1 - h0))),
                          max_abs_diff_velocity=float(np.max(np.abs(v1 - v0))), n=n)
     res = dict(max_abs_diff_weights=diff_w, outputs=out, source=str(src))
@@ -1206,6 +1321,8 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
                          global_clipnorm=t.get("global_clipnorm"), grad_stats_from=stats_from)
     if s.get("latent_stats") is not None:
         write_json(rd / "latent_stats.json", s["latent_stats"])
+    if s.get("geo_stats") is not None:
+        write_json(rd / "geo_stats.json", s["geo_stats"])
     cfg.snapshot(rd / "ml_config.yaml")
     record = {k: v for k, v in s.items() if k not in ("mask_pool",)}
     write_json(rd / "run.json", dict(stage=stage, run_name=rd.name, seed=seed_v, settings=record,
@@ -1219,8 +1336,12 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
           + (f", EMA {ema}" if ema else "") + "; parameters: "
           + ", ".join(f"{k} {int(v.count_params()):,}" for k, v in subs.items()), flush=True)
     model.compile(optimizer=opt)
-    if ema and stage in ("b2", "b3") and not (rd / "ema_start_check.json").exists():
-        write_json(rd / "ema_start_check.json", ema_start_check(cfg, model, opt, deps["B"], s["d"], va))
+    if ema and stage in ("b2", "b3", "boracle", "norecon") and not (rd / "ema_start_check.json").exists():
+        write_json(rd / "ema_start_check.json", ema_start_check(cfg, model, opt, deps["B"], s["d"], va,
+                                                                 outputs=stage != "norecon"))
+    if stage == "norecon":
+        extra.append(UnphysicalDraws(model.student, va, opt, int(m.get("unphysical_batches", 4)),
+                                     int(m.get("unphysical_k", 16)), int(m.get("unphysical_nfe", 20)), seed_v))
     if s.get("init_from_run") and not (rd / "start_val.json").exists():
         # Validation before the first update of a warm-started run: the source's posteriors (the new block starts
         # at zero), on the same galaxies and draws as every later checkpoint.

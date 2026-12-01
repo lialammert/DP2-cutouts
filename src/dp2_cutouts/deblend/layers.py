@@ -141,14 +141,20 @@ class FlatEmbedder(keras.Model):
         self.mc_dropout = bool(mc_dropout)
         self.drop = layers.Dropout(self.rate) if self.rate > 0 else None
 
-    def call(self, x, cond=None, training=False, aux=None):
+    def call(self, x, cond=None, training=False, aux=None, extra=None):
         # aux (B, n, n, k): extra input channels appended after the flux normalisation (the Rubin VAE's normalised
         # inverse variances, 2026-11-29).
+        # extra (B, m, m, filters[-1]) (B-Oracle, 2026-12-01): added to the output of the first convolution of the
+        # last ConvBlock (the input of the last downsampling, m x m = 15 x 15 for the Rubin stamps), before its
+        # PReLU; extra = Conv2D_3x3(maps) is exactly the concatenation of the maps to that convolution's input.
         x = normalise_input(x)
         if aux is not None:
             x = ops.concatenate([x, ops.cast(aux, x.dtype)], axis=-1)
-        for b in self.blocks:
-            x = b(x)
+        for i, b in enumerate(self.blocks):
+            if extra is not None and i == len(self.blocks) - 1:
+                x = b.a2(b.c2(b.a1(b.c1(x) + ops.cast(extra, x.dtype))))
+            else:
+                x = b(x)
         if self.dil is not None:
             x = self.dil_act(self.dil(x))
         h = self.flat(x)

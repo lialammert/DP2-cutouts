@@ -2753,3 +2753,130 @@ def test_k12_joint_fine_tuning_of_the_teacher(cfg, tmp_path):
             sys.modules.pop(name, None)
     assert res["n"] == 8 and set(res["nll"]) == {"before", "t_k12", "t_k12_ro"} and "rubin >=80" in res["shapes"]
     assert set(res["nll_change"]) == {"t_k12", "t_k12_ro"}
+
+
+def test_geometry_frames_and_d4():
+    # geometry.py (B-Oracle, 2026-12-01): a source at a known position of the Rubin stamp, turned by the image
+    # augmentation, lands where geometry.augment puts it (all 8 D4 elements); feature centres of the flat8 levels;
+    # the shape targets turn as spin 2 (data.aug_shape = ml.data.aug_ellipticity).
+    from dp2_cutouts.deblend import geometry
+    from dp2_cutouts.deblend.data import aug_shape
+    from dp2_cutouts.ml.data import aug_ellipticity, aug_images
+    n = 59
+    c = (n - 1) // 2
+    raw = np.array([[3.0, -5.0, -7.0, 2.0, 0.3, 0.5, 1.0]], np.float32)
+    for k in range(4):
+        for fl in (False, True):
+            out = geometry.augment(raw, np.array([k]), np.array([fl]))
+            for (x, y), (ox, oy) in (((3, -5), out[0, 0:2]), ((-7, 2), out[0, 2:4])):
+                img = np.zeros((n, n, 1))
+                img[c + y, c + x, 0] = 1.0
+                r, cc = np.unravel_index(np.argmax(aug_images(img, k, fl)[..., 0]), (n, n))
+                assert (cc - c, r - c) == (round(float(ox)), round(float(oy))), (k, fl)
+            assert np.allclose(out[0, 4:], raw[0, 4:])
+            e = np.array([[0.2, -0.1]], np.float32)
+            assert np.allclose(aug_shape(e, np.array([k]), np.array([fl]))[0],
+                               aug_ellipticity(0.2, -0.1, k, fl))
+    cen, m = geometry.feature_centres(59, 2)
+    assert m == 15 and np.allclose(cen, 2 + 4 * np.arange(15) - 29)
+    cen, m = geometry.feature_centres(17, 2)
+    assert m == 5 and np.allclose(cen, 4 * np.arange(5) - 8)
+
+
+def _partner_table(cfg):
+    # synthetic companions of the toy D2 (no copaings catalogue): every other target, 1" west and 0.4" north
+    from dp2_cutouts.deblend import data, geometry
+    st = data.Store(cfg.dataset_dir("d2"), ("group_id", "euclid_object_id", "euclid_dec"))
+    m = st.meta
+    keep = np.arange(len(m)) % 3 != 2
+    dec = m["euclid_dec"].to_numpy(float)
+    t = pd.DataFrame(dict(group_id=m["group_id"].astype(str), euclid_object_id=m["euclid_object_id"].astype(np.int64),
+                          partner_ra=1.0 / 3600 / np.cos(np.radians(dec)), partner_dec=dec + 0.4 / 3600,
+                          partner_a_e=np.linspace(2, 6, len(m)), partner_vis_mag_cat=23.5))[keep]
+    t.to_parquet(geometry.partner_path(cfg), index=False)
+
+
+def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
+    # B-Oracle and NoRecon-CFM (2026-12-01): on the toy data with a flat8 B: (1) B-Oracle reproduces B exactly at the
+    # start (EMA start check: weights and outputs; start validation = B's best), its geometry reaches the loader and
+    # the student, it reloads as a B (deblend.runs.B overridden) and ab_predict samples it with the true geometry;
+    # (2) NoRecon-CFM trains on the valid VIS shapes only (2-D flow, B's backbone copied), logs its non-physical
+    # draws, reloads in 2-D; (3) shape_compare runs on the three on the same galaxies.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import geometry, train
+    from dp2_cutouts.mlconfig import MLConfig
+    _partner_table(cfg)
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["B"] = dict(raw["deblend"]["B"], encoder="flat8")
+    raw["deblend"]["runs"].update(B="t_bf8", boracle="t_boracle", norecon="t_norecon")
+    raw["deblend"]["boracle"] = dict(train=dict(learning_rate=1e-3, warmup_frac=0.0))
+    raw["deblend"]["norecon"] = dict(unphysical_batches=1, unphysical_k=4, unphysical_nfe=4)
+    c2 = MLConfig(raw=raw, path=cfg.path)
+    for st_ in ("k1", "k2", "B"):
+        if not (train.run_dir(c2, st_) / "DONE").exists():
+            train.train(c2, st_, max_steps=2)
+    rb = train.run_dir(c2, "B")
+    rd = train.train(c2, "boracle", max_steps=3)
+    assert (rd / "DONE").exists()
+    chk = json.loads((rd / "ema_start_check.json").read_text())
+    assert chk["exact"] and chk["max_abs_diff_weights"] == 0.0
+    start = json.loads((rd / "start_val.json").read_text())
+    assert start["cfm_d2"] == pytest.approx(json.loads((rb / "best.json").read_text())["value"], rel=1e-5)
+    gs = json.loads((rd / "geo_stats.json").read_text())
+    assert gs["n_d2_present"] > 0 and gs["pos_scale"] > 0
+    s = json.loads((rd / "run.json").read_text())["settings"]
+    assert s["model"]["geometry"] and s["model"]["encoder"] == "flat8"
+    hist = json.loads((rd / "history.json").read_text()) if (rd / "history.json").exists() else None
+    st = train.load_student(c2, "B", rd, 4, s)
+    assert hasattr(st, "geo_inputs")
+    std, maps = st.geo_inputs(np.array([[1.0, 0.0, -4.0, 3.0, 0.2, 0.5, 1.0], [1.0, 0.0, -4.0, 3.0, 0.2, 0.5, 0.0]],
+                                       np.float32))
+    std, maps = np.asarray(std), np.asarray(maps)
+    assert maps.shape == (2, 5, 5, 2) and np.all(maps[1, ..., 1] == 0) and np.all(std[1, 2:6] == 0)
+    # the companion's map peaks at the feature cell nearest to (-4, 3)
+    r_, c_ = np.unravel_index(np.argmax(maps[0, ..., 1]), (5, 5))
+    cen, _ = geometry.feature_centres(17, 2)
+    assert (abs(cen[c_] + 4) <= 2) and (abs(cen[r_] - 3) <= 2)
+    _ = hist
+    # NoRecon-CFM
+    rn = train.train(c2, "norecon", max_steps=3)
+    assert (rn / "DONE").exists()
+    assert json.loads((rn / "ema_start_check.json").read_text())["exact"]
+    ls = json.loads((rn / "latent_stats.json").read_text())
+    assert ls["mean"] == [0.0, 0.0] and all(v > 0 for v in ls["std"]) and ls["n"] > 0
+    sn = json.loads((rn / "run.json").read_text())["settings"]
+    assert sn["model"]["shape_targets"] and "k1" not in json.loads((rn / "run.json").read_text())["dependencies"]
+    stn = train.load_student(c2, "norecon", rn, 2, sn)
+    assert stn.field.d == 2
+    # evaluation: ab_predict B, ab_predict with runs.B -> the oracle (same rows), NoRecon's draws, shape_compare
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("plot_k1_ellipticity", "flat8_limits", "ab_common", "ab_predict", "central_shapes",
+                     "audit_frugal", "shape_compare"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        kw = dict(n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=4, k_cal=3, chunk=4, students=("B",))
+        mods["ab_predict"].run(c2, out=tmp_path / "b", **kw)
+        c_o = MLConfig(raw=json.loads(json.dumps(raw)), path=cfg.path)
+        c_o.raw["deblend"]["runs"]["B"] = "t_boracle"
+        mods["ab_predict"].run(c_o, out=tmp_path / "o", rows_from=tmp_path / "b", **kw)
+        co = np.load(tmp_path / "o" / "cache_d2_val.npz")
+        assert "geo" in co and co["geo"].shape[1] == 7 and "cal_vis_B_e1" in co
+        mods["shape_compare"].predict_norecon(c2, tmp_path / "b", tmp_path / "n", k=6, nfe=4,
+                                              sets=(("d2", "val"), ("d1", "val")))
+        r = mods["shape_compare"].run(c2, tmp_path / "b", tmp_path / "o", tmp_path / "n", out=tmp_path, k=3, n_boot=5,
+                                      sets=(("d2", "val"), ("d1", "val")))
+        assert set(r["d2_val"]["models"]) == {"B", "Oracle", "NoRecon"}
+        assert "contamination" in r["d2_val"]["models"]["NoRecon"] and "cov90" in \
+            r["d1_val"]["models"]["Oracle"]["coverage"]["e1"]
+        assert set(r["d2_val"]["paired"]) == {"Oracle-B", "NoRecon-B"}
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
