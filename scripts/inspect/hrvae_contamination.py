@@ -146,9 +146,12 @@ def bands(E, fill, bad, C, P, seg, p_e):
         o[f"r{w}_companion_unsupervised"] = P[~sg].sum() / sP if sP > 0 else np.nan
         o[f"r{w}_valid_kept"] = mr.sum() / max((fill & valid).sum(), 1)
         o[f"r{w}_segment_empty"] = float(seg.any() and not sg.any())
-        ix, iy = int(round(p_e[0])), int(round(p_e[1]))
-        inside = 0 <= ix < E.shape[1] and 0 <= iy < E.shape[0]
-        o[f"r{w}_centre_out"] = float(inside and not mr[iy, ix])
+        if np.all(np.isfinite(p_e)):
+            ix, iy = int(round(p_e[0])), int(round(p_e[1]))
+            inside = 0 <= ix < E.shape[1] and 0 <= iy < E.shape[0]
+            o[f"r{w}_centre_out"] = float(inside and not mr[iy, ix])
+        else:
+            o[f"r{w}_centre_out"] = np.nan
     return o
 
 
