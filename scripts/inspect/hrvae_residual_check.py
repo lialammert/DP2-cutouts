@@ -38,7 +38,11 @@ def load(cfg, n_d2, n_d1):
                          positive=bool(m.get("positive_output", False)))
     cols = tuple(dict.fromkeys(data.train_columns(cfg, "d2") + geometry.D2_COLUMNS +
                                ("euclid_subpixel_dx", "euclid_subpixel_dy")))
-    d2 = data.D2Batches(cfg, "val", int(n_d2), False, fields=(), meta_columns=cols, hr=True)
+    # a random sample of the D2 val rows (fixed seed; the first rows of the loader are not a random sample)
+    d2a = data.D2Batches(cfg, "val", int(n_d2), False, fields=(), meta_columns=cols, hr=True)
+    pick = np.sort(np.random.default_rng(0).choice(np.asarray(d2a.rows_all, int),
+                                                   min(int(n_d2), len(d2a.rows_all)), replace=False))
+    d2 = data.D2Batches(cfg, "val", len(pick), False, fields=(), meta_columns=cols, hr=True, indices=pick)
     x2, _ = d2[0]
     comp = d2.comp_xy[np.asarray(d2.rows(0), int)]
     d1 = data.D1Batches(cfg, "val", int(n_d1), False, fields=("euclid",), meta_columns=data.train_columns(cfg, "d1"),

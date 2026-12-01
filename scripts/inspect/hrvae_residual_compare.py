@@ -46,7 +46,11 @@ def per_galaxy(model, x, comp, vs):
     nl, n0 = 0.5 * (wr * (Er - er) ** 2).sum((1, 2)), 0.5 * (wr * Er ** 2).sum((1, 2))
     pk = [np.unravel_index(int(np.argmax(er[i])), er[i].shape) for i in range(n)]
     dpk = np.array([np.hypot(pk[i][1] - comp[i, 0], pk[i][0] - comp[i, 1]) * vs for i in range(n)])
-    rec = (er * Mr).sum((1, 2)) / np.maximum((Er * Mr).sum((1, 2)), 1e-30)
+    # recovered companion flux: only where the companion is detected in M_r (its summed flux > 3 x the noise of the
+    # sum); a zero / negative / noise-level denominator gave means of 1e24 (2026-12-01)
+    den = (Er * Mr).sum((1, 2))
+    noise = np.sqrt(np.where(Mr, 1.0 / np.maximum(wr, 1e-30), 0.0).sum((1, 2)))
+    rec = np.where(den > 3 * noise, (er * Mr).sum((1, 2)) / np.where(den > 0, den, 1.0), np.nan)
     para_m = near_c[None] & ~Mr & (W > 0)
     para = (er * para_m).sum((1, 2)) / np.maximum(np.abs((E * para_m).sum((1, 2))), 1e-30)
     out_m = ~Mr & ~near_c[None] & (W > 0)
@@ -62,8 +66,9 @@ def per_galaxy(model, x, comp, vs):
 
 def summary(p, sel=None):
     sel = np.ones(len(p["nl"]), bool) if sel is None else sel
-    q = lambda v: dict(mean=float(np.mean(v[sel])), median=float(np.median(v[sel])),  # noqa: E731
-                       q10=float(np.percentile(v[sel], 10)), q90=float(np.percentile(v[sel], 90)))
+    q = lambda v: dict(mean=float(np.nanmean(v[sel])), median=float(np.nanmedian(v[sel])),  # noqa: E731
+                       q10=float(np.nanpercentile(v[sel], 10)), q90=float(np.nanpercentile(v[sel], 90)),
+                       n_finite=int(np.isfinite(v[sel]).sum()))
     return dict(n=int(sel.sum()), nll=q(p["nl"]), nll_zero=q(p["n0"]), gain=q(p["gain"]),
                 improved=float(np.mean(p["nl"][sel] < p["n0"][sel] - 1.0)), peak_dist_arcsec=q(p["dpk"]),
                 companion_flux_recovered=q(p["rec"]), parasitic_near_central=q(p["para"]), checkerboard_sigma=q(p["cb"]),
@@ -82,7 +87,9 @@ def run(cfg0, runs=("hr_1a", "hr_1a_res"), n=256):
             X, C = x, comp
             ds = data.D2Batches(cfg, "val", int(n), False, fields=(), meta_columns=data.train_columns(cfg, "d2") +
                                 ("snr_i", "partner_vis_mag"), hr=True)
-            m = ds.st.meta.iloc[np.asarray(ds.rows(0), int)]
+            pick = np.sort(np.random.default_rng(0).choice(np.asarray(ds.rows_all, int), min(int(n), len(ds.rows_all)),
+                                                           replace=False))          # the rows of rc.load
+            m = ds.st.meta.iloc[pick]
             snr = m["snr_i"].to_numpy(float) if "snr_i" in m else np.full(n, np.nan)
             fr = 10 ** (-0.4 * (m["partner_vis_mag"].to_numpy(float) - m["euclid_vis_mag"].to_numpy(float)))
             c = (x["d2_e_scene"].shape[1] - 1) / 2

@@ -869,7 +869,9 @@ def build(cfg, stage, s, seed, deps):
                 w = np.asarray(xb["d2_e_scene_w"] if "d2_e_scene_w" in xb else xb["e_scene_w"])   # mixed / D2 only
                 sig.append(np.median(1.0 / np.sqrt(w[w > 0])))
             m["tau"] = float(np.median(sig) / float(np.ravel(se)[0]))
-        print(f"HR-VAE 1A: positive decoders, tau = {m['tau']:.4g} (sky sigma in decoder units)", flush=True)
+        pos_ = bool(m.get("positive_output", False))
+        print(f"HR-VAE 1A: {'positive (softplus)' if pos_ else 'linear'} decoder outputs; sky sigma in decoder units "
+              f"tau = {m['tau']:.4g}" + ("" if pos_ else " (used by the softplus only: not here)"), flush=True)
         model = HRVAE1AModel(n_e, se, d, int(m.get("d_r", 32)), float(m.get("lambda_c", 1.0)),
                              float(m.get("lambda_r", 1.0)), float(m.get("beta", 1.0)),
                              float(m.get("lambda_replay", 1.0)), seed, int(m.get("embed_proj", 128)),
