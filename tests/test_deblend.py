@@ -3108,3 +3108,25 @@ def test_hrvae_outliers_runs(cfg, tmp_path):
     finally:
         for name in mods:
             sys.modules.pop(name, None)
+
+
+def test_hrvae_outlier_sources_runs(cfg, tmp_path):
+    # HR-VAE (2026-12-01): sources of the extreme D2 scenes (the toy has no copaings catalogue: rows reported, run ends)
+    import importlib.util
+    import sys
+    from pathlib import Path
+    _partner_table(cfg)
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("ab_common", "hrvae_outlier_sources"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        r = mods["hrvae_outlier_sources"].run(cfg, "val", n_top=2, n_class=3, out=tmp_path)
+        assert r["n"] > 0 and len(r["top"]) == 2 and (tmp_path / "outlier_sources.json").exists()
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
