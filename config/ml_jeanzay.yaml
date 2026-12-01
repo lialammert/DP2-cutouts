@@ -538,9 +538,12 @@ deblend:
   # K1 -> K2 pseudo-target (mean of the K2 images of 32 K1 posterior draws of the masked VIS central, cached by
   # scripts/inspect/pseudo_targets.py), the blend's ivar as metric, moved into K2's frame by rc_offset. Batches
   # 192 D2 + 64 D1 (75 / 25 %), L = 0.25 NLL_D1 + 0.75 NLL_D2 (means per half). No KL, no latent or auxiliary term.
-  dvreal: {pseudo_draws: 32, d1_batch_size: 64, weight_d1: 0.25, weight_d2: 0.75,
-           train: {batch_size: 192, learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 40,
-                   early_stopping_patience: 6, global_clipnorm: null}}
+  # 2026-12-01: the first run (dbl3_dvreal_noclip: lr 1e-4, no clipping) diverged from the start (gradient norms
+  # 2-3e5, max 1.9e7: the NLL is summed over ~20 000 pixels); now K2's threshold (its pilot's Q95, 2.985e5), lr 3e-5,
+  # and the starting point (A) competes for the best checkpoint.
+  dvreal: {pseudo_draws: 32, d1_batch_size: 64, weight_d1: 0.25, weight_d2: 0.75, keep_start_if_best: true,
+           train: {batch_size: 192, learning_rate: 3.0e-5, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 40,
+                   early_stopping_patience: 6, global_clipnorm: 2.985e+5}}
   # C1 dbl3: Rubin flat8 and Euclid flat15 branches, each -> Dense 128 + PReLU (PSF after the Rubin one: 146 + 128),
   # the same fusion (Dense 256 + SiLU x 2), diagonal head and decoders (one latent draw for both); from scratch on
   # D1; NLL_Rubin + NLL_VIS + beta KL, unweighted. C2 and C3 take the architecture of the run they start from
