@@ -2960,3 +2960,26 @@ def test_dvreal_pseudo_targets_frames_and_training(cfg, tmp_path):
     finally:
         for name in mods:
             sys.modules.pop(name, None)
+
+
+def test_hrvae_masks_check_runs(cfg, tmp_path):
+    # HR-VAE step 0 (2026-12-01): central / residual Euclid targets from the existing D2 arrays, statistics and figures
+    import importlib.util
+    import sys
+    from pathlib import Path
+    _partner_table(cfg)
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("ab_common", "hrvae_masks_check"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        s = mods["hrvae_masks_check"].run(cfg, "val", n_fig=3, out=tmp_path)
+        assert s["n"] > 0 and "all" in s and "d1" in s and (tmp_path / "figures" / "hrvae_targets_val.png").exists()
+        assert 0 <= s["all"]["frac_Mr"]["median"] <= 1
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
