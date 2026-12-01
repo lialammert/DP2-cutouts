@@ -38,8 +38,14 @@ SB_EDGES = (0, 0.1, 0.3, 0.6, 1e9)
 RUNS = ("teacher", "A", "B")
 
 
+def runs_in(c):
+    # the teacher and the students present in the cache (2026-12-01: the B2 / B3 / A2 caches hold one student)
+    return tuple(r for r in RUNS if r == "teacher" or f"rubin_{r}_mean" in c)
+
+
 def measure(c):
     # shapes of every image of interest at the target position -> {name: DataFrame-like dict of arrays}
+    runs = runs_in(c)
     N = len(c["rows"])
     sig = c["meta_psf_sigma_i"] / ac.RS if "meta_psf_sigma_i" in c else np.full(N, 3.5)
     pe1 = c.get("meta_psf_e1_i", np.zeros(N))
@@ -54,13 +60,13 @@ def measure(c):
         jobs.append((c["rubin_obs"][i, ..., ac.IB].astype(np.float64), wr, tr, float(sig[i]), float(pe1[i]),
                      float(pe2[i])))
         keys.append(("rubin_obs", i))
-        for r in RUNS:
+        for r in runs:
             img = c["rubin_teacher"][i] if r == "teacher" else c[f"rubin_{r}_mean"][i]
             jobs.append((img[..., ac.IB].astype(np.float64), ones_r, tr, float(sig[i]), float(pe1[i]), float(pe2[i])))
             keys.append((f"rubin_{r}", i))
         jobs.append((c["vis_raw"][i].astype(np.float64), we, te, vpsf))
         keys.append(("vis_obs", i))
-        for r in RUNS:
+        for r in runs:
             img = c["vis_teacher"][i] if r == "teacher" else c[f"vis_{r}_mean"][i]
             jobs.append((img.astype(np.float64), ones_e, te, vpsf))
             keys.append((f"vis_{r}", i))

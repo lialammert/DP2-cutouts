@@ -2677,6 +2677,23 @@ def test_a2_resumes_a_with_pixel_energy_scores(cfg, tmp_path):
         r = mods["b2_compare"].run(cfg, b=tmp_path / "a", b2=tmp_path / "a2", out=tmp_path / "cmp", n_boot=5,
                                    d2_split="val", d1_split="val", student="A")
         assert r["student"] == "A" and "shapes" in r["d2_val"] and "photometry" in r["d1_val"]
+        # unrecognized_blends on caches holding one student (2026-12-01: KeyError rubin_A_mean on the B2 / B3 caches)
+        for name in ("ab_eval", "unrecognized_blends"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        for stu, c_, o_ in (("A", cfg_a, tmp_path / "a2"), ("B", cfg, tmp_path / "bonly")):
+            if stu == "B":
+                if not (train.run_dir(cfg, "B") / "DONE").exists():
+                    train.train(cfg, "B", max_steps=2)
+                mods["ab_predict"].run(cfg, n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=4, k_cal=3,
+                                       chunk=4, students=("B",), out=o_)
+            mods["unrecognized_blends"].run(c_, fit=True, out=o_, val="val")
+            ub = mods["unrecognized_blends"].run(c_, thresholds=(3.0, 5.0), n_gallery=2, out=o_, test="val",
+                                                 d1_split="val")
+            assert set(ub["detection"]) == {"obs", "teacher", stu} and "d1_rubin_vs_vis_baseline" in ub
+            assert (o_ / "figures" / "ub_gallery.png").exists()
     finally:
         for name in mods:
             sys.modules.pop(name, None)

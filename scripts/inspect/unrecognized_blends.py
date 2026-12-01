@@ -377,7 +377,9 @@ def figures(plt, figs, d2, d1, dets2, m2, m1, euc, rub_meas, maps, res, threshol
     colors = dict(obs="0.4", teacher="C2", A="C0", B="C3")
     # 1. gallery
     n = min(int(n_gallery), len(d2["rows"]))
-    cols = ["Rubin $i$", "Euclid VIS (unmasked)", "central A", "$R_A$", "$R_B$", "$R_{\\rm teacher}$"]
+    studs = [m for m in METHODS if m in ("A", "B")]               # the students present in the cache
+    cols = (["Rubin $i$", "Euclid VIS (unmasked)", f"central {studs[0]}"] + [f"$R_{m}$" for m in studs]
+            + ["$R_{\\rm teacher}$"])
     fig, axs = plt.subplots(n, len(cols), figsize=(1.8 * len(cols), 1.8 * n), squeeze=False)
     for i in range(n):
         obs = d2["rubin_obs"][i, ..., ac.IB]
@@ -389,9 +391,8 @@ def figures(plt, figs, d2, d1, dets2, m2, m1, euc, rub_meas, maps, res, threshol
         vr = d2["vis_raw"][i]
         q = vr.shape[0] // 3
         etop = max(float(np.nanmax(vr[q:-q, q:-q])), 5 * es)
-        imgs = [("r", obs, "obs"), ("e", vr, None), ("r", d2["rubin_A_mean"][i, ..., ac.IB], None),
-                ("d", residual(d2, "A")[i], "A"), ("d", residual(d2, "B")[i], "B"), ("d", residual(d2, "teacher")[i],
-                                                                                    "teacher")]
+        imgs = ([("r", obs, "obs"), ("e", vr, None), ("r", d2[f"rubin_{studs[0]}_mean"][i, ..., ac.IB], None)]
+                + [("d", residual(d2, m)[i], m) for m in studs] + [("d", residual(d2, "teacher")[i], "teacher")])
         for j, (kind, img, m) in enumerate(imgs):
             ax = axs[i, j]
             if kind == "r":
