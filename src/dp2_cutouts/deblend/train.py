@@ -859,21 +859,36 @@ def build(cfg, stage, s, seed, deps):
         # (models.HRVAE1AModel, hrdata.py): the loaders read the Euclid side only (D2: the unmasked scene, the masks
         # and the targets from the store; D1: the filled isolated stamp), balanced D2 / D1 batches.
         s["fields"], s["d2_fields"] = ("euclid",), ()
-        loaders = _loaders(cfg, s, "mixed", seed, noise=noise)
+        # replay false (diagnostic, 2026-12-01): D2 only
+        loaders = _loaders(cfg, s, "mixed" if m.get("replay", True) else "d2", seed, noise=noise)
         if "tau" not in m:
             # positive decoders: tau = the median VIS sky noise of training batches in decoder units (recorded)
             sig = []
             for i in range(min(8, len(loaders[0]))):
                 xb, _ = loaders[0][i]
-                w = np.asarray(xb["d2_e_scene_w"])
+                w = np.asarray(xb["d2_e_scene_w"] if "d2_e_scene_w" in xb else xb["e_scene_w"])   # mixed / D2 only
                 sig.append(np.median(1.0 / np.sqrt(w[w > 0])))
             m["tau"] = float(np.median(sig) / float(np.ravel(se)[0]))
         print(f"HR-VAE 1A: positive decoders, tau = {m['tau']:.4g} (sky sigma in decoder units)", flush=True)
         model = HRVAE1AModel(n_e, se, d, int(m.get("d_r", 32)), float(m.get("lambda_c", 1.0)),
                              float(m.get("lambda_r", 1.0)), float(m.get("beta", 1.0)),
                              float(m.get("lambda_replay", 1.0)), seed, int(m.get("embed_proj", 128)),
-                             tau=float(m["tau"]), positive=bool(m.get("positive_output", False)), name="hr1a")
+                             tau=float(m["tau"]), positive=bool(m.get("positive_output", False)),
+                             beta_r=float(m.get("beta_r", 1.0)), name="hr1a")
         subs = dict(enc_c=model.enc_c, enc_r=model.enc_r, dec_c=model.dec_c, dec_r=model.dec_r)
+        if m.get("init_from"):
+            # diagnostic (2026-12-01): every part from another run's best checkpoint; freeze_central keeps the central
+            # encoder and decoder fixed (FrozenGuard), only the residual branch trains
+            src_ = data.deblend_dir(cfg) / "runs" / str(m["init_from"])
+            xb, _ = loaders[1][0]
+            model({k: v[:2] for k, v in xb.items()})
+            for name, sub in subs.items():
+                sub.load_weights(str(src_ / f"{name}_best.weights.h5"))
+            s["init_from_run"] = str(src_)
+            if m.get("freeze_central"):
+                model.enc_c.trainable = False
+                model.dec_c.trainable = False
+                frozen = dict(enc_c=model.enc_c, dec_c=model.dec_c)
     elif stage == "a2":
         # A2 (2026-12-01): Run A's student (flat8 CNN, Dense 128, PSF, MC dropout, Dense 32) from A's best checkpoint,
         # trainable; its own dropout draws decoded by the frozen K1 VIS and K2 Rubin decoders; latent energy score as
@@ -1165,17 +1180,22 @@ class HRPilotMonitor(keras.callbacks.Callback):
         r = dict(step=self.k)
         for h in ("d2", "d1"):
             xh = {k: v for k, v in x.items() if k.startswith(h + "_")}
+            if not xh:                      # D2-only batches (replay false): unprefixed keys
+                if h == "d1":
+                    continue
+                xh = x
             r[h] = hr_grad_audit(self.m, xh)
         r["logs"] = {k: float(v) for k, v in (logs or {}).items()}
         self.rec.append(r)
         keys = ("total_loss", "central_d2", "central_d1", "residual_d1", "kl_c_d2", "active_c_d2", "cen_flux_d2",
                 "res_flux_d2", "cen_flux_d1", "res_flux_d1", "neg_c_d2", "neg_r_d2", "cancel_d2", "cancel_d1",
-                "lv_c_max_d2", "z_c_max_d2", "data_chi2_max_d2")
+                "lv_c_max_d2", "z_c_max_d2", "data_chi2_max_d2", "residual_d2", "kl_r_d2", "residual",
+                "kl_r", "res_flux", "cen_flux")
         print(f"batch {self.k}: " + ", ".join(f"{k} {r['logs'][k]:.4g}" for k in keys if k in r["logs"]), flush=True)
         write_json(self.rd / "pilot_audit.json", self.rec)
         print(f"audit {self.k}: " + " | ".join(
             f"{h} " + ", ".join(f"{t} " + "/".join(f"{v:.2g}" for v in g.values()) for t, g in r[h].items())
-            for h in ("d2", "d1")) + " (enc_c/enc_r/dec_c/dec_r)", flush=True)
+            for h in ("d2", "d1") if h in r) + " (enc_c/enc_r/dec_c/dec_r)", flush=True)
 
 
 class DivergenceGuard(keras.callbacks.Callback):

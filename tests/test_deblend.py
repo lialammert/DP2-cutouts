@@ -3173,6 +3173,13 @@ def test_hrvae_residual_check_runs(cfg, tmp_path):
             spec.loader.exec_module(mods[name])
         r = mods["hrvae_residual_check"].run(c2, n=4)
         assert {"d2", "d1"} <= set(r) and "residual_nll_zero_model" in r["d2"] and len(r["d2"]["kl_r_per_dim"]) == 4
+        assert "residual_nll_quantiles" in r["d2"]
+        # residual-only diagnostic: central branch frozen from that run, D2 only, no residual KL
+        raw3 = json.loads(json.dumps(raw))
+        raw3["deblend"]["runs"]["hr1a"] = "t_hr1a_ro"
+        raw3["deblend"]["hr1a"].update(init_from="t_hr1a_rc", freeze_central=True, replay=False, beta_r=0.0)
+        rd3 = train.train(MLConfig(raw=raw3, path=cfg.path), "hr1a", max_steps=2)
+        assert (rd3 / "DONE").exists() and json.loads((rd3 / "frozen_check.json").read_text())["unchanged"]
     finally:
         for name in mods:
             sys.modules.pop(name, None)

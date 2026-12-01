@@ -87,8 +87,15 @@ def run(cfg, n=64, out=None):
                  er_sigma_rms_on_Mr=float(np.sqrt(np.mean((er * sig)[Mr] ** 2))) if Mr.any() else None)
         Er = x[f"{h}_e_r"][..., 0]
         wr = x[f"{h}_e_r_w"][..., 0]
-        r["residual_nll"] = float(0.5 * (wr * (Er - er) ** 2).sum((1, 2)).mean())
-        r["residual_nll_zero_model"] = float(0.5 * (wr * Er ** 2).sum((1, 2)).mean())
+        nl, n0 = 0.5 * (wr * (Er - er) ** 2).sum((1, 2)), 0.5 * (wr * Er ** 2).sum((1, 2))
+        r["residual_nll"] = float(nl.mean())
+        r["residual_nll_zero_model"] = float(n0.mean())
+        # per galaxy: is the mean representative, or held by a few bright scenes?
+        q = lambda v: {f"q{p}": float(np.percentile(v, p)) for p in (50, 90, 99, 100)}  # noqa: E731
+        r["residual_nll_quantiles"], r["residual_nll_zero_quantiles"] = q(nl), q(n0)
+        top = np.argsort(-n0)[:max(1, len(n0) // 100)]
+        r["zero_model_share_top_1pc"] = float(n0[top].sum() / max(n0.sum(), 1e-30))
+        r["galaxies_residual_better_than_zero"] = float(np.mean(nl < n0 - 1.0))
         pos = np.clip(er, 0, None)
         r["er_positive_share_in_Mr"] = float((pos * Mr).sum() / max(pos.sum(), 1e-30))
         if h == "d2":

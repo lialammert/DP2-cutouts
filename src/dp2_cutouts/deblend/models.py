@@ -1322,8 +1322,9 @@ class HRVAE1AModel(Tracked):
     # D1 the central target is the scene itself: the central reconstruction is counted twice there, the residual
     # term pulls E_r^ to 0 with the same weights).
     def __init__(self, n_e, scale_e, d=32, d_r=32, lambda_c=1.0, lambda_r=1.0, beta=1.0, lambda_replay=1.0, seed=0,
-                 proj=128, tau=1.0, positive=False, **kw):
+                 proj=128, tau=1.0, positive=False, beta_r=1.0, **kw):
         super().__init__(**kw)
+        self.beta_r = float(beta_r)          # factor of the residual KL (diagnostic beta_r = 0, 2026-12-01)
         self.enc_c = ImageEncoder(d, arch="flat8", side="euclid", proj=int(proj), name="enc_c")
         self.enc_r = ResidualEncoder(d_r, proj, name="enc_r")
         self.dec_c = PositiveDecoder(n_e, 1, tau, positive, name="dec_c")
@@ -1421,7 +1422,7 @@ class HRVAE1AModel(Tracked):
             wh = 1.0 if name == "d2" else self.lambda_replay
             total = total + wh * (t[f"scene_{name}"] + self.lam["c"] * t[f"central_{name}"]
                                   + self.lam["r"] * t[f"residual_{name}"]
-                                  + beta * (t[f"kl_c_{name}"] + t[f"kl_r_{name}"]))
+                                  + beta * (t[f"kl_c_{name}"] + self.beta_r * t[f"kl_r_{name}"]))
         t["total_loss"] = total
         t["beta_eff"] = ops.convert_to_tensor(beta, "float32")
         return t

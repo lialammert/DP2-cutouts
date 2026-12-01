@@ -550,6 +550,7 @@ deblend:
   # + residual NLL (M_r = erode(fill, 1)) + KL_c + KL_r; D1 replay 50 / 50 (residual target 0). Epochs and clipnorm
   # from the GPU benchmark and the pilot (not yet: placeholders).
   hr1a: {d_r: 32, lambda_c: 1.0, lambda_r: 1.0, beta: 1.0, kl_warmup_frac: 0.1, embed_proj: 128, lambda_replay: 1.0,
+         replay: true, beta_r: 1.0, init_from: null, freeze_central: false,   # diagnostics (2026-12-01)
          train: {learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 5, early_stopping_patience: 5,
                  global_clipnorm: 6.0e+4}}     # POC (Anna, 2026-12-01): 5 epochs, 1 V100; conservative clipnorm from the
                                                # first update (K1's measured Q95, 5.96e4); hr_1a without clipping diverged
