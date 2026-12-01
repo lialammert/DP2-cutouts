@@ -3180,6 +3180,12 @@ def test_hrvae_residual_check_runs(cfg, tmp_path):
         raw3["deblend"]["hr1a"].update(init_from="t_hr1a_rc", freeze_central=True, replay=False, beta_r=0.0)
         rd3 = train.train(MLConfig(raw=raw3, path=cfg.path), "hr1a", max_steps=2)
         assert (rd3 / "DONE").exists() and json.loads((rd3 / "frozen_check.json").read_text())["unchanged"]
+        spec = importlib.util.spec_from_file_location("hrvae_residual_compare", d_ / "hrvae_residual_compare.py")
+        mods["hrvae_residual_compare"] = importlib.util.module_from_spec(spec)
+        sys.modules["hrvae_residual_compare"] = mods["hrvae_residual_compare"]
+        spec.loader.exec_module(mods["hrvae_residual_compare"])
+        rr = mods["hrvae_residual_compare"].run(c2, ("t_hr1a_rc", "t_hr1a_ro"), n=4)
+        assert "paired" in rr and "gain" in rr["t_hr1a_ro"]["all"]
     finally:
         for name in mods:
             sys.modules.pop(name, None)
