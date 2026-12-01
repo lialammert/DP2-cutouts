@@ -3186,6 +3186,15 @@ def test_hrvae_residual_check_runs(cfg, tmp_path):
         spec.loader.exec_module(mods["hrvae_residual_compare"])
         rr = mods["hrvae_residual_compare"].run(c2, ("t_hr1a_rc", "t_hr1a_ro"), n=4)
         assert "paired" in rr and "gain" in rr["t_hr1a_ro"]["all"]
+        # overfitting tests A / B / C (2026-12-01): central from t_hr1a_rc, fresh residual branch
+        spec = importlib.util.spec_from_file_location("hrvae_overfit", d_ / "hrvae_overfit.py")
+        mods["hrvae_overfit"] = importlib.util.module_from_spec(spec)
+        sys.modules["hrvae_overfit"] = mods["hrvae_overfit"]
+        spec.loader.exec_module(mods["hrvae_overfit"])
+        ro = mods["hrvae_overfit"].run(c2, n=4, steps=3, every=2, check_runs=("t_hr1a_ro",), src="t_hr1a_rc",
+                                       min_snr=None)
+        assert {"A", "B", "C"} <= set(ro) and len(ro["A"]) == 3 and len(ro["mean_vs_draws"]) == 1
+        assert np.isfinite(ro["B"][-1]["residual_nll"]) and "A_mean_vs_draws" in ro
     finally:
         for name in mods:
             sys.modules.pop(name, None)
