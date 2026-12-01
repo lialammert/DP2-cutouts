@@ -36,7 +36,12 @@ def companion_xy(meta, partner, n_e, vs):
                              p["partner_dec"].to_numpy(float))
     c = (n_e - 1) / 2.0
     tx, ty = c + g("euclid_subpixel_dx", -0.5), c + g("euclid_subpixel_dy", -0.5)
-    return np.stack([tx + np.asarray(w) / vs, ty + np.asarray(n) / vs], 1).astype(np.float32)
+    # third column: the companion's kept radius, COMP_K x its catalogue semi-major axis a_e (VIS px), >= COMP_MIN_PX
+    r = np.maximum(COMP_K * p["partner_a_e"].to_numpy(float), COMP_MIN_PX)
+    return np.stack([tx + np.asarray(w) / vs, ty + np.asarray(n) / vs, r], 1).astype(np.float32)
+
+
+COMP_K, COMP_MIN_PX = 4.0, 5.0
 
 
 def foreign_mask(fill, comp_xy, max_dist=3.0):
@@ -58,7 +63,14 @@ def foreign_mask(fill, comp_xy, max_dist=3.0):
             d = np.hypot(xx - x, yy - y)
             j = int(np.argmin(d))
             own = lab[yy[j], xx[j]] if d[j] <= max_dist else 0
-        out[i] = (lab > 0) & (lab != own)
+        keep = lab == own
+        if own and comp_xy.shape[1] > 2 and np.isfinite(comp_xy[i, 2]):
+            # only the companion's catalogue extent of its component: a bright star whose segment (with its
+            # diffraction spikes) reaches the companion's position is foreign beyond it (first version, components
+            # only: 5 of the 6 worst scenes kept their star)
+            yy, xx = np.indices(lab.shape)
+            keep &= np.hypot(xx - x, yy - y) <= float(comp_xy[i, 2])
+        out[i] = (lab > 0) & ~keep
     return out
 
 

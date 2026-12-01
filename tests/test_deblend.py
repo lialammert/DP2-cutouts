@@ -3115,6 +3115,11 @@ def test_hrvae_outliers_runs(cfg, tmp_path):
         f[0, 12:16, 12:16] = True
         fm = hrdata.foreign_mask(f, np.array([[13.0, 13.0]]))
         assert fm[0, 3, 3] and not fm[0, 13, 13] and not hrdata.foreign_mask(f, np.array([[np.nan, np.nan]])).any()
+        # a long segment (star + spikes) reaching the companion: only the companion's radius is kept
+        g = np.zeros((1, 40, 40), bool)
+        g[0, 18:22, 0:40] = True
+        fm2 = hrdata.foreign_mask(g, np.array([[20.0, 20.0, 5.0]]))
+        assert not fm2[0, 20, 20] and fm2[0, 20, 2] and fm2[0, 20, 37]
     finally:
         for name in mods:
             sys.modules.pop(name, None)
