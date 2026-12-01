@@ -101,9 +101,14 @@ def _safe_sqrt(a):
 # inverse variance w (0 = not an observation of the target: masked, invalid). Metric: the whitened Euclidean distance
 # on the valid pixels, ||a - b||_w = ||sqrt(w) (a - b)||, the same in the fidelity and the diversity terms. The
 # predictive of an observation is the signal convolved with the known noise, Y_i = D_i + e_i, e_i ~ N(0, 1 / w)
-# independent per sample (nothing is added to x, which already carries its own noise). With N valid pixels, the
-# expectations over e are taken analytically (non-central chi mean, E||v + g|| = sqrt(|v|^2 + N - 1/2) + O(1/N) for
-# g ~ N(0, I_N); N is in the thousands here) instead of by sampling e:
+# independent per sample, with the nominal observational variances 1 / w (nothing is added to x, which already
+# carries its own noise; no rescaling of the variances). With N valid pixels, the expectations over e are replaced by
+# an APPROXIMATION of the non-central chi mean, not its exact value:
+#     E||v + g|| ~= sqrt(|v|^2 + N - 1/2),  g ~ N(0, I_N)
+# (the exact value is sqrt(2) Gamma((N+1)/2) / Gamma(N/2) 1F1(-1/2; N/2; -|v|^2 / 2)). Checked by quadrature
+# (2026-12-01) over |v|^2 / N in [0, 10]: relative error of the value <= 0.063 / N (6.3e-4 at N = 100, 1.3e-5 at
+# N = 5000, 3e-6 at N = 20 886), of its derivative in |v|^2 <= 0.44 / N (4.4e-3, 8.9e-5 at N = 5000). The VIS stamps
+# have N up to 14 161 valid pixels, the Rubin ones up to 20 886. So:
 #     fidelity  E||Y_i - x||_w   = sqrt(||D_i - x||_w^2 + N - 1/2)        (noise of Y_i only: variance 1 per pixel)
 #     diversity E||Y_i - Y_j||_w = sqrt(||D_i - D_j||_w^2 + 2N - 1)       (two independent noises: variance 2)
 #     ES = (1/M) sum_i fidelity_i - 1/(M (M - 1)) sum_{i<j} diversity_ij   (the unbiased form of energy_score)

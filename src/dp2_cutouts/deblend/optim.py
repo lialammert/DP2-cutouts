@@ -90,6 +90,12 @@ class DeblendAdam(keras.optimizers.Adam):
         if self.built:
             return
         super().build(var_list)
+        if self.use_ema:
+            # the averages start from the current weights (keras creates them at zero): the loaded checkpoint of a
+            # resumed run (B2 / B3); a run restored from its backup gets its averages back from the backup afterwards
+            for var, avg in zip(self._trainable_variables, self._model_variables_moving_average):
+                if avg is not None:
+                    avg.assign(ops.copy(var.value))
         self.gn_sum = self.add_variable((), name="grad_norm_sum")
         self.gn_max = self.add_variable((), name="grad_norm_max")
         self.gn_count = self.add_variable((), name="grad_norm_count")
@@ -149,10 +155,10 @@ class DeblendAdam(keras.optimizers.Adam):
     def _update_model_variables_moving_average(self, trainable_variables):
         if not self.use_ema:
             return
-        # copies the weights up to and including update ema_start, averages afterwards (2026-12-01: the averages are
-        # created at zero, so a run without warm-up (B2 / B3, ema_start 0) averaged from zero: its validated and saved
-        # EMA weights were ~(1 - 0.999^t) x the trained ones)
-        started = ops.cast(ops.greater(self.iterations, self.ema_start), "float32")
+        # copies the weights until ema_start, averages afterwards; the averages start from the weights at build time
+        # (build), so that a run without warm-up (ema_start 0: B2 / B3, resumed from B) averages from its starting
+        # weights. (Before 2026-12-01 they started at zero: B2 / B3 validated and saved ~(1 - 0.999^t) x their weights.)
+        started = ops.cast(ops.greater_equal(self.iterations, self.ema_start), "float32")
         for var, avg in zip(trainable_variables, self._model_variables_moving_average):
             if avg is not None:
                 m = ops.cast(started * self.ema_momentum, var.dtype)
@@ -198,13 +204,14 @@ class DeblendAdam(keras.optimizers.Adam):
 class EMAWeights:
     # Context: the trainable variables tracked by the optimizer take their EMA values (copies: the JAX train and
     # test steps donate their input buffers), restored on exit. No-op without EMA or before the first update.
-    def __init__(self, optimizer):
+    def __init__(self, optimizer, force=False):
         self.opt = optimizer
         self.saved = None
+        self.force = bool(force)                  # also before the first update (train.ema_start_check)
 
     def active(self):
         o = self.opt
-        return o is not None and getattr(o, "use_ema", False) and o.built and int(ops.convert_to_numpy(o.iterations)) > 0
+        return o is not None and getattr(o, "use_ema", False) and o.built and             (self.force or int(ops.convert_to_numpy(o.iterations)) > 0)
 
     def __enter__(self):
         if self.active():

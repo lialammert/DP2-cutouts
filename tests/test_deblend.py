@@ -722,14 +722,16 @@ def test_global_clipping_statistics_and_ema_start():
     assert st["grad_norm_mean"] == pytest.approx(5.0) and st["clipped_frac"] == 1.0 and st["updates"] == 4
     ema = np.asarray(ops.convert_to_numpy(opt._model_variables_moving_average[0]))
     assert not np.allclose(ema, ops.convert_to_numpy(w))      # averaged after ema_start, lagging the weights
-    # without warm-up (B2 / B3: ema_start 0, resumed weights): the average starts from the weights, not from zero
+    # without warm-up (B2 / B3: ema_start 0, resumed weights): the average starts exactly from the weights at build
+    # time, not from zero, then averages
     w0 = keras.Variable(np.full(3, 5.0, np.float32))
     o0 = DeblendAdam(1e-3, None, ema=0.999, ema_start=0)
     o0.build([w0])
-    o0.apply([ops.convert_to_tensor(np.array([1.0, 1.0, 1.0], np.float32))], [w0])
-    assert np.allclose(ops.convert_to_numpy(o0._model_variables_moving_average[0]), ops.convert_to_numpy(w0))
-    o0.apply([ops.convert_to_tensor(np.array([1.0, 1.0, 1.0], np.float32))], [w0])
-    assert np.allclose(ops.convert_to_numpy(o0._model_variables_moving_average[0]), 5.0, atol=2e-3)
+    assert np.array_equal(ops.convert_to_numpy(o0._model_variables_moving_average[0]), np.full(3, 5.0, np.float32))
+    for _ in range(2):
+        o0.apply([ops.convert_to_tensor(np.array([1.0, 1.0, 1.0], np.float32))], [w0])
+    avg = np.asarray(ops.convert_to_numpy(o0._model_variables_moving_average[0]))
+    assert np.allclose(avg, 5.0, atol=1e-5) and not np.allclose(avg, ops.convert_to_numpy(w0), atol=1e-4)
     assert st["grad_norm_q50"] == pytest.approx(5.0, rel=0.07) and st["grad_norm_q99"] == pytest.approx(5.0, rel=0.07)
     h = opt.run_histograms()
     assert h["all"]["n"] == 4 and h["steady"]["n"] == 4 and h["threshold"] == 1.0
@@ -2351,6 +2353,7 @@ def test_b2_resumes_b_with_an_auxiliary_reconstruction_head(cfg, tmp_path):
     rd = train.train(cfg2, "b2", max_steps=3)
     assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
     assert all(p.read_bytes() == b for p, b in before.items())
+    assert json.loads((rd / "ema_start_check.json").read_text())["exact"]          # EMA start = B's checkpoint
     c = json.loads((rd / "aux_calibration.json").read_text())
     lam = c["lambdas"]
     assert lam["vis"] > 0 and lam["rubin"] > 0 and np.isfinite([lam["vis"], lam["rubin"]]).all()
@@ -2517,6 +2520,7 @@ def test_b3_resumes_b_with_an_auxiliary_ellipticity_head(cfg, tmp_path):
     assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
     c = json.loads((rd / "aux_calibration.json").read_text())
     assert c["lambdas"]["shape"] > 0 and c["median_norms"]["g_shape"] > 0
+    assert json.loads((rd / "ema_start_check.json").read_text())["exact"]          # EMA start = B's checkpoint
     recs = json.loads((rd / "grad_terms.json").read_text())["records"]
     assert "cos_cfm_shape" in recs[0] and "ratio_shape" in recs[0]
     hist = (rd / "history.csv").read_text().splitlines()[0].split(",")

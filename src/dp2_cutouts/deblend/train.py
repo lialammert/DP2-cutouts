@@ -977,6 +977,43 @@ def aux_init(model, ds, m, run_dir=None, ridge=True):
     return dict(ridge=ridge, calibration={k: v for k, v in c.items() if k != "records"})
 
 
+def ema_start_check(cfg, model, opt, src, d, va):
+    # B2 / B3 (2026-12-01): before the first update, the optimizer's EMA weights of the student must be exactly B's
+    # checkpoint: every average equal to its weight, and the student's outputs (embedding h, velocity field on fixed
+    # inputs) with the EMA weights swapped in identical to those of B's student loaded afresh from its best weights,
+    # on a validation batch of each half. Raises otherwise (nothing is trained).
+    opt.build(model.trainable_variables)
+    pairs = list(zip(opt._trainable_variables, opt._model_variables_moving_average))
+    diff_w = max(float(np.max(np.abs(_n(a.value) - _n(v.value)))) for v, a in pairs if a is not None)
+    s_b = json.loads((src / "run.json").read_text())["settings"]
+    ref = load_student(cfg, "B", src, d, s_b)
+    x, _ = va[0]
+    out = {}
+    for name, p, side in halves(x):
+        xin, c = x[p + side + "_in"], x.get(p + side + "_psf")
+        n = int(np.asarray(xin).shape[0])
+        rng = np.random.default_rng(0)
+        zt = ops.convert_to_tensor(rng.normal(size=(n, d)).astype(np.float32))
+        tt = ops.convert_to_tensor(rng.uniform(size=(n, 1)).astype(np.float32))
+        with EMAWeights(opt, force=True):
+            h1 = _n(model.student(xin, cond=c))
+            v1 = _n(model.student.field(zt, tt, ops.convert_to_tensor(h1)))
+        h0 = _n(ref(xin, cond=c))
+        v0 = _n(ref.field(zt, tt, ops.convert_to_tensor(h0)))
+        out[name] = dict(max_abs_diff_embedding=float(np.max(np.abs(h1 - h0))),
+                         max_abs_diff_velocity=float(np.max(np.abs(v1 - v0))), n=n)
+    res = dict(max_abs_diff_weights=diff_w, outputs=out, source=str(src))
+    ok = diff_w == 0.0 and all(r["max_abs_diff_embedding"] == 0.0 and r["max_abs_diff_velocity"] == 0.0
+                               for r in out.values())
+    res["exact"] = bool(ok)
+    print(f"EMA start check: weights max |avg - w| {diff_w:g}; outputs vs B's checkpoint "
+          + ", ".join(f"{k}: h {r['max_abs_diff_embedding']:g}, field {r['max_abs_diff_velocity']:g}"
+                      for k, r in out.items()) + (" -> exact" if ok else " -> NOT EXACT"), flush=True)
+    if not ok:
+        raise RuntimeError(f"EMA start check failed: {res}")
+    return res
+
+
 def factorized_amp_init(cfg, src, loader, n_batches=16, lam_rel=1e-2, holdout=0.2, lv_a0=-6.0, seed=0):
     # From the source flat8 + MLP run on the first n_batches train batches: the encoder features h (flatten + PSF),
     # the reconstruction D = decoder(mu) in physical units and its per-band L2 norm. A_ref,b = exp(median log
@@ -1182,6 +1219,8 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
           + (f", EMA {ema}" if ema else "") + "; parameters: "
           + ", ".join(f"{k} {int(v.count_params()):,}" for k, v in subs.items()), flush=True)
     model.compile(optimizer=opt)
+    if ema and stage in ("b2", "b3") and not (rd / "ema_start_check.json").exists():
+        write_json(rd / "ema_start_check.json", ema_start_check(cfg, model, opt, deps["B"], s["d"], va))
     if s.get("init_from_run") and not (rd / "start_val.json").exists():
         # Validation before the first update of a warm-started run: the source's posteriors (the new block starts
         # at zero), on the same galaxies and draws as every later checkpoint.

@@ -504,7 +504,8 @@ deblend:
   # fixed validation masks read from dbl3_runA's run.json), its own 8 dropout draws de-standardised and decoded by the
   # frozen K1 VIS and K2 Rubin decoders: L = ES_latent (A's) + lambda_e (ES_VIS D2 + D1) + lambda_r ES_Rubin D1, the
   # pixel energy scores whitened by the observation weights on the valid pixels, the decoded signal convolved with the
-  # known noise (analytic expectation, likelihood.pixel_energy_score); lambda_e, lambda_r for 0.5 x the latent ES
+  # known noise at the nominal variances 1 / w (the expectation of the noisy norm approximated, not exact: relative
+  # error <= 0.063 / N, likelihood.pixel_energy_score); lambda_e, lambda_r for 0.5 x the latent ES
   # gradient norm on the backbone each (as B2), then fixed. Fresh Adam, lr 3e-5 (cosine to 10 %, no warm-up), 5
   # epochs; clipnorm 2 x A's 10.59; checkpoint on val_total_loss (the fixed-weight objective; val_es_d2 kept in the
   # history). remat (off): recomputing the decoder activations did not lower the peak memory (XLA estimate 12 GiB).
