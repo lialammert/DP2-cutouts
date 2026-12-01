@@ -1207,3 +1207,48 @@ class RunNoReconModel(Tracked):
                 total = total + w * t[f"cfm_{name}"]
         t["total_loss"] = total
         return t
+
+
+class RunDVRealModel(Tracked):
+    # DebVAder-Real (Anna, 2026-12-01): DebVAder with pseudo ground truths from Euclid. Deblender = A's student used
+    # deterministically (flat8 CNN, Dense 128 + PSF, Dense 32; no dropout draw, no CFM, no latent matching, no
+    # auxiliary branch), its standardised latent mapped back with A's statistics (z x std + mean) and decoded by the
+    # frozen K2 with the Rubin PSF, in physical units (x scale_r). One loss family, the Gaussian NLL of the Rubin
+    # reconstruction (sum over the valid pixels, likelihood.gaussian_nll):
+    #   L = w_d1 mean_D1 NLL(true isolated Rubin, its ivar) + w_d2 mean_D2 NLL(pseudo-target K1 -> K2, blend ivar)
+    # (each mean over its own half; the D2 ivar is a weighting metric, not the uncertainty of the Euclid -> Rubin
+    # transfer; nothing is added to the pseudo-targets). No KL, no latent term.
+    def __init__(self, student, dec_r, scale_r, stats, w_d1=0.25, w_d2=0.75, **kw):
+        super().__init__(**kw)
+        self.student = student
+        self.dec_r = dec_r
+        self.dec_r.trainable = False
+        self.scale_np = np.asarray(scale_r, np.float32)
+        self.scale = _t(scale_r)
+        self.z_mean, self.z_std = _t(stats["mean"]), _t(stats["std"])
+        self.w = dict(d1=float(w_d1), d2=float(w_d2))
+        self.setup_trackers(["total_loss", "nll_d1", "nll_d2", "chi2_d1", "chi2_d2"])
+
+    def decode(self, x_in, cond=None, training=False):
+        z = self.student(x_in, cond=cond, training=training) * self.z_std + self.z_mean
+        return self.dec_r(z, cond=cond) * self.scale
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            out[f"img_{name}"] = self.decode(x[p + side + "_in"], x.get(p + side + "_psf"), training)
+        return out
+
+    def loss_terms(self, x, out, training=False):
+        t, total = {}, 0.0
+        for name, p, side in halves(x):
+            if name == "d1":
+                y, w = x[p + "r_flux"], x[p + "r_w"]
+            else:
+                y, w = x[p + "pseudo"] * self.scale, x[p + "pseudo_w"]
+            m = out[f"img_{name}"]
+            t[f"nll_{name}"] = ops.mean(gaussian_nll(y, m, w))
+            t[f"chi2_{name}"] = ops.mean(chi2_per_pixel(y, m, w))
+            total = total + self.w[name] * t[f"nll_{name}"]
+        t["total_loss"] = total
+        return t

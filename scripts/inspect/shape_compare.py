@@ -189,7 +189,8 @@ def analyse(name_draws, y, info, dset, rng, n_boot):
     return res
 
 
-def run(cfg, b, o=None, n=None, out=None, k=16, n_boot=300, seed=0, sets=SETS):
+def run(cfg, b, o=None, n=None, out=None, k=16, n_boot=300, seed=0, sets=SETS, extra=()):
+    # extra: (name, cache directory, student key) of more models on the same rows (2026-12-01: A, DebVAder-Real)
     from pathlib import Path
     rng = np.random.default_rng(seed)
     out = Path(out or b) / "shape_compare"
@@ -212,6 +213,12 @@ def run(cfg, b, o=None, n=None, out=None, k=16, n_boot=300, seed=0, sets=SETS):
             if not np.array_equal(cn["rows"], rows):
                 raise RuntimeError(f"{dset} {sp}: the NoRecon draws are on other galaxies than B's")
             models["NoRecon"] = norecon_draws(cn["e"], k)
+        for name, dx, key in extra:
+            if ac.cache_path(dx, dset, sp).exists():
+                cx = dict(np.load(ac.cache_path(dx, dset, sp)))
+                if not np.array_equal(cx["rows"], rows):
+                    raise RuntimeError(f"{dset} {sp}: {name}'s cache holds other galaxies than B's")
+                models[name] = cache_draws(cx, key, k)
         e1, e2, resol, snr = reference(cfg, dset, rows)
         y = np.stack([e1, e2], 1)
         info = dict(snr=snr, res=resol)
@@ -278,11 +285,13 @@ def main():
     ap.add_argument("--n-boot", type=int, default=300)
     ap.add_argument("--out")
     ap.add_argument("--set", action="append", default=[])
+    ap.add_argument("--extra", nargs="*", default=[], help="NAME=DIR:KEY, e.g. A=.../ab_eval_ABam:A")
     a = ap.parse_args()
     cfg = MLConfig.load(a.config, a.set)
     if a.predict:
         predict_norecon(cfg, Path(a.b), Path(a.n), k=a.k_predict)
-    run(cfg, a.b, a.o, a.n, a.out, a.k, a.n_boot)
+    extra = [(e.split("=", 1)[0],) + tuple(e.split("=", 1)[1].rsplit(":", 1)) for e in a.extra]
+    run(cfg, a.b, a.o, a.n, a.out, a.k, a.n_boot, extra=extra)
 
 
 if __name__ == "__main__":

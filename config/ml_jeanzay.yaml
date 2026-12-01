@@ -356,7 +356,7 @@ deblend:
   # input, the extra encoder updates and the amplitude / morphology factorisation are dropped (their runs kept).
   runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
          c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12, b2: dbl3_b2, b3: dbl3_b3,
-         a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon}
+         a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon, dvreal: dbl3_dvreal}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
     max_queued: 32                 # jobs of the user in the GPU QoS before the campaign waits (the dev QoS refused
@@ -532,6 +532,15 @@ deblend:
   norecon: {unphysical_batches: 4, unphysical_k: 16, unphysical_nfe: 20,
             train: {learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 60,
                     early_stopping_patience: 8, global_clipnorm: 7.5}}
+  # DebVAder-Real (2026-12-01, Anna; by hand: dp2-ml <cfg> deblend-train dvreal): DebVAder's principle on real data.
+  # A's student (flat8, Dense 128 + PSF, Dense 32) from A's best checkpoint, deterministic, all trainable; latent x
+  # A's std + mean -> frozen K2 (Rubin PSF) -> physical Rubin image. D1: true isolated Rubin, its ivar; D2: the
+  # K1 -> K2 pseudo-target (mean of the K2 images of 32 K1 posterior draws of the masked VIS central, cached by
+  # scripts/inspect/pseudo_targets.py), the blend's ivar as metric, moved into K2's frame by rc_offset. Batches
+  # 192 D2 + 64 D1 (75 / 25 %), L = 0.25 NLL_D1 + 0.75 NLL_D2 (means per half). No KL, no latent or auxiliary term.
+  dvreal: {pseudo_draws: 32, d1_batch_size: 64, weight_d1: 0.25, weight_d2: 0.75,
+           train: {batch_size: 192, learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 40,
+                   early_stopping_patience: 6, global_clipnorm: null}}
   # C1 dbl3: Rubin flat8 and Euclid flat15 branches, each -> Dense 128 + PReLU (PSF after the Rubin one: 146 + 128),
   # the same fusion (Dense 256 + SiLU x 2), diagonal head and decoders (one latent draw for both); from scratch on
   # D1; NLL_Rubin + NLL_VIS + beta KL, unweighted. C2 and C3 take the architecture of the run they start from

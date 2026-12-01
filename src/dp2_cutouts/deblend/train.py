@@ -56,14 +56,15 @@ from .layers import ConvDecoder
 from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, FactorizedRubinVAE, ImageEncoder,
                      AuxHead, ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel,
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
-                     RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b)
+                     RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
+                     RunDVRealModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
 
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
-               boracle="val_cfm_d2", norecon="val_cfm_d2")
+               boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -594,10 +595,12 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         if mx and len(rows) > int(mx):
             rows = np.sort(np.random.default_rng(seed).choice(rows, int(mx), replace=False))
         rows = _trim(rows, g)
+        ps = s.get("pseudo") or {}
         return (data.D2Batches(cfg, "train", bs, True, seed, fields=f2, meta_columns=cols, shape_targets=shp,
-                               geometry=geo, **kw),
+                               geometry=geo, pseudo=ps.get("train"), **kw),
                 data.D2Batches(cfg, "val", bs, False, seed, indices=rows, fields=f2, meta_columns=cols,
-                               val_noise=noise.get("d2"), shape_targets=shp, geometry=geo, **vkw))
+                               val_noise=noise.get("d2"), shape_targets=shp, geometry=geo, pseudo=ps.get("val"),
+                               **vkw))
     if which == "mixed":
         # Balanced D2 / D1 batches (deblend.<stage>.d1_batch_size, default = batch_size): an epoch is one pass
         # over D2; the D1 batch of step i is batch i of D1's own order, reshuffled at every epoch.
@@ -635,6 +638,12 @@ def build(cfg, stage, s, seed, deps):
                 if k in m and m[k] != s_b["model"][k] and k in ("context", "hidden", "time_dim", "encoder"):
                     raise RuntimeError(f"deblend.b2.{k} {m[k]!r} differs from B's {s_b['model'][k]!r}")
                 m.setdefault(k, s_b["model"][k])
+    if stage == "dvreal":
+        # DebVAder-Real takes A's backbone architecture and standardisation (its latent head is A's)
+        s_a = json.loads((deps["A"] / "run.json").read_text())["settings"]
+        for k in ("embed", "encoder", "standardise"):
+            if k in s_a["model"]:
+                m.setdefault(k, s_a["model"][k])
     if stage == "a2":
         # A2 takes A's architecture, draws, data and validation settings from dbl3_runA's run.json (before the
         # validation draws are set: A's fixed masks, so that its start validates as A's best on the latent term)
@@ -809,6 +818,38 @@ def build(cfg, stage, s, seed, deps):
         frozen, subs = {}, dict(student=student)
         s["latent_stats"] = estats
         s["init_from_run"] = str(deps["B"])
+    elif stage == "dvreal":
+        # DebVAder-Real (2026-12-01, Anna): DebVAder's principle on real data. A's student (flat8 CNN, Dense 128 +
+        # PSF, Dense 32) from A's best checkpoint, deterministic (no dropout draw), all trainable; its latent,
+        # de-standardised with A's statistics, decoded by the frozen K2 (models.RunDVRealModel). Targets: D1 the true
+        # isolated Rubin stamp (its ivar); D2 the cached K1 -> K2 pseudo-target (pseudo.py) with the blend's ivar as
+        # metric, moved into K2's frame. Batches 25 % D1 / 75 % D2 (d1_batch_size / batch_size), L = 0.25 NLL_D1 +
+        # 0.75 NLL_D2 (each the mean over its own half). No K1 at training (the targets are cached).
+        from . import pseudo as pseudo_
+        stats_a = json.loads((deps["A"] / "latent_stats.json").read_text())
+        dec_r = load_decoder(deps["k2"] / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+        Mp = int(m.get("pseudo_draws", 32))
+        caches = {sp: pseudo_.PseudoCache(cfg, sp, Mp) for sp in ("train", "val")}
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        for c_ in caches.values():
+            c_.check(enc, dec_r)
+        del enc
+        s["pseudo"] = caches
+        s["fields"], s["d2_fields"] = ("rubin",), ("blend",)
+        loaders = _loaders(cfg, s, "mixed", seed, noise=noise)
+        s.pop("pseudo")
+        s["pseudo_targets"] = {sp: c_.info for sp, c_ in caches.items()}
+        student = RubinBlendRegressor(d, int(m.get("embed", 128)), 0.0, str(m.get("encoder") or "conv"),
+                                      name="student")
+        student(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        student.load_weights(str(deps["A"] / "student_best.weights.h5"))
+        student.trainable = True
+        m["dropout"] = 0.0                       # reloads (load_student) as a deterministic A
+        model = RunDVRealModel(student, dec_r, sr, stats_a, float(m.get("weight_d1", 0.25)),
+                               float(m.get("weight_d2", 0.75)), name="run_dvreal")
+        frozen, subs = dict(dec_r=dec_r), dict(student=student)
+        s["latent_stats"] = stats_a
+        s["init_from_run"] = str(deps["A"])
     elif stage == "a2":
         # A2 (2026-12-01): Run A's student (flat8 CNN, Dense 128, PSF, MC dropout, Dense 32) from A's best checkpoint,
         # trainable; its own dropout draws decoded by the frozen K1 VIS and K2 Rubin decoders; latent energy score as
@@ -1052,6 +1093,30 @@ def aux_init(model, ds, m, run_dir=None, ridge=True):
     if p is not None:
         write_json(p, c)
     return dict(ridge=ridge, calibration={k: v for k, v in c.items() if k != "records"})
+
+
+def dvreal_start_check(cfg, model, src, s, va):
+    # DebVAder-Real (2026-12-01): the decoded image of the model equals K2(A's latent de-standardised), computed apart
+    # from A's checkpoint reloaded afresh (its no-dropout output x std + mean, decoded by infer.decode_flat), on a
+    # validation batch of each half; raises otherwise.
+    from . import infer
+    s_a = json.loads((src / "run.json").read_text())["settings"]
+    ref = load_student(cfg, "A", src, s["d"], s_a)
+    st = json.loads((src / "latent_stats.json").read_text())
+    x, _ = va[0]
+    out = model(x)
+    res = {}
+    for name, p, side in halves(x):
+        xin, c = x[p + side + "_in"], x.get(p + side + "_psf")
+        z = _n(ref(xin, cond=c)) * np.asarray(st["std"], np.float32) + np.asarray(st["mean"], np.float32)
+        img = infer.decode_flat(model.dec_r, z, model.scale_np, c)
+        res[name] = float(np.max(np.abs(_n(out[f"img_{name}"]) - img)) / max(float(np.max(np.abs(img))), 1e-12))
+    ok = all(v < 1e-5 for v in res.values())
+    print(f"DebVAder-Real start check (model image vs K2(A latent x std + mean)): max relative difference {res}"
+          + (" -> ok" if ok else " -> FAILED"), flush=True)
+    if not ok:
+        raise RuntimeError(f"DebVAder-Real de-standardisation check failed: {res}")
+    return dict(max_rel_diff=res, ok=ok)
 
 
 class UnphysicalDraws(keras.callbacks.Callback):
@@ -1339,6 +1404,8 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
     if ema and stage in ("b2", "b3", "boracle", "norecon") and not (rd / "ema_start_check.json").exists():
         write_json(rd / "ema_start_check.json", ema_start_check(cfg, model, opt, deps["B"], s["d"], va,
                                                                  outputs=stage != "norecon"))
+    if stage == "dvreal" and not (rd / "destandardisation_check.json").exists():
+        write_json(rd / "destandardisation_check.json", dvreal_start_check(cfg, model, deps["A"], s, va))
     if stage == "norecon":
         extra.append(UnphysicalDraws(model.student, va, opt, int(m.get("unphysical_batches", 4)),
                                      int(m.get("unphysical_k", 16)), int(m.get("unphysical_nfe", 20)), seed_v))

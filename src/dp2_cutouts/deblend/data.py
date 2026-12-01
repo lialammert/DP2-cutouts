@@ -635,8 +635,10 @@ def aug_shape(e, ks, flips):
 class D2Batches(Batches):
     # D2 examples: Rubin blend X (input) and the masked Euclid central E_c (teacher input / likelihood target).
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("blend", "euclid"),
-                 meta_columns=None, val_noise=None, shape_targets=False, geometry=False, **kw):
+                 meta_columns=None, val_noise=None, shape_targets=False, geometry=False, pseudo=None, **kw):
         self.st = Store(cfg.dataset_dir("d2"), meta_columns, shared=True)
+        # DebVAder-Real (2026-12-01): pseudo.PseudoCache of this split (x["pseudo"], x["pseudo_w"])
+        self.pseudo = pseudo
         self.shapes = shape_targets_of(self.st.meta) if shape_targets else None
         self.centering = cfg["deblend"]["d2_centering"]
         keep, self.selection = d2_keep(cfg, self.st.meta)
@@ -696,6 +698,17 @@ class D2Batches(Batches):
         if self.geo is not None:
             from . import geometry as geo_
             x["geo"] = geo_.augment(self.geo[rows], ks, fl)
+        if self.pseudo is not None:
+            # the pseudo-target (K2 frame) with the batch's D4 element; the blend's weights moved into the K2 frame by
+            # +rc_offset (Rubin-centred input; the displacement turned with the same element)
+            from .pseudo import to_k2_frame
+            x["pseudo"] = _apply_aug(self.pseudo.take(rows), ks, fl).astype(np.float32)
+            if self.centering == "rubin":
+                rc = np.stack([self.st.meta["rc_offset_x_px"].to_numpy(float)[rows],
+                               self.st.meta["rc_offset_y_px"].to_numpy(float)[rows]], 1)
+                x["pseudo_w"] = to_k2_frame(np.asarray(x["x_w"]), offset_features(rc, ks, fl))
+            else:
+                x["pseudo_w"] = np.asarray(x["x_w"], np.float32)
         if not self.train and self.val_noise:
             x.update(fixed_draws(rows, self.val_noise, salt=2))
         return x, np.zeros((len(rows),), np.float32)

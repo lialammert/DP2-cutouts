@@ -2880,3 +2880,83 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
     finally:
         for name in mods:
             sys.modules.pop(name, None)
+
+
+def test_dvreal_pseudo_targets_frames_and_training(cfg, tmp_path):
+    # DebVAder-Real (2026-12-01): (1) frames: moving the D2 weights into K2's frame commutes with D4 (shift by the
+    # turned rc_offset) and inverts ab_common.to_rc_frame; (2) the pseudo-targets are the mean of the decoded images of
+    # M posterior draws (not the decoding of the mean), cached per split with their rows; (3) training: A's student,
+    # deterministic, its latent de-standardised before K2 (start check), K2 frozen, 25 / 75 batches, the two NLL
+    # tracked apart; (4) it reloads as a deterministic A and ab_predict / ab_eval / b2_compare run on it.
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import pseudo, train
+    from dp2_cutouts.deblend.data import _apply_aug, offset_features
+    from dp2_cutouts.mlconfig import MLConfig
+    rng = np.random.default_rng(0)
+    a = rng.random((3, 17, 17, 2)).astype(np.float32)
+    rc = np.array([[3.0, -2.0], [0.0, 4.0], [-1.0, 0.0]])
+    sys.path.insert(0, str(Path(__file__).parents[1] / "scripts" / "inspect"))
+    import ab_common as ac
+    for k in range(4):
+        for fl in (False, True):
+            ks, fs = np.full(3, k), np.full(3, fl)
+            left = _apply_aug(pseudo.to_k2_frame(a, rc), ks, fs)
+            right = pseudo.to_k2_frame(_apply_aug(a, ks, fs), offset_features(rc, ks, fs))
+            assert np.array_equal(left, right), (k, fl)
+    back = ac.to_rc_frame(pseudo.to_k2_frame(a, rc), rc[:, 0], rc[:, 1])
+    inner = (slice(4, -4), slice(4, -4))
+    assert np.array_equal(back[:, inner[0], inner[1]], a[:, inner[0], inner[1]])
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"].update(dvreal="t_dvreal")
+    raw["deblend"]["dvreal"] = dict(pseudo_draws=4, d1_batch_size=2, train=dict(batch_size=4))
+    c2 = MLConfig(raw=raw, path=cfg.path)
+    for st_ in ("k1", "k2", "A"):
+        if not (train.run_dir(c2, st_) / "DONE").exists():
+            train.train(c2, st_, max_steps=2)
+    info = pseudo.build(c2, train.run_dir(c2, "k1"), train.run_dir(c2, "k2"), M=4, chunk=4)
+    assert info["train"]["n"] > 0 and info["val"]["n"] > 0
+    # the cached target is the mean of the decoded draws: different from the decoding of the posterior mean
+    pc = pseudo.PseudoCache(c2, "val", 4)
+    rows = np.load(pseudo.paths(c2, "val", 4)[1])
+    t = pc.take(rows[:2])
+    assert t.shape[1:] == (17, 17, 6) and np.all(np.isfinite(t))
+    enc = train.load_k1_encoder(c2, train.run_dir(c2, "k1"), 4)
+    dec = train.load_decoder(train.run_dir(c2, "k2") / "decoder_best.weights.h5", 17, 6, 4, c2)
+    pc.check(enc, dec)
+    rd = train.train(c2, "dvreal", max_steps=3)
+    assert (rd / "DONE").exists()
+    assert json.loads((rd / "destandardisation_check.json").read_text())["ok"]
+    assert json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+    s = json.loads((rd / "run.json").read_text())["settings"]
+    assert s["model"]["dropout"] == 0.0 and s["pseudo_targets"]["train"]["M"] == 4
+    st = train.load_student(c2, "A", rd, 4, s)
+    x = np.asarray(rng.random((2, 17, 17, 6)), np.float32)
+    c0 = np.zeros((2, 18), np.float32)
+    import keras
+    dr = np.asarray(st.sample(x, c0, 3, keras.random.SeedGenerator(0)))
+    assert np.allclose(dr[:, 0], dr[:, 1]) and np.allclose(dr[:, 0], np.asarray(st(x, cond=c0)), atol=1e-6)
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    mods = {}
+    try:
+        for name in ("plot_k1_ellipticity", "flat8_limits", "ab_common", "ab_predict", "central_shapes",
+                     "audit_frugal", "b2_compare", "ab_eval"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        kw = dict(n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=2, k_cal=2, chunk=4, students=("A",))
+        mods["ab_predict"].run(c2, out=tmp_path / "a", **kw)
+        c_d = MLConfig(raw=json.loads(json.dumps(raw)), path=cfg.path)
+        c_d.raw["deblend"]["runs"]["A"] = "t_dvreal"
+        mods["ab_predict"].run(c_d, out=tmp_path / "dv", rows_from=tmp_path / "a", **kw)
+        r = mods["b2_compare"].run(c2, b=tmp_path / "a", b2=tmp_path / "dv", out=tmp_path / "cmp", n_boot=5,
+                                   d2_split="val", d1_split="val", student="A")
+        assert r["student"] == "A"
+        ev = mods["ab_eval"].run(c_d, sets=("d2_val", "d1_val"), n_gallery=2, out=tmp_path / "dv")
+        assert set(ev["d1_val"]["rubin"]) == {"teacher", "A"} and len(ev["d1_val"]["rubin"]["A"]["flux_bias_per_band"]) == 6
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)

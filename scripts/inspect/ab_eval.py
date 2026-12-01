@@ -36,11 +36,24 @@ SEP_EDGES = (0, 1.0, 1.5, 2.0, 3.0, 1e9)
 FR_EDGES = (0, 0.1, 0.3, 0.6, 1.0, 1e9)
 SB_EDGES = (0, 0.1, 0.3, 0.6, 1e9)
 RUNS = ("teacher", "A", "B")
+ALL_RUNS = RUNS
 
 
 def runs_in(c):
-    # the teacher and the students present in the cache (2026-12-01: the B2 / B3 / A2 caches hold one student)
-    return tuple(r for r in RUNS if r == "teacher" or f"rubin_{r}_mean" in c)
+    # the teacher and the students present in the cache (2026-12-01: the B2 / B3 / A2 / DebVAder-Real caches hold
+    # one student)
+    return tuple(r for r in ALL_RUNS if r == "teacher" or f"rubin_{r}_mean" in c)
+
+
+def set_runs(c):
+    # the runs evaluated on this cache (every function below follows RUNS)
+    global RUNS
+    RUNS = runs_in(c)
+    return RUNS
+
+
+def students():
+    return tuple(r for r in RUNS if r != "teacher")
 
 
 def measure(c):
@@ -91,7 +104,7 @@ def aperture_fluxes(c, radius_r=6.0, radius_e=12.0):
         a = np.hypot(xx - c["pos_t_r"][i, 0], yy - c["pos_t_r"][i, 1]) <= radius_r
         ae = np.hypot(xe - c["pos_t_e"][i, 0], ye - c["pos_t_e"][i, 1]) <= radius_e
         for name, img in [("obs", c["rubin_obs"][i]), ("teacher", c["rubin_teacher"][i])] + \
-                [(r, c[f"rubin_{r}_mean"][i]) for r in ("A", "B")]:
+                [(r, c[f"rubin_{r}_mean"][i]) for r in students()]:
             out.setdefault(f"rubin_{name}", np.zeros((N, img.shape[-1])))[i] = (img * a[..., None]).sum((0, 1))
         we = c["vis_w_target"][i] > 0
         for name, img in [("obs", np.where(we, c["vis_raw"][i], 0))] + \
@@ -190,7 +203,7 @@ def evaluate_set(c, dset):
     res["vis"] = vis
     # calibration of the predicted shape distributions
     cal = {}
-    for r in ("A", "B"):
+    for r in students():
         cal[r] = {f"vis_{q}": coverage_pit(c[f"cal_vis_{r}_{q}_rg"], o[f"{q}_rg"]) for q in ("e1", "e2")}
         if dset == "d1":
             cal[r].update({f"rubin_{q}": coverage_pit(c[f"cal_rubin_{r}_{q}_rg"], meas["rubin_obs"][f"{q}_rg"])
@@ -258,7 +271,7 @@ def fig_pit(plt, res, out, tag):
     keys = sorted({k for r in cal.values() for k in r})
     fig, axs = plt.subplots(1, len(keys), figsize=(3.2 * len(keys), 3), constrained_layout=True, squeeze=False)
     for j, k in enumerate(keys):
-        for r in ("A", "B"):
+        for r in students():
             h = cal[r].get(k, {}).get("pit_hist")
             if h:
                 axs[0, j].step(np.linspace(0.05, 0.95, 10), np.asarray(h) / max(sum(h), 1) * 10, where="mid", label=r)
@@ -366,6 +379,7 @@ def run(cfg, sets=("d2_test", "d1_test"), n_gallery=12, out=None, usetex=False):
         if c is None:
             print(f"{s}: no cache (run ab_predict.py)")
             continue
+        set_runs(c)
         res, meas, _ = evaluate_set(c, dset)
         (d / f"eval_{s}.json").write_text(json.dumps(res, indent=1, default=float))
         allres[s] = res
@@ -374,13 +388,15 @@ def run(cfg, sets=("d2_test", "d1_test"), n_gallery=12, out=None, usetex=False):
         if dset == "d1":
             fig_pred_vs_obs(plt, meas, c, "rubin", "obs", list(RUNS), figs, s)
         else:
-            fig_pred_vs_obs(plt, meas, c, "vis", "teacher", ["A", "B"], figs, s)
-            fig_pred_vs_obs(plt, meas, c, "rubin", "teacher", ["A", "B"], figs, s)
+            fig_pred_vs_obs(plt, meas, c, "vis", "teacher", list(students()), figs, s)
+            fig_pred_vs_obs(plt, meas, c, "rubin", "teacher", list(students()), figs, s)
         fig_distributions(plt, meas, figs, s, [("vis", ["obs"] + list(RUNS))] +
                           [("rubin", (["obs"] if dset == "d1" else []) + list(RUNS))])
         fig_pit(plt, res, figs, s)
-        fig_gallery(plt, c, figs, s, n_gallery)
-        fig_band_residuals(plt, c, figs, s)
+        if students() == ("A", "B"):
+            fig_gallery(plt, c, figs, s, n_gallery)
+        if "A" in students():
+            fig_band_residuals(plt, c, figs, s)
         print(f"{s}: figures in {figs}")
     return allres
 
