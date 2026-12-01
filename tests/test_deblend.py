@@ -3014,8 +3014,14 @@ def test_hrvae_contamination_profiles(cfg, tmp_path):
         exp_left = P[~fill].sum() / P.sum()
         assert exp_left <= o["companion_left_in_Mc"] <= 1.4 * exp_left
         assert o["central_rel_segment"] == pytest.approx(C[fill].sum() / (C + P)[fill].sum(), abs=0.02)
+        # exclusion bands: wider bands keep fewer pixels and less central light in M_r
+        assert o["r0_central_rel_segment"] >= o["r1_central_rel_segment"] >= o["r2_central_rel_segment"]
+        assert o["c0_valid_kept"] >= o["c2_valid_kept"] >= o["c4_valid_kept"]
+        assert o["c0_companion_rel_central"] >= o["c2_companion_rel_central"] >= o["c4_companion_rel_central"]
+        # a 5-px segment eroded by 4 (3x3 steps) is emptied: reported, not hidden
+        assert o["r4_segment_empty"] == 1.0 and o["r4_companion_unsupervised"] == 1.0
         s = hc.run(cfg, "val", out=tmp_path)
-        assert s["n"] > 0 and "separation" in s["by"]
+        assert s["n"] > 0 and "separation" in s["by"] and "companion_size" in s["bands"]["by"]
     finally:
         for name in mods:
             sys.modules.pop(name, None)
