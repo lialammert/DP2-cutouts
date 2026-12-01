@@ -149,7 +149,10 @@ class DeblendAdam(keras.optimizers.Adam):
     def _update_model_variables_moving_average(self, trainable_variables):
         if not self.use_ema:
             return
-        started = ops.cast(ops.greater_equal(self.iterations, self.ema_start), "float32")
+        # copies the weights up to and including update ema_start, averages afterwards (2026-12-01: the averages are
+        # created at zero, so a run without warm-up (B2 / B3, ema_start 0) averaged from zero: its validated and saved
+        # EMA weights were ~(1 - 0.999^t) x the trained ones)
+        started = ops.cast(ops.greater(self.iterations, self.ema_start), "float32")
         for var, avg in zip(trainable_variables, self._model_variables_moving_average):
             if avg is not None:
                 m = ops.cast(started * self.ema_momentum, var.dtype)
@@ -292,16 +295,25 @@ def branch_grad_norms(model, x):
     return dict(d2_grad=n2, d1_grad=n1, cosine=dot / max(n2 * n1, 1e-30))
 
 
+def main_term(model):
+    return getattr(model, "main_term", "cfm")
+
+
+def backbone_of(model):
+    return model.backbone() if hasattr(model, "backbone") else model.student.context
+
+
 def term_grad_stats(model, x):
-    # B2 / B3 (models.RunB2Model, RunB3Model): the unweighted gradients of the CFM objective and of the auxiliary ones
-    # (model.aux_terms; model.terms) with respect to the shared Rubin backbone (the student's context embedder):
-    # norms and pairwise cosines. JAX.
+    # B2 / B3 / A2 (models.RunB2Model, RunB3Model, RunA2Model): the unweighted gradients of the main objective
+    # (model.main_term: "cfm", A2's latent energy score "es") and of the auxiliary ones (model.aux_terms; model.terms)
+    # with respect to the shared Rubin backbone (model.backbone(): B's context embedder, A's embedder): norms and
+    # pairwise cosines, keyed g_<term>, cos_<a>_<b>. JAX.
     import jax
     tv = [v.value for v in model.trainable_variables]
     ntv = [v.value for v in model.non_trainable_variables]
-    shared = {id(v) for v in model.student.context.trainable_variables}
+    shared = {id(v) for v in backbone_of(model).trainable_variables}
     sel = [k for k, v in enumerate(model.trainable_variables) if id(v) in shared]
-    names = ("cfm",) + tuple(model.aux_terms)
+    names = (main_term(model),) + tuple(model.aux_terms)
     pairs = [(a, b) for i, a in enumerate(names) for b in names[i + 1:]]
     if not hasattr(model, "_term_grad_fn"):
         def fn(tv_, ntv_, x_):
@@ -350,12 +362,12 @@ class AuxGradMonitor(keras.callbacks.Callback):
             i = (self.step * 7919 + j * 104729) % len(self.ds)
             x, _ = self.ds[i]
             r = term_grad_stats(m, x)
-            lam = m.lambdas
+            lam, g0 = m.lambdas, f"g_{main_term(m)}"
             r.update(step=self.step, batch=int(i),
-                     **{f"ratio_{k}": lam[k] * r[f"g_{k}"] / max(r["g_cfm"], 1e-30) for k in m.aux_terms})
+                     **{f"ratio_{k}": lam[k] * r[f"g_{k}"] / max(r[g0], 1e-30) for k in m.aux_terms})
             self.records.append(r)
-            print(f"aux gradients, update {self.step}: |g_cfm| {r['g_cfm']:.4g}; "
-                  + ", ".join(f"lambda |g_{k}| / |g_cfm| {r[f'ratio_{k}']:.3f}" for k in m.aux_terms) + "; cosines "
+            print(f"aux gradients, update {self.step}: |{g0}| {r[g0]:.4g}; "
+                  + ", ".join(f"lambda |g_{k}| / |{g0}| {r[f'ratio_{k}']:.3f}" for k in m.aux_terms) + "; cosines "
                   + ", ".join(f"{k[4:]} {v:+.3f}" for k, v in r.items() if k.startswith("cos_")), flush=True)
         self.path.write_text(json.dumps(dict(lambdas=m.lambdas, records=self.records), indent=1))
 

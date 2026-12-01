@@ -40,7 +40,7 @@ from . import cfm
 from .layers import (MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, FlatEmbedder, LatentResBlock,  # noqa: F401
                      MLPDiagGaussianHead, TriLGaussianHead, make_embedder, sample_diag, sample_tril, with_cond)
 from .likelihood import (chi2_per_pixel, diag_to_tril, energy_score, gaussian_nll, kl_diag_diag, kl_diag_std,
-                         kl_tril_tril)
+                         kl_tril_tril, pixel_energy_score)
 
 
 def _t(a):
@@ -680,6 +680,105 @@ class RunB3Model(Tracked):
     def loss_terms(self, x, out, training=False):
         t, g = self.terms(x, out)
         t["total_loss"] = g["cfm"] + self.lambda_s * g["shape"]
+        return t
+
+
+class RunA2Model(Tracked):
+    # A2 (2026-12-01, Anna): Run A resumed from its best checkpoint (flat8 CNN, Dense 128 embedding, PSF, MC dropout
+    # 0.1, Dense 32 head: all trainable) with energy scores in image space on its own probabilistic draws, decoded by
+    # the frozen K1 VIS and K2 Rubin decoders after de-standardisation (no auxiliary deterministic branch):
+    #   L = ES_latent,D2 + lambda_replay ES_latent,D1 + lambda_e (ES_VIS,D2 + ES_VIS,D1) + lambda_r ES_Rubin,D1
+    # ES_latent: Run A's own (energy_score of the dropout draws against one K1 posterior draw, standardised latent).
+    # ES_VIS / ES_Rubin: likelihood.pixel_energy_score of the first `pixel_draws` of the same draws (8 in training: all
+    # of them; validation reuses the first 8 of A's 32 fixed masks) against the VIS observation of the central (D2: the
+    # masked central, D1: the isolated galaxy) and the isolated Rubin stamp (D1 only), with their validity weights; the
+    # predictive is the decoded signal convolved with the known noise (analytic expectation). Gradients through the
+    # frozen decoders into the head and the backbone. lambda_e, lambda_r: from the backbone gradient norms
+    # (train.aux_init, as B2), then fixed. remat: recompute the decoders' activations in the backward pass (memory).
+    aux_terms = ("vis", "rubin")
+    main_term = "es"
+
+    def __init__(self, k1_encoder, student, dec_e, dec_r, scale_e, scale_r, stats, draws=8, pixel_draws=8,
+                 lambda_replay=1.0, lambda_e=0.0, lambda_r=0.0, seed=0, noise="analytic", remat=False, **kw):
+        super().__init__(**kw)
+        self.teacher = k1_encoder
+        self.teacher.trainable = False
+        self.student = student
+        self.dec_e, self.dec_r = dec_e, dec_r
+        self.dec_e.trainable = False
+        self.dec_r.trainable = False
+        self.scale_e, self.scale_r = _t(scale_e), _t(scale_r)
+        self.stats = stats
+        self.z_mean, self.z_std = _t(stats["mean"]), _t(stats["std"])
+        self.n_draws, self.pixel_draws = int(draws), int(pixel_draws)
+        self.lambda_replay, self.lambda_e, self.lambda_r = float(lambda_replay), float(lambda_e), float(lambda_r)
+        self.noise, self.remat = str(noise), bool(remat)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "es_d2", "err_d2", "spread_d2", "es_d1", "err_d1", "spread_d1",
+                             "es_vis_d2", "es_vis_d1", "es_rubin_d1", "chi2_vis_d2", "chi2_vis_d1", "chi2_rubin_d1",
+                             "spread_vis_d2", "spread_vis_d1", "spread_rubin_d1"])
+
+    @property
+    def lambdas(self):
+        return dict(vis=self.lambda_e, rubin=self.lambda_r)
+
+    def set_lambdas(self, lam):
+        self.lambda_e, self.lambda_r = float(lam["vis"]), float(lam["rubin"])
+
+    def backbone(self):
+        return self.student.embed
+
+    def grad_groups(self):
+        return dict(backbone=self.student.embed.trainable_variables, head=self.student.out.trainable_variables)
+
+    def _decode(self, dec, z, cond=None):
+        # z (B, M, d) standardised -> (B, M, n, n, C) physical units (the scale applied by the caller)
+        B, M = ops.shape(z)[0], int(z.shape[1])
+        zr = ops.reshape(z * self.z_std + self.z_mean, (-1, int(z.shape[-1])))
+        if cond is not None:
+            cond = ops.reshape(ops.repeat(ops.cast(cond, zr.dtype)[:, None, :], M, axis=1), (-1, int(cond.shape[-1])))
+        f = (lambda a, c: dec(a, cond=c)) if cond is not None else (lambda a, c: dec(a))
+        img = keras.remat(f)(zr, cond) if self.remat else f(zr, cond)
+        return ops.reshape(img, (B, M) + tuple(int(v) for v in img.shape[1:]))
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            mu, lv = self.teacher(x[p + "e_in"], training=False)
+            mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+            y = draw_diag(mu, lv, x.get(p + "eps_t"), self.seed_gen, training)
+            u = None if training else x.get(p + "a_masks")
+            if u is None:
+                u = keras.random.uniform((ops.shape(mu)[0], self.n_draws, self.student.embed_dim), seed=self.seed_gen)
+            xin, c = x[p + side + "_in"], x.get(p + side + "_psf")
+            if not self.student.built:
+                self.student(xin, cond=c)
+            z = self.student.draws(xin, c, u, training=training)
+            out[f"z_{name}"] = z
+            out[f"y_{name}"] = cfm.standardise(y, self.stats)
+            zp = z[:, :self.pixel_draws]
+            out[f"img_e_{name}"] = self._decode(self.dec_e, zp) * self.scale_e
+            if name == "d1":
+                out["img_r_d1"] = self._decode(self.dec_r, zp, c) * self.scale_r
+        return out
+
+    def terms(self, x, out):
+        t = {}
+        for name, p, side in halves(x):
+            es, err, spread = energy_score(out[f"z_{name}"], out[f"y_{name}"])
+            t[f"es_{name}"], t[f"err_{name}"], t[f"spread_{name}"] = ops.mean(es), ops.mean(err), ops.mean(spread)
+            pe = pixel_energy_score(out[f"img_e_{name}"], x[p + "e_flux"], x[p + "e_w"], self.noise, self.seed_gen)
+            t[f"es_vis_{name}"], t[f"chi2_vis_{name}"], t[f"spread_vis_{name}"] = (ops.mean(v) for v in pe[:3])
+            if name == "d1":
+                pr = pixel_energy_score(out["img_r_d1"], x[p + "r_flux"], x[p + "r_w"], self.noise, self.seed_gen)
+                t["es_rubin_d1"], t["chi2_rubin_d1"], t["spread_rubin_d1"] = (ops.mean(v) for v in pr[:3])
+        g = dict(es=t["es_d2"] + self.lambda_replay * t.get("es_d1", 0.0),
+                 vis=t["es_vis_d2"] + t.get("es_vis_d1", 0.0), rubin=t.get("es_rubin_d1", 0.0))
+        return t, g
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out)
+        t["total_loss"] = g["es"] + self.lambda_e * g["vis"] + self.lambda_r * g["rubin"]
         return t
 
 

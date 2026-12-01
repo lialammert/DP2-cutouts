@@ -92,6 +92,72 @@ def safe_norm(v):
     return ops.where(pos, ops.sqrt(ops.where(pos, n2, 1.0)), 0.0)
 
 
+def _safe_sqrt(a):
+    pos = a > 0
+    return ops.where(pos, ops.sqrt(ops.where(pos, a, 1.0)), 0.0)
+
+
+# Pixel energy score (A2, 2026-12-01, Anna): M decoded signal images D_i of one example against its observation x with
+# inverse variance w (0 = not an observation of the target: masked, invalid). Metric: the whitened Euclidean distance
+# on the valid pixels, ||a - b||_w = ||sqrt(w) (a - b)||, the same in the fidelity and the diversity terms. The
+# predictive of an observation is the signal convolved with the known noise, Y_i = D_i + e_i, e_i ~ N(0, 1 / w)
+# independent per sample (nothing is added to x, which already carries its own noise). With N valid pixels, the
+# expectations over e are taken analytically (non-central chi mean, E||v + g|| = sqrt(|v|^2 + N - 1/2) + O(1/N) for
+# g ~ N(0, I_N); N is in the thousands here) instead of by sampling e:
+#     fidelity  E||Y_i - x||_w   = sqrt(||D_i - x||_w^2 + N - 1/2)        (noise of Y_i only: variance 1 per pixel)
+#     diversity E||Y_i - Y_j||_w = sqrt(||D_i - D_j||_w^2 + 2N - 1)       (two independent noises: variance 2)
+#     ES = (1/M) sum_i fidelity_i - 1/(M (M - 1)) sum_{i<j} diversity_ij   (the unbiased form of energy_score)
+# noise="sampled" draws the e_i instead (one per sample, exact norms): the same expectation, with Monte Carlo noise in
+# the gradient (tests). The pairwise distances come from the Gram matrix of the draws centred on their mean (B, M, M);
+# the (B, M (M - 1) / 2, pixels) differences are never formed.
+# Caveats (reported with the run): (1) where the noise dominates (||D_i - x||_w^2 << 2N) the score is, to first order,
+# ||mean_i D_i - x||_w^2 / (2 sqrt(2N)) + const: the trace of the predictive covariance cancels between the two terms,
+# so the pixel score constrains the mean image strongly and the spread of the draws only at second order; the spread
+# is then set mostly by the latent energy score. (2) The per-pixel w ignores the correlated noise of the coadds (as the
+# Gaussian likelihoods of the campaign): the first-order cancellation only needs the marginal variances, but the
+# gradient noise of a correlated observation is larger. (3) Pixels with w = 0 carry no information: nothing here
+# calibrates the masked regions.
+def pixel_energy_score(D, x, w, noise="analytic", seed=None):
+    # D (B, M, H, W, C), x and w (B, H, W, C) -> (score, chi2 per valid pixel of the draws incl. the observation's
+    # noise, mean squared whitened distance between two draws per valid pixel, N valid pixels), each (B,). M >= 2.
+    M = int(D.shape[1])
+    if M < 2:
+        raise ValueError("the energy score needs at least two samples per example")
+    valid = ops.cast(w > 0, "float32")
+    s = ops.sqrt(ops.maximum(w, 0.0)) * valid
+    n = ops.sum(valid, axis=(1, 2, 3))
+    B = ops.shape(D)[0]
+    U = ops.reshape(D * s[:, None], (B, M, -1))
+    X = ops.reshape(ops.where(valid > 0, x, 0.0) * s, (B, 1, -1))
+    if noise == "sampled":
+        U = U + keras_normal(ops.shape(U), seed) * ops.reshape(valid, (B, 1, -1))
+    elif noise != "analytic":
+        raise ValueError(f"pixel_energy_score: noise must be analytic or sampled, not {noise!r}")
+    fid2 = ops.sum((U - X) ** 2, axis=-1)
+    Uc = U - ops.mean(U, axis=1, keepdims=True)
+    G = ops.einsum("bmp,bnp->bmn", Uc, Uc)
+    sq = ops.diagonal(G, axis1=1, axis2=2)
+    i, j = np.triu_indices(M, 1)
+    gij = ops.take(ops.reshape(G, (B, M * M)), ops.convert_to_tensor(i * M + j), axis=1)
+    d2 = ops.maximum(ops.take(sq, ops.convert_to_tensor(i), axis=1) + ops.take(sq, ops.convert_to_tensor(j), axis=1)
+                     - 2.0 * gij, 0.0)
+    if noise == "analytic":
+        fid = _safe_sqrt(fid2 + ops.maximum(n - 0.5, 0.0)[:, None])
+        pair = _safe_sqrt(d2 + ops.maximum(2.0 * n - 1.0, 0.0)[:, None])
+    else:
+        fid, pair = _safe_sqrt(fid2), _safe_sqrt(d2)
+    es = ops.mean(fid, axis=1) - ops.sum(pair, axis=1) / float(M * (M - 1))
+    ok = n > 0
+    nn = ops.maximum(n, 1.0)
+    return (ops.where(ok, es, 0.0), ops.where(ok, ops.mean(fid2, axis=1) / nn, 0.0),
+            ops.where(ok, ops.mean(d2, axis=1) / nn, 0.0), n)
+
+
+def keras_normal(shape, seed):
+    import keras
+    return keras.random.normal(shape, seed=seed)
+
+
 def energy_score(z, y):
     # z (B, M, d) samples, y (B, d) observation -> (score, mean distance to y, mean distance between two samples),
     # each (B,). M >= 2 (static).

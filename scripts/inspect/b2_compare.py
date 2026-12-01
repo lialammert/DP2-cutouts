@@ -13,7 +13,9 @@
 #                 D2: K1 -> K2, an indirect reference); residuals: D1 chi2 per pixel against the truth, D2 leftover
 #                 significance of the blend minus the model at the central
 # Outputs <out>/b2_compare.json and a printed summary. CPU (REGAUSS on the cached images).
-# Usage: python scripts/inspect/b2_compare.py <ML config> [--b DIR] [--b2 DIR] [--out DIR]
+# --student A (2026-12-01): A2 against A, the caches' A keys (z_A, vis_A_mean, ...); the outputs keep the labels B
+# (reference: the --b cache) and B2 (variant: the --b2 cache), named in the JSON (labels).
+# Usage: python scripts/inspect/b2_compare.py <ML config> [--b DIR] [--b2 DIR] [--out DIR] [--student A|B]
 
 import argparse
 import json
@@ -205,7 +207,11 @@ def compare(cb, cb2, Sb, Sb2, ref, dset, rng, n_boot):
     return out
 
 
-def run(cfg, b=None, b2=None, out=None, n_boot=300, seed=0, d2_split="val", d1_split="test"):
+def run(cfg, b=None, b2=None, out=None, n_boot=300, seed=0, d2_split="val", d1_split="test", student="B"):
+    global R, KEYS
+    if student != R:
+        KEYS = tuple(k.replace(f"_{R}", f"_{student}") for k in KEYS)
+        R = student
     import audit_frugal as af
     from dp2_cutouts.deblend import data
     rng = np.random.default_rng(seed)
@@ -213,7 +219,9 @@ def run(cfg, b=None, b2=None, out=None, n_boot=300, seed=0, d2_split="val", d1_s
     b, b2 = Path(b or base / "ab_eval_3000"), Path(b2 or base / "ab_eval_b2")
     outd = Path(out or base / "b2_compare")
     outd.mkdir(parents=True, exist_ok=True)
-    res = dict(b=str(b), b2=str(b2), note="the probabilistic deblender (CFM draws, mean images), not the auxiliary head")
+    res = dict(b=str(b), b2=str(b2), student=R, labels=dict(B=f"reference ({b.name}, student {R})",
+                                                           B2=f"variant ({b2.name}, student {R})"),
+               note="the probabilistic deblender (its draws, mean images), not an auxiliary head")
     for dset, sp in (("d2", d2_split), ("d1", d1_split)):
         cb, cb2 = af.load(b, dset, sp, KEYS), af.load(b2, dset, sp, KEYS)
         if cb is None or cb2 is None:
@@ -281,8 +289,9 @@ def main():
     ap.add_argument("--n-boot", type=int, default=300)
     ap.add_argument("--d2-split", default="val")
     ap.add_argument("--d1-split", default="test")
+    ap.add_argument("--student", default="B", choices=["A", "B"])
     a = ap.parse_args()
-    run(MLConfig.load(a.config), a.b, a.b2, a.out, a.n_boot, 0, a.d2_split, a.d1_split)
+    run(MLConfig.load(a.config), a.b, a.b2, a.out, a.n_boot, 0, a.d2_split, a.d1_split, a.student)
 
 
 if __name__ == "__main__":

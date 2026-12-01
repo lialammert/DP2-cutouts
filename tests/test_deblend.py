@@ -722,6 +722,14 @@ def test_global_clipping_statistics_and_ema_start():
     assert st["grad_norm_mean"] == pytest.approx(5.0) and st["clipped_frac"] == 1.0 and st["updates"] == 4
     ema = np.asarray(ops.convert_to_numpy(opt._model_variables_moving_average[0]))
     assert not np.allclose(ema, ops.convert_to_numpy(w))      # averaged after ema_start, lagging the weights
+    # without warm-up (B2 / B3: ema_start 0, resumed weights): the average starts from the weights, not from zero
+    w0 = keras.Variable(np.full(3, 5.0, np.float32))
+    o0 = DeblendAdam(1e-3, None, ema=0.999, ema_start=0)
+    o0.build([w0])
+    o0.apply([ops.convert_to_tensor(np.array([1.0, 1.0, 1.0], np.float32))], [w0])
+    assert np.allclose(ops.convert_to_numpy(o0._model_variables_moving_average[0]), ops.convert_to_numpy(w0))
+    o0.apply([ops.convert_to_tensor(np.array([1.0, 1.0, 1.0], np.float32))], [w0])
+    assert np.allclose(ops.convert_to_numpy(o0._model_variables_moving_average[0]), 5.0, atol=2e-3)
     assert st["grad_norm_q50"] == pytest.approx(5.0, rel=0.07) and st["grad_norm_q99"] == pytest.approx(5.0, rel=0.07)
     h = opt.run_histograms()
     assert h["all"]["n"] == 4 and h["steady"]["n"] == 4 and h["threshold"] == 1.0
@@ -2545,6 +2553,126 @@ def test_b3_resumes_b_with_an_auxiliary_ellipticity_head(cfg, tmp_path):
                                   np.load(tmp_path / "b3" / f"cache_{ds_}_{sp_}.npz")["rows"])
         ae = mods["aux_eval"].run(cfg3, "b3", tmp_path / "b3", out=tmp_path / "b3")
         assert "aux MLP1 ellipticity" in ae["d2_val"]["shapes_vs_euclid"] and "aux" in ae["d2_val"]["latent"]
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
+
+
+def test_pixel_energy_score_matches_its_definition():
+    # likelihood.pixel_energy_score (A2): the Gram-matrix pair distances equal the explicit ones; the analytic noise
+    # expectation matches the average of sampled-noise scores; masked pixels change nothing; the gradient is finite
+    # with two identical draws and with an example without valid pixels.
+    import jax
+    import keras
+    from dp2_cutouts.deblend.likelihood import pixel_energy_score
+    rng = np.random.default_rng(3)
+    B, M, H, W, C = 3, 5, 9, 9, 2
+    D = rng.normal(size=(B, M, H, W, C)).astype(np.float32) * 2
+    x = rng.normal(size=(B, H, W, C)).astype(np.float32)
+    w = rng.uniform(0.5, 2.0, size=(B, H, W, C)).astype(np.float32)
+    w[:, :2] = 0.0                                                    # masked rows
+    es, chi2, spread, n = (np.asarray(v) for v in pixel_energy_score(D, x, w))
+    s_ = np.sqrt(w)
+    U = (D * s_[:, None]).reshape(B, M, -1)
+    X = (x * s_).reshape(B, 1, -1)
+    N = (w > 0).reshape(B, -1).sum(1)
+    fid = np.sqrt(((U - X) ** 2).sum(-1) + N[:, None] - 0.5).mean(1)
+    i, j = np.triu_indices(M, 1)
+    pr = np.sqrt(((U[:, i] - U[:, j]) ** 2).sum(-1) + 2 * N[:, None] - 1).sum(1) / (M * (M - 1))
+    assert np.allclose(es, fid - pr, rtol=1e-4) and np.allclose(n, N)
+    # analytic vs sampled noise (mean of many sampled scores)
+    gen = keras.random.SeedGenerator(0)
+    sam = np.mean([np.asarray(pixel_energy_score(D, x, w, "sampled", gen)[0]) for _ in range(400)], 0)
+    assert np.allclose(sam, es, atol=0.05), (sam, es)
+    # masked pixels: their values do not matter
+    D2 = D.copy()
+    D2[:, :, :2] += 100.0
+    x2 = x.copy()
+    x2[:, :2] = np.nan
+    assert np.allclose(np.asarray(pixel_energy_score(D2, x2, w)[0]), es, rtol=1e-5)
+    # finite gradients: identical draws, an example without valid pixels
+    D3 = D.copy()
+    D3[0, 1] = D3[0, 0]
+    w3 = w.copy()
+    w3[2] = 0.0
+    g = jax.grad(lambda d: pixel_energy_score(d, x, w3)[0].sum())(jax.numpy.asarray(D3))
+    assert np.all(np.isfinite(np.asarray(g))) and np.abs(np.asarray(g)[2]).max() == 0.0
+
+
+def test_a2_resumes_a_with_pixel_energy_scores(cfg, tmp_path):
+    # A2 (2026-12-01): Run A resumed from its best checkpoint, latent energy score + pixel energy scores of its own
+    # dropout draws decoded by the frozen K1 / K2 decoders; weights from the backbone gradient norms; the start
+    # validates as A's best on the latent term; A2 reloads as an A; decoders and K1 untouched (frozen check);
+    # remat gives the same loss and gradients as without.
+    import jax
+    import keras
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    for st in ("k1", "k2", "A"):
+        if not (train.run_dir(cfg, st) / "DONE").exists():
+            train.train(cfg, st, max_steps=2)
+    ra = train.run_dir(cfg, "A")
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["a2"] = "t_a2"
+    raw["deblend"]["a2"] = dict(lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1, pixel_draws=4,
+                                pixel_noise="analytic", remat=True,
+                                train=dict(learning_rate=1e-5, warmup_frac=0.0, final_lr_frac=0.1, epochs=1))
+    cfg2 = MLConfig(raw=raw, path=cfg.path)
+    rd = train.train(cfg2, "a2", max_steps=3)
+    assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+    c = json.loads((rd / "aux_calibration.json").read_text())
+    assert c["lambdas"]["vis"] > 0 and c["lambdas"]["rubin"] > 0 and c["median_norms"]["g_es"] > 0
+    recs = json.loads((rd / "grad_terms.json").read_text())["records"]
+    assert "cos_es_vis" in recs[0] and "ratio_rubin" in recs[0]
+    hist = (rd / "history.csv").read_text().splitlines()[0].split(",")
+    assert {"es_vis_d2", "es_vis_d1", "es_rubin_d1", "val_es_d2", "val_es_vis_d2", "chi2_vis_d1"} <= set(hist)
+    start = json.loads((rd / "start_val.json").read_text())
+    assert start["es_d2"] == pytest.approx(json.loads((ra / "best.json").read_text())["value"], rel=1e-4)
+    run = json.loads((rd / "run.json").read_text())
+    stu = train.load_student(cfg2, "A", rd, int(cfg["deblend"]["latent_dim"]), run["settings"])
+    assert stu.stats is not None
+    # remat changes neither the loss nor its gradient
+    s = train.settings(cfg2, "a2")
+    deps = {k: train.dep_dir(cfg2, k, None) for k in train.DEPENDS["a2"]}
+    model, (tr, va), _, _ = train.build(cfg2, "a2", s, 0, deps)
+    x, _ = va[0]
+    xj = {k: jax.numpy.asarray(v) for k, v in x.items()}
+    tv = [v.value for v in model.trainable_variables]
+    ntv = [v.value for v in model.non_trainable_variables]
+
+    def loss(p, remat):
+        model.remat = remat
+        mapping = list(zip(model.trainable_variables, p)) + list(zip(model.non_trainable_variables, ntv))
+        with keras.StatelessScope(state_mapping=mapping):
+            out = model(xj, training=False)
+            return model.loss_terms(xj, out)["total_loss"]
+    l0, g0 = jax.value_and_grad(lambda p: loss(p, False))(tv)
+    l1, g1 = jax.value_and_grad(lambda p: loss(p, True))(tv)
+    assert float(l0) == pytest.approx(float(l1), rel=1e-5)
+    assert all(np.allclose(np.asarray(a), np.asarray(b), rtol=1e-3, atol=1e-6) for a, b in zip(g0, g1))
+    # evaluation as an A (runs.A -> the A2 run) on A's rows, then b2_compare --student A
+    import importlib.util
+    import sys
+    from pathlib import Path
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("plot_k1_ellipticity", "flat8_limits", "ab_common", "ab_predict", "central_shapes", "audit_frugal",
+                     "b2_compare"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        cfg_a = MLConfig(raw=json.loads(json.dumps(raw)), path=cfg.path)
+        cfg_a.raw["deblend"]["runs"]["A"] = "t_a2"
+        mods["ab_predict"].run(cfg, n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=4, k_cal=3, chunk=4,
+                               students=("A",), out=tmp_path / "a")
+        mods["ab_predict"].run(cfg_a, n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=4, k_cal=3, chunk=4,
+                               students=("A",), out=tmp_path / "a2", rows_from=tmp_path / "a")
+        r = mods["b2_compare"].run(cfg, b=tmp_path / "a", b2=tmp_path / "a2", out=tmp_path / "cmp", n_boot=5,
+                                   d2_split="val", d1_split="val", student="A")
+        assert r["student"] == "A" and "shapes" in r["d2_val"] and "photometry" in r["d1_val"]
     finally:
         for name in mods:
             sys.modules.pop(name, None)

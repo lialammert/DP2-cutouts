@@ -355,7 +355,8 @@ deblend:
   # Rubin VAE reference (2026-11-29, definitive, Anna): dbl2_rubin_vae_flat8_mlphead, no further training; the ivar
   # input, the extra encoder updates and the amplitude / morphology factorisation are dropped (their runs kept).
   runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
-         c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12, b2: dbl3_b2, b3: dbl3_b3}
+         c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12, b2: dbl3_b2, b3: dbl3_b3,
+         a2: dbl3_a2}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
     max_queued: 32                 # jobs of the user in the GPU QoS before the campaign waits (the dev QoS refused
@@ -498,6 +499,19 @@ deblend:
        min_ridge_r2: 0.2, shape_mlp_batches: 60, shape_mlp_draws: 8, shape_mlp_epochs: 600,
        train: {learning_rate: 3.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1, epochs: 5, early_stopping_patience: 5,
                global_clipnorm: 15.0}}
+  # A2 (2026-12-01, by hand: dp2-ml <cfg> deblend-train a2): Run A resumed from its best checkpoint (flat8 CNN, Dense
+  # 128, PSF, MC dropout 0.1, Dense 32; all trainable; A's architecture, draws, standardisation, replay 50 / 50, D4 and
+  # fixed validation masks read from dbl3_runA's run.json), its own 8 dropout draws de-standardised and decoded by the
+  # frozen K1 VIS and K2 Rubin decoders: L = ES_latent (A's) + lambda_e (ES_VIS D2 + D1) + lambda_r ES_Rubin D1, the
+  # pixel energy scores whitened by the observation weights on the valid pixels, the decoded signal convolved with the
+  # known noise (analytic expectation, likelihood.pixel_energy_score); lambda_e, lambda_r for 0.5 x the latent ES
+  # gradient norm on the backbone each (as B2), then fixed. Fresh Adam, lr 3e-5 (cosine to 10 %, no warm-up), 5
+  # epochs; clipnorm 2 x A's 10.59; checkpoint on val_total_loss (the fixed-weight objective; val_es_d2 kept in the
+  # history). remat (off): recomputing the decoder activations did not lower the peak memory (XLA estimate 12 GiB).
+  a2: {lambda_target_ratio: 0.5, calib_batches: 8, grad_monitor_every: 200, grad_monitor_batches: 1, pixel_draws: 8,
+       pixel_noise: analytic, remat: false,
+       train: {learning_rate: 3.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1, epochs: 5, early_stopping_patience: 5,
+               global_clipnorm: 21.2}}
   # C1 dbl3: Rubin flat8 and Euclid flat15 branches, each -> Dense 128 + PReLU (PSF after the Rubin one: 146 + 128),
   # the same fusion (Dense 256 + SiLU x 2), diagonal head and decoders (one latent draw for both); from scratch on
   # D1; NLL_Rubin + NLL_VIS + beta KL, unweighted. C2 and C3 take the architecture of the run they start from
