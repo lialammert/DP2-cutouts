@@ -67,7 +67,7 @@ def main():
     out = model(x, training=False)
     best = json.loads((rd / "best.json").read_text()) if (rd / "best.json").exists() else {}
     plt = ac.style(False)
-    cols_t = ["scene E", "E_c^ + E_r^", "(E - model) / sigma", "central target", "E_c^", "residual target", "E_r^"]
+    cols_t = ["encoder input", "E_c^ + E_r^", "(E - model) / sigma", "central target", "E_c^", "residual target", "E_r^"]
     ex = [("d2", i) for i in range(len(pick))] + [("d1", i) for i in range(a.n_d1)]
     fig, axs = plt.subplots(len(ex), 7, figsize=(11.5, 1.7 * len(ex)), squeeze=False)
     for r_, (h, i) in enumerate(ex):
@@ -78,7 +78,8 @@ def main():
         top = max(float(np.percentile(E, 99.9)), 5 * sig)
         stv = lambda img: ac.asinh_stretch(img, top, max(top / 30, sig))  # noqa: E731
         res = np.where(W > 0, (E - ec - er) * np.sqrt(np.maximum(W, 0)), 0)
-        imgs = [(stv(E), "gray_r", None), (stv(ec + er), "gray_r", None), (res, "RdBu_r", (-5, 5)),
+        # the encoders' input (foreign sources replaced by sky; GPU normalisation on Jean Zay: channel 0 = flux)
+        imgs = [(stv(x[f"{h}_e_in"][i, ..., 0]), "gray_r", None), (stv(ec + er), "gray_r", None), (res, "RdBu_r", (-5, 5)),
                 (stv(np.where(x[f"{h}_e_c_w"][i, ..., 0] > 0, x[f"{h}_e_c"][i, ..., 0], np.nan)), "gray_r", None),
                 (stv(ec), "gray_r", None),
                 (stv(np.where(x[f"{h}_e_r_w"][i, ..., 0] > 0, x[f"{h}_e_r"][i, ..., 0], np.nan)), "gray_r", None),

@@ -3146,3 +3146,33 @@ def test_hrvae_outlier_sources_runs(cfg, tmp_path):
     finally:
         for name in mods:
             sys.modules.pop(name, None)
+
+
+def test_hrvae_residual_check_runs(cfg, tmp_path):
+    # HR-VAE (2026-12-01): residual-branch diagnostics from a run's best checkpoint (toy run of 2 updates)
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    _partner_table(cfg)
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["hr1a"] = "t_hr1a_rc"
+    raw["deblend"]["hr1a"] = dict(d_r=4, embed_proj=16, train=dict(batch_size=4))
+    c2 = MLConfig(raw=raw, path=cfg.path)
+    train.train(c2, "hr1a", max_steps=2)
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("ab_common", "hrvae_residual_check"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        r = mods["hrvae_residual_check"].run(c2, n=4)
+        assert {"d2", "d1"} <= set(r) and "residual_nll_zero_model" in r["d2"] and len(r["d2"]["kl_r_per_dim"]) == 4
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
