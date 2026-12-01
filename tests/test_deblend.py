@@ -3054,6 +3054,16 @@ def test_hrvae_stage1a_targets_gradients_overfit(cfg, tmp_path):
     c2 = MLConfig(raw=raw, path=cfg.path)
     rd = train.train(c2, "hr1a", max_steps=3)
     assert (rd / "DONE").exists()
+    # Jean Zay normalises the inputs on the GPU (deblend.data.normalise_on: gpu): the residual encoder's extra
+    # channel must enter after that normalisation (2026-12-01: the first launch stopped on 3 input channels)
+    raw_g = json.loads(json.dumps(raw))
+    raw_g["deblend"]["data"] = dict(normalise_on="gpu")
+    raw_g["deblend"]["runs"]["hr1a"] = "t_hr1a_gpu"
+    try:
+        assert (train.train(MLConfig(raw=raw_g, path=cfg.path), "hr1a", max_steps=2) / "DONE").exists()
+    finally:
+        from dp2_cutouts.deblend import layers as _layers
+        _layers.INPUT_NORM.clear()
     s = train.settings(c2, "hr1a")
     s["_run_dir"] = str(tmp_path)
     model, (tr, va), _, _ = train.build(c2, "hr1a", s, 0, {})

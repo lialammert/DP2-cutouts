@@ -1285,8 +1285,10 @@ class ResidualEncoder(keras.Model):
         self.head = layers.Dense(2 * int(d_r))
         self.d_r = int(d_r)
 
-    def call(self, x_in, z_c, training=False):
-        p = self.head(self.h(ops.concatenate([self.embed(x_in, training=training), z_c], axis=-1)))
+    def call(self, x_in, z_c, aux=None, training=False):
+        # x_in: the scene as the encoders read it (raw or CPU-normalised: FlatEmbedder normalises it in both modes);
+        # aux: asinh(2.5 Delta E / scale), appended after that normalisation (FlatEmbedder's aux channels)
+        p = self.head(self.h(ops.concatenate([self.embed(x_in, training=training, aux=aux), z_c], axis=-1)))
         return p[:, :self.d_r], p[:, self.d_r:]
 
 
@@ -1337,8 +1339,7 @@ class HRVAE1AModel(Tracked):
             z_c = draw_diag(mu_c, lv_c, x.get(p + "eps_c"), self.seed_gen, training)
             ec = self.dec_c(z_c) * self.scale
             de = x[p + "e_scene"] - ec
-            r_in = ops.concatenate([e_in, ops.arcsinh(2.5 * de / self.scale)], axis=-1)
-            mu_r, lv_r = self.enc_r(r_in, z_c, training=training)
+            mu_r, lv_r = self.enc_r(e_in, z_c, aux=ops.arcsinh(2.5 * de / self.scale), training=training)
             z_r = draw_diag(mu_r, lv_r, x.get(p + "eps_r"), self.seed_gen, training)
             er = self.dec_r(z_r) * self.scale
             out.update({f"{k}_{name}": v for k, v in dict(mu_c=mu_c, lv_c=lv_c, mu_r=mu_r, lv_r=lv_r, ec=ec,
