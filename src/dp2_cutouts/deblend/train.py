@@ -1143,6 +1143,57 @@ def dvreal_start_check(cfg, model, src, s, va):
     return dict(max_rel_diff=res, ok=ok)
 
 
+class HRPilotMonitor(keras.callbacks.Callback):
+    # HR-1A (2026-12-01): during the first `steps` updates, every `every` updates, the gradient norm of every loss
+    # term (scene, central, residual, KL_c, KL_r) with respect to every module, for the D2 and the D1 halves of a fixed
+    # training batch apart (models.hr_grad_audit), and the batch's diagnostics (log-variances before bounding, latent
+    # norms, reconstruction maxima, pre-softplus saturation, zero-model chi2 of the scenes); <run>/pilot_audit.json.
+    def __init__(self, model, ds, run_dir, every=25, steps=200):
+        super().__init__()
+        self.m, self.ds, self.rd, self.every, self.steps = model, ds, Path(run_dir), int(every), int(steps)
+        self.rec, self.k = [], 0
+
+    def on_train_batch_end(self, batch, logs=None):
+        self.k += 1
+        if self.k > self.steps or (self.k != 1 and self.k % self.every):
+            return
+        from .models import hr_grad_audit
+        if hasattr(self.m, "jax_state_sync"):
+            self.m.jax_state_sync()             # JAX fit keeps the variables in its own state between updates
+        x, _ = self.ds[0]
+        x = {k: v[:16] for k, v in x.items()}
+        r = dict(step=self.k)
+        for h in ("d2", "d1"):
+            xh = {k: v for k, v in x.items() if k.startswith(h + "_")}
+            r[h] = hr_grad_audit(self.m, xh)
+        r["logs"] = {k: float(v) for k, v in (logs or {}).items()}
+        self.rec.append(r)
+        write_json(self.rd / "pilot_audit.json", self.rec)
+        print(f"audit {self.k}: " + " | ".join(
+            f"{h} " + ", ".join(f"{t} " + "/".join(f"{v:.2g}" for v in g.values()) for t, g in r[h].items())
+            for h in ("d2", "d1")) + " (enc_c/enc_r/dec_c/dec_r)", flush=True)
+
+
+class DivergenceGuard(keras.callbacks.Callback):
+    # Stops the training at the first non-finite batch loss, or when a batch loss exceeds `factor` times the median of
+    # the last 50 (after 50 updates); writes <run>/diverged.json (no DONE: the run is not finished).
+    def __init__(self, run_dir, factor=100.0):
+        super().__init__()
+        self.rd, self.factor, self.hist = Path(run_dir), float(factor), []
+
+    def on_train_batch_end(self, batch, logs=None):
+        v = float((logs or {}).get("total_loss", np.nan))
+        med = float(np.median(self.hist[-50:])) if len(self.hist) >= 50 else None
+        bad = not np.isfinite(v) or (med is not None and med > 0 and v > self.factor * med)
+        self.hist.append(v)
+        if bad:
+            write_json(self.rd / "diverged.json", dict(update=len(self.hist), loss=v, median_last_50=med,
+                                                      logs={k: float(x) for k, x in (logs or {}).items()}))
+            print(f"DIVERGENCE at update {len(self.hist)}: loss {v:g} (median of the last 50: {med}); stopping",
+                  flush=True)
+            self.model.stop_training = True
+
+
 class UnphysicalDraws(keras.callbacks.Callback):
     # NoRecon-CFM (2026-12-01): at the end of every epoch, the fraction of non-physical draws (|e| >= 1 for the
     # distortion e = (a^2 - b^2) / (a^2 + b^2) of the adaptive moments) among k draws of the first n validation batches
@@ -1430,6 +1481,9 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
                                                                  outputs=stage != "norecon"))
     if stage == "dvreal" and not (rd / "destandardisation_check.json").exists():
         write_json(rd / "destandardisation_check.json", dvreal_start_check(cfg, model, deps["A"], s, va))
+    if stage == "hr1a":
+        extra.append(HRPilotMonitor(model, tr, rd, int(m.get("audit_every", 25)), int(m.get("audit_steps", 200))))
+        extra.append(DivergenceGuard(rd, float(m.get("divergence_factor", 100.0))))
     if stage == "norecon":
         extra.append(UnphysicalDraws(model.student, va, opt, int(m.get("unphysical_batches", 4)),
                                      int(m.get("unphysical_k", 16)), int(m.get("unphysical_nfe", 20)), seed_v))

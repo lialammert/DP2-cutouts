@@ -1272,7 +1272,9 @@ class PositiveDecoder(keras.Model):
         self.tau = float(tau)
 
     def call(self, z, cond=None):
-        return self.tau * ops.softplus(self.net(z, cond=cond) / self.tau)
+        # (image, raw / tau): the pre-softplus activation in units of tau is returned for the saturation diagnostics
+        r = self.net(z, cond=cond) / self.tau
+        return self.tau * ops.softplus(r), r
 
 
 class ResidualEncoder(keras.Model):
@@ -1290,6 +1292,11 @@ class ResidualEncoder(keras.Model):
         # aux: asinh(2.5 Delta E / scale), appended after that normalisation (FlatEmbedder's aux channels)
         p = self.head(self.h(ops.concatenate([self.embed(x_in, training=training, aux=aux), z_c], axis=-1)))
         return p[:, :self.d_r], p[:, self.d_r:]
+
+
+LV_MIN, LV_MAX = -10.0, 5.0      # log-variance bounds of q_c and q_r (Anna, 2026-12-01)
+DIAG_KEYS = ("lv_c_max", "lv_r_max", "mu_r_max", "z_c_max", "z_r_max", "ec_max_sig", "er_max_sig", "sat_c", "sat_r",
+             "data_chi2", "data_chi2_max")
 
 
 def hr_halves(x):
@@ -1324,7 +1331,7 @@ class HRVAE1AModel(Tracked):
         names = ["total_loss"]
         for h in ("d2", "d1"):
             names += [f"{k}_{h}" for k in ("scene", "central", "residual", "kl_c", "kl_r", "chi2_scene", "floor",
-                                           "res_flux", "active_c")]
+                                           "res_flux", "cen_flux", "active_c") + DIAG_KEYS]
         self.setup_trackers(names + ["beta_eff"])
 
     def grad_groups(self):
@@ -1335,15 +1342,20 @@ class HRVAE1AModel(Tracked):
         out = {}
         for name, p in hr_halves(x):
             e_in = x[p + "e_in"]
-            mu_c, lv_c = self.enc_c(e_in, training=training)
+            mu_c, lv_c0 = self.enc_c(e_in, training=training)
+            lv_c = ops.clip(lv_c0, LV_MIN, LV_MAX)          # bounded log-variances (2026-12-01, after hr_1a's epoch 1)
             z_c = draw_diag(mu_c, lv_c, x.get(p + "eps_c"), self.seed_gen, training)
-            ec = self.dec_c(z_c) * self.scale
+            ec, raw_c = self.dec_c(z_c)
+            ec = ec * self.scale
             de = x[p + "e_scene"] - ec
-            mu_r, lv_r = self.enc_r(e_in, z_c, aux=ops.arcsinh(2.5 * de / self.scale), training=training)
+            mu_r, lv_r0 = self.enc_r(e_in, z_c, aux=ops.arcsinh(2.5 * de / self.scale), training=training)
+            lv_r = ops.clip(lv_r0, LV_MIN, LV_MAX)
             z_r = draw_diag(mu_r, lv_r, x.get(p + "eps_r"), self.seed_gen, training)
-            er = self.dec_r(z_r) * self.scale
+            er, raw_r = self.dec_r(z_r)
+            er = er * self.scale
             out.update({f"{k}_{name}": v for k, v in dict(mu_c=mu_c, lv_c=lv_c, mu_r=mu_r, lv_r=lv_r, ec=ec,
-                                                          er=er).items()})
+                                                          er=er, lv_c0=lv_c0, lv_r0=lv_r0, z_c=z_c, z_r=z_r,
+                                                          raw_c=raw_c, raw_r=raw_r).items()})
         return out
 
     def terms(self, x, out):
@@ -1364,9 +1376,31 @@ class HRVAE1AModel(Tracked):
             ring = _t((np.hypot(xx - (n - 1) / 2, yy - (n - 1) / 2) > 0.45 * n).astype(np.float32))[None, :, :, None]
             sig = ops.sqrt(ops.maximum(w, 0.0)) * ring
             t[f"floor_{name}"] = ops.sum((ec + er) * sig) / ops.maximum(ops.sum(ops.cast(sig > 0, "float32")), 1.0)
-            # residual share of the reconstructed flux (D1: should go to 0) and active central dimensions
-            t[f"res_flux_{name}"] = ops.sum(er) / ops.maximum(ops.sum(ec + er), 1e-12)
+            # reconstructed flux of each component relative to the OBSERVED scene flux (signed sum over the valid
+            # pixels: noise averages out); the first definition, residual / (central + residual), was a ratio of two
+            # floors once both decoders had collapsed (hr_1a epoch 1: "93 %")
+            vmask = ops.cast(w > 0, "float32")
+            f_obs = ops.maximum(ops.sum(x[p + "e_scene"] * vmask), 1e-12)
+            t[f"res_flux_{name}"] = ops.sum(er * vmask) / f_obs
+            t[f"cen_flux_{name}"] = ops.sum(ec * vmask) / f_obs
             t[f"active_c_{name}"] = active_dims(out[f"mu_c_{name}"])
+            # explosion / saturation diagnostics (batch maxima / fractions)
+            if f"lv_c0_{name}" in out:
+                nz = lambda v: ops.sqrt(ops.sum(v * v, axis=-1))  # noqa: E731
+                t[f"lv_c_max_{name}"] = ops.max(out[f"lv_c0_{name}"])
+                t[f"lv_r_max_{name}"] = ops.max(out[f"lv_r0_{name}"])
+                t[f"mu_r_max_{name}"] = ops.max(nz(out[f"mu_r_{name}"]))
+                t[f"z_c_max_{name}"] = ops.max(nz(out[f"z_c_{name}"]))
+                t[f"z_r_max_{name}"] = ops.max(nz(out[f"z_r_{name}"]))
+                t[f"ec_max_sig_{name}"] = ops.max(ec * ops.sqrt(ops.maximum(w, 0.0)))
+                t[f"er_max_sig_{name}"] = ops.max(er * ops.sqrt(ops.maximum(w, 0.0)))
+                t[f"sat_c_{name}"] = ops.mean(ops.cast(out[f"raw_c_{name}"] < -5.0, "float32"))
+                t[f"sat_r_{name}"] = ops.mean(ops.cast(out[f"raw_r_{name}"] < -5.0, "float32"))
+                # the observed scene against a zero model: chi2 per valid pixel, batch mean and max (outliers)
+                e0 = ops.sum(w * x[p + "e_scene"] ** 2, axis=(1, 2, 3)) / ops.maximum(
+                    ops.sum(vmask, axis=(1, 2, 3)), 1.0)
+                t[f"data_chi2_{name}"] = ops.mean(e0)
+                t[f"data_chi2_max_{name}"] = ops.max(e0)
         return t
 
     def loss_terms(self, x, out, training=False):
