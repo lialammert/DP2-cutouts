@@ -3090,6 +3090,41 @@ def test_hrvae_stage1a_targets_gradients_overfit(cfg, tmp_path):
     assert np.isfinite(logs["cancel_d2"]) and logs["neg_c_d2"] >= 0
 
 
+def test_hrvae_corrections(cfg, tmp_path):
+    # HR-VAE (2026-12-02): the corrections after the overfitting tests A / B / C: a short residual-only training from
+    # a fresh residual branch (init_parts central) with the scene NLL detached from the residual branch and the bright
+    # scenes tempered
+    from keras import ops
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.deblend.models import hr_grad_audit
+    from dp2_cutouts.mlconfig import MLConfig
+    _partner_table(cfg)
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["hr1a"] = "t_hr1a_corr0"
+    raw["deblend"]["hr1a"] = dict(d_r=4, embed_proj=16, train=dict(batch_size=4))
+    assert (train.train(MLConfig(raw=raw, path=cfg.path), "hr1a", max_steps=1) / "DONE").exists()
+    raw2 = json.loads(json.dumps(raw))
+    raw2["deblend"]["runs"]["hr1a"] = "t_hr1a_corr"
+    raw2["deblend"]["hr1a"].update(init_from="t_hr1a_corr0", init_parts="central", freeze_central=True,
+                                   replay=False, temper_ref=10.0, residual_scene_grad=False)
+    c2 = MLConfig(raw=raw2, path=cfg.path)
+    rd = train.train(c2, "hr1a", max_steps=2)
+    assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+    st = train.settings(c2, "hr1a")
+    st["_run_dir"] = str(tmp_path)
+    model, (tr, va), _, _ = train.build(c2, "hr1a", st, 0, {})
+    x, _ = tr[0]
+    xb = {k: v[:2] for k, v in x.items()}
+    assert model.temper_ref == 10.0 and not model.scene_grad_r
+    model(xb)
+    g = hr_grad_audit(model, xb)
+    assert g["scene"]["enc_r"] == 0 and g["scene"]["dec_r"] == 0 and g["residual"]["dec_r"] > 0
+    t = model.loss_terms(xb, model(xb), training=False)
+    assert np.isfinite(float(ops.convert_to_numpy(t["total_loss"])))
+    assert float(t["scene_t_d2"]) <= float(t["scene_d2"]) + 1e-3
+
+
 def test_hrvae_outliers_runs(cfg, tmp_path):
     # HR-VAE (2026-12-01): zero-model chi2 of the D2 / D1 scenes, the share of the extreme scenes, units, figures
     import importlib.util

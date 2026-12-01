@@ -57,7 +57,7 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      AuxHead, ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel,
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
-                     RunDVRealModel, HRVAE1AModel)
+                     RunDVRealModel, HRVAE1AModel, hr1a_options)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
@@ -876,7 +876,8 @@ def build(cfg, stage, s, seed, deps):
                              float(m.get("lambda_r", 1.0)), float(m.get("beta", 1.0)),
                              float(m.get("lambda_replay", 1.0)), seed, int(m.get("embed_proj", 128)),
                              tau=float(m["tau"]), positive=bool(m.get("positive_output", False)),
-                             beta_r=float(m.get("beta_r", 1.0)), name="hr1a")
+                             beta_r=float(m.get("beta_r", 1.0)), **hr1a_options(m), name="hr1a")
+        print("HR-VAE 1A options: " + ", ".join(f"{k} {v}" for k, v in hr1a_options(m).items()), flush=True)
         subs = dict(enc_c=model.enc_c, enc_r=model.enc_r, dec_c=model.dec_c, dec_r=model.dec_r)
         if m.get("init_from"):
             # diagnostic (2026-12-01): every part from another run's best checkpoint; freeze_central keeps the central
@@ -884,8 +885,10 @@ def build(cfg, stage, s, seed, deps):
             src_ = data.deblend_dir(cfg) / "runs" / str(m["init_from"])
             xb, _ = loaders[1][0]
             model({k: v[:2] for k, v in xb.items()})
-            for name, sub in subs.items():
-                sub.load_weights(str(src_ / f"{name}_best.weights.h5"))
+            # init_parts: the parts loaded (default all four; "central": enc_c and dec_c, a fresh residual branch)
+            parts = m.get("init_parts") or list(subs)
+            for name in (["enc_c", "dec_c"] if parts == "central" else parts):
+                subs[name].load_weights(str(src_ / f"{name}_best.weights.h5"))
             s["init_from_run"] = str(src_)
             if m.get("freeze_central"):
                 model.enc_c.trainable = False

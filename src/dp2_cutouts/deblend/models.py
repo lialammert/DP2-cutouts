@@ -1304,6 +1304,12 @@ DIAG_KEYS = ("lv_c_max", "lv_r_max", "mu_r_max", "z_c_max", "z_r_max", "ec_max_s
              "cancel", "data_chi2", "data_chi2_max")
 
 
+def hr1a_options(m):
+    # HRVAE1AModel keyword arguments of the corrections from the settings' model block
+    return dict(temper_ref=None if m.get("temper_ref") is None else float(m["temper_ref"]),
+                scene_grad_r=bool(m.get("residual_scene_grad", True)))
+
+
 def hr_halves(x):
     return [(n, p) for n, p in (("d2", "d2_"), ("d1", "d1_")) if p + "e_in" in x] or [("d2", "")]
 
@@ -1322,9 +1328,18 @@ class HRVAE1AModel(Tracked):
     # D1 the central target is the scene itself: the central reconstruction is counted twice there, the residual
     # term pulls E_r^ to 0 with the same weights).
     def __init__(self, n_e, scale_e, d=32, d_r=32, lambda_c=1.0, lambda_r=1.0, beta=1.0, lambda_replay=1.0, seed=0,
-                 proj=128, tau=1.0, positive=False, beta_r=1.0, **kw):
+                 proj=128, tau=1.0, positive=False, beta_r=1.0, temper_ref=None, scene_grad_r=True, **kw):
         super().__init__(**kw)
         self.beta_r = float(beta_r)          # factor of the residual KL (diagnostic beta_r = 0, 2026-12-01)
+        # corrections after the overfitting tests A / B / C (2026-12-02, job 1096897: the three succeed on 32 fixed
+        # blends, stochastic or not, recentred or not; E_r^ also reproduces the central's errors and the sky, its peak
+        # at the central, 15-22 % parasitic flux; hr1a keys temper_ref, residual_scene_grad):
+        #   temper_ref: each galaxy's three NLL divided by max(1, chi2_0 / temper_ref), chi2_0 = its scene's chi2 per
+        #       valid pixel against a zero model (data only): the bright scenes no longer hold the loss;
+        #   scene_grad_r false: the scene NLL sees stop_gradient(E_r^): the residual branch learns from its own target
+        #       only and no longer absorbs the central's errors.
+        self.scene_grad_r = bool(scene_grad_r)
+        self.temper_ref = None if temper_ref is None else float(temper_ref)
         self.enc_c = ImageEncoder(d, arch="flat8", side="euclid", proj=int(proj), name="enc_c")
         self.enc_r = ResidualEncoder(d_r, proj, name="enc_r")
         self.dec_c = PositiveDecoder(n_e, 1, tau, positive, name="dec_c")
@@ -1370,9 +1385,19 @@ class HRVAE1AModel(Tracked):
         for name, p in hr_halves(x):
             ec, er = out[f"ec_{name}"], out[f"er_{name}"]
             w = x[p + "e_scene_w"]
-            t[f"scene_{name}"] = ops.mean(gaussian_nll(x[p + "e_scene"], ec + er, w))
-            t[f"central_{name}"] = ops.mean(gaussian_nll(x[p + "e_c"], ec, x[p + "e_c_w"]))
-            t[f"residual_{name}"] = ops.mean(gaussian_nll(x[p + "e_r"], er, x[p + "e_r_w"]))
+            er_s = er if self.scene_grad_r else ops.stop_gradient(er)
+            nll = dict(scene=gaussian_nll(x[p + "e_scene"], ec + er_s, w),
+                       central=gaussian_nll(x[p + "e_c"], ec, x[p + "e_c_w"]),
+                       residual=gaussian_nll(x[p + "e_r"], er, x[p + "e_r_w"]))
+            for k, v in nll.items():
+                t[f"{k}_{name}"] = ops.mean(v)
+            if self.temper_ref is not None:
+                # tempered versions (the loss; the untempered terms stay the tracked metrics)
+                c0 = ops.sum(w * x[p + "e_scene"] ** 2, axis=(1, 2, 3)) / ops.maximum(
+                    ops.sum(ops.cast(w > 0, "float32"), axis=(1, 2, 3)), 1.0)
+                f = ops.stop_gradient(1.0 / ops.maximum(1.0, c0 / self.temper_ref))
+                for k, v in nll.items():
+                    t[f"{k}_t_{name}"] = ops.mean(f * v)
             t[f"kl_c_{name}"] = ops.mean(kl_diag_std(out[f"mu_c_{name}"], out[f"lv_c_{name}"]))
             t[f"kl_r_{name}"] = ops.mean(kl_diag_std(out[f"mu_r_{name}"], out[f"lv_r_{name}"]))
             t[f"chi2_scene_{name}"] = ops.mean(chi2_per_pixel(x[p + "e_scene"], ec + er, w))
@@ -1420,8 +1445,9 @@ class HRVAE1AModel(Tracked):
         total = 0.0
         for name, _ in hr_halves(x):
             wh = 1.0 if name == "d2" else self.lambda_replay
-            total = total + wh * (t[f"scene_{name}"] + self.lam["c"] * t[f"central_{name}"]
-                                  + self.lam["r"] * t[f"residual_{name}"]
+            q = "_t" if self.temper_ref is not None else ""
+            total = total + wh * (t[f"scene{q}_{name}"] + self.lam["c"] * t[f"central{q}_{name}"]
+                                  + self.lam["r"] * t[f"residual{q}_{name}"]
                                   + beta * (t[f"kl_c_{name}"] + self.beta_r * t[f"kl_r_{name}"]))
         t["total_loss"] = total
         t["beta_eff"] = ops.convert_to_tensor(beta, "float32")
