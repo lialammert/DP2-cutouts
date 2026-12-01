@@ -293,14 +293,16 @@ def branch_grad_norms(model, x):
 
 
 def term_grad_stats(model, x):
-    # B2 (models.RunB2Model): the unweighted gradients of its three objectives (cfm, vis, rubin: model.terms) with
-    # respect to the shared Rubin backbone (the student's context embedder): norms and pairwise cosines. JAX.
+    # B2 / B3 (models.RunB2Model, RunB3Model): the unweighted gradients of the CFM objective and of the auxiliary ones
+    # (model.aux_terms; model.terms) with respect to the shared Rubin backbone (the student's context embedder):
+    # norms and pairwise cosines. JAX.
     import jax
     tv = [v.value for v in model.trainable_variables]
     ntv = [v.value for v in model.non_trainable_variables]
     shared = {id(v) for v in model.student.context.trainable_variables}
     sel = [k for k, v in enumerate(model.trainable_variables) if id(v) in shared]
-    names = ("cfm", "vis", "rubin")
+    names = ("cfm",) + tuple(model.aux_terms)
+    pairs = [(a, b) for i, a in enumerate(names) for b in names[i + 1:]]
     if not hasattr(model, "_term_grad_fn"):
         def fn(tv_, ntv_, x_):
             def term(p, which):
@@ -312,8 +314,7 @@ def term_grad_stats(model, x):
                     return model.terms(x_, out)[1][which]
             gs = {k: jax.grad(lambda p, k=k: term(p, k))(tv_) for k in names}
             n = {k: sum(jax.numpy.sum(gs[k][i] ** 2) for i in sel) for k in names}
-            dots = {f"{a}_{b}": sum(jax.numpy.sum(gs[a][i] * gs[b][i]) for i in sel)
-                    for a, b in (("cfm", "vis"), ("cfm", "rubin"), ("vis", "rubin"))}
+            dots = {f"{a}_{b}": sum(jax.numpy.sum(gs[a][i] * gs[b][i]) for i in sel) for a, b in pairs}
             return n, dots
         model._term_grad_fn = jax.jit(fn)
     n, dots = model._term_grad_fn(tv, ntv, {k: jax.numpy.asarray(v) for k, v in x.items()})
@@ -325,10 +326,10 @@ def term_grad_stats(model, x):
     return out
 
 
-class B2GradMonitor(keras.callbacks.Callback):
-    # Every `every` training updates, the backbone gradient norms of B2's three objectives (unweighted, and their
-    # weighted ratios to the CFM one) and the cosines between them, on `batches` training batches; appended to
-    # <run>/grad_terms.json and printed.
+class AuxGradMonitor(keras.callbacks.Callback):
+    # Every `every` training updates, the backbone gradient norms of B2's / B3's objectives (unweighted, and the
+    # weighted ratios of the auxiliary ones to the CFM one) and the cosines between them, on `batches` training
+    # batches; appended to <run>/grad_terms.json and printed.
     def __init__(self, ds, run_dir, every=200, batches=1):
         super().__init__()
         self.ds, self.path, self.every, self.batches = ds, Path(run_dir) / "grad_terms.json", int(every), int(batches)
@@ -349,14 +350,14 @@ class B2GradMonitor(keras.callbacks.Callback):
             i = (self.step * 7919 + j * 104729) % len(self.ds)
             x, _ = self.ds[i]
             r = term_grad_stats(m, x)
-            r.update(step=self.step, batch=int(i), ratio_vis=m.lambda_e * r["g_vis"] / max(r["g_cfm"], 1e-30),
-                     ratio_rubin=m.lambda_r * r["g_rubin"] / max(r["g_cfm"], 1e-30))
+            lam = m.lambdas
+            r.update(step=self.step, batch=int(i),
+                     **{f"ratio_{k}": lam[k] * r[f"g_{k}"] / max(r["g_cfm"], 1e-30) for k in m.aux_terms})
             self.records.append(r)
-            print(f"B2 gradients, update {self.step}: |g_cfm| {r['g_cfm']:.4g}, lambda_e |g_vis| / |g_cfm| "
-                  f"{r['ratio_vis']:.3f}, lambda_r |g_rubin| / |g_cfm| {r['ratio_rubin']:.3f}; cosines cfm-vis "
-                  f"{r['cos_cfm_vis']:+.3f}, cfm-rubin {r['cos_cfm_rubin']:+.3f}, vis-rubin {r['cos_vis_rubin']:+.3f}",
-                  flush=True)
-        self.path.write_text(json.dumps(dict(lambda_e=m.lambda_e, lambda_r=m.lambda_r, records=self.records), indent=1))
+            print(f"aux gradients, update {self.step}: |g_cfm| {r['g_cfm']:.4g}; "
+                  + ", ".join(f"lambda |g_{k}| / |g_cfm| {r[f'ratio_{k}']:.3f}" for k in m.aux_terms) + "; cosines "
+                  + ", ".join(f"{k[4:]} {v:+.3f}" for k, v in r.items() if k.startswith("cos_")), flush=True)
+        self.path.write_text(json.dumps(dict(lambdas=m.lambdas, records=self.records), indent=1))
 
 
 class LambdaD1Protocol(keras.callbacks.Callback):

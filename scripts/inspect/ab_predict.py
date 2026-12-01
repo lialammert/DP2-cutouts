@@ -82,7 +82,7 @@ def partner_table(meta, m):
 
 
 def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=32, k_cal=16, chunk=16, seed=0,
-        out=None, count=False, allow_unfinished=(), students=("A", "B")):
+        out=None, count=False, allow_unfinished=(), students=("A", "B"), rows_from=None):
     import pandas as pd
 
     from dp2_cutouts.deblend import data
@@ -93,11 +93,16 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
         rows, info, ds = d2_candidates(cfg, sp)
         note(f"D2 {sp}: {info}")
         plan[("d2", sp)] = (np.sort(rng.choice(rows, size=min(int(n_d2), len(rows)), replace=False)), ds)
+        if rows_from and ac.cache_path(rows_from, "d2", sp).exists():
+            # the exact galaxies of an existing cache (2026-12-01: B2 / B3 on B's galaxies)
+            plan[("d2", sp)] = (np.load(ac.cache_path(rows_from, "d2", sp))["rows"], ds)
     if n_d1:
         ds1 = data.D1Batches(cfg, d1_split, 1, False, meta_columns=columns(cfg, "d1"))
         r1 = np.asarray(ds1.rows_all, int)
         note(f"D1 {d1_split}: {len(r1)} isolated galaxies")
         plan[("d1", d1_split)] = (np.sort(rng.choice(r1, size=min(int(n_d1), len(r1)), replace=False)), ds1)
+        if rows_from and ac.cache_path(rows_from, "d1", d1_split).exists():
+            plan[("d1", d1_split)] = (np.load(ac.cache_path(rows_from, "d1", d1_split))["rows"], ds1)
     if count:
         return {f"{a}_{b}": int(len(v[0])) for (a, b), v in plan.items()}
     from keras import ops
@@ -240,9 +245,10 @@ def main():
     ap.add_argument("--allow-unfinished", nargs="*", default=[])
     ap.add_argument("--students", nargs="+", default=["A", "B"], help="students to sample (2026-11-30: B alone for B2)")
     ap.add_argument("--set", action="append", default=[], help="config override key=value (e.g. deblend.runs.B=dbl3_b2)")
+    ap.add_argument("--rows-from", help="cache directory whose galaxies are reused exactly (same splits)")
     a = ap.parse_args()
     r = run(MLConfig.load(a.config, a.set), a.n_d2, a.n_d1, tuple(a.d2_splits), a.d1_split, a.k, a.k_cal, a.chunk, 0, a.out,
-            a.count, a.allow_unfinished, tuple(a.students))
+            a.count, a.allow_unfinished, tuple(a.students), a.rows_from)
     print(r)
 
 

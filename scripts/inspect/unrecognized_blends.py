@@ -43,6 +43,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ab_common as ac  # noqa: E402
 
 METHODS = ("obs", "teacher", "A", "B")
+
+
+def set_methods(c):
+    # the students present in the cache (2026-12-01: B2 / B3 caches hold B alone)
+    global METHODS
+    METHODS = tuple(m for m in ("obs", "teacher", "A", "B") if m in ("obs", "teacher") or f"rubin_{m}_mean" in c)
+    return METHODS
 SEP_EDGES = (0, 1.0, 1.5, 2.0, 3.0, 1e9)
 FR_EDGES = (0, 0.1, 0.3, 0.6, 1.0, 1e9)
 SNR_EDGES = (0, 10, 20, 50, 1e9)
@@ -119,7 +126,7 @@ def fit_radius(c, dets, thr=5.0, seed=0):
     grid = np.arange(0.1, 2.01, 0.05)
     excess = np.zeros(len(grid))
     near = {}
-    for m in ("teacher", "A", "B"):
+    for m in [m_ for m_ in METHODS if m_ != "obs"]:
         dt, drn = [], []
         for i, d in enumerate(dets[m][thr]):
             if not len(d) or not np.all(np.isfinite(p[i])):
@@ -529,6 +536,7 @@ def run(cfg, fit=False, thresholds=(3.0, 4.0, 5.0, 6.0, 8.0), n_gallery=12, out=
         c = ac.load_cache(d, "d2", val)
         if c is None:
             raise SystemExit(f"no D2 {val} cache: run ab_predict.py")
+        set_methods(c)
         dets, _ = detections(c, (5.0,))
         r = fit_radius(c, dets, 5.0)
         (d / "radius.json").write_text(json.dumps(r, indent=1))
@@ -542,6 +550,7 @@ def run(cfg, fit=False, thresholds=(3.0, 4.0, 5.0, 6.0, 8.0), n_gallery=12, out=
     d1 = ac.load_cache(d, "d1", d1_split)
     if d2 is None:
         raise SystemExit(f"no D2 {test} cache")
+    set_methods(d2)
     res = analyse(cfg, d, tuple(thresholds), radius, d2, d1, n_gallery, plt, figs)
     res.update(n_d2=int(len(d2["rows"])), n_d1=int(len(d1["rows"])) if d1 is not None else 0,
                unfinished=d2["unfinished"].tolist())
@@ -596,8 +605,12 @@ def main():
     ap.add_argument("--n-gallery", type=int, default=12)
     ap.add_argument("--out")
     ap.add_argument("--usetex", action="store_true")
+    ap.add_argument("--val", default="val")
+    ap.add_argument("--test", default="test", help="the D2 split evaluated (2026-12-01: val for the B / B2 / B3 comparison)")
+    ap.add_argument("--d1-split", default="test")
     a = ap.parse_args()
-    run(MLConfig.load(a.config), a.fit_radius, tuple(a.thresholds), a.n_gallery, a.out, a.usetex)
+    run(MLConfig.load(a.config), a.fit_radius, tuple(a.thresholds), a.n_gallery, a.out, a.usetex, a.val, a.test,
+        a.d1_split)
 
 
 if __name__ == "__main__":

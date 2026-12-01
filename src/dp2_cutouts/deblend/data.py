@@ -523,8 +523,9 @@ class D1Batches(Batches):
     # D1 examples: Rubin isolated R and Euclid isolated E. fields: which of "rubin", "euclid" to read.
     # meta_columns: metadata columns to load (None: all), shared between the loaders of one process.
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("rubin", "euclid"),
-                 mask_pool=None, mask_prob=0.0, meta_columns=None, val_noise=None, **kw):
+                 mask_pool=None, mask_prob=0.0, meta_columns=None, val_noise=None, shape_targets=False, **kw):
         self.st = Store(cfg.dataset_dir("d1"), meta_columns, shared=True)
+        self.shapes = shape_targets_of(self.st.meta) if shape_targets else None
         self.keep, self.selection = d1_keep(cfg, self.st.meta)
         rows = np.flatnonzero((self.st.meta["split"] == split).to_numpy() & self.keep) if indices is None else indices
         super().__init__(rows, batch_size, train, seed, key=position_key(cfg, "d1"), **kw)
@@ -594,16 +595,40 @@ class D1Batches(Batches):
             self.tick("prepare", t)
             if self.off is not None:
                 x["e_off"] = offset_features(self.off[rows], ks, fl)
+        if self.shapes is not None:
+            x["e_shape"] = aug_shape(self.shapes[rows], ks, fl)
         if not self.train and self.val_noise:
             x.update(fixed_draws(rows, self.val_noise, salt=1))
         return x, np.zeros((len(rows),), np.float32)
 
 
+# VIS shape targets (2026-12-01, B3): the adaptive-moment distortion of the Euclid target measured when D1 / D2 were
+# built (e1_vis, e2_vis: HSM FindAdaptiveMom on the VIS stamp, the neighbours masked in D2; x column, y row), NaN where
+# the measurement failed (hsm_vis_ok false, non-finite, |e| >= 1); turned with the images by the D4 augmentation.
+SHAPE_COLUMNS = ("e1_vis", "e2_vis", "hsm_vis_ok")
+
+
+def shape_targets_of(meta):
+    e1, e2 = meta["e1_vis"].to_numpy(float), meta["e2_vis"].to_numpy(float)
+    ok = np.isfinite(e1) & np.isfinite(e2) & (np.hypot(e1, e2) < 1)
+    if "hsm_vis_ok" in meta:
+        ok &= meta["hsm_vis_ok"].to_numpy(bool)
+    return np.where(ok[:, None], np.stack([e1, e2], 1), np.nan).astype(np.float32)
+
+
+def aug_shape(e, ks, flips):
+    # (B, 2) distortions under the batch's D4 elements (as ml/data.aug_ellipticity and psf_features)
+    s = np.where(np.asarray(ks) % 2 == 1, -1.0, 1.0).astype(np.float32)
+    f = np.where(np.asarray(flips, bool), -1.0, 1.0).astype(np.float32)
+    return np.stack([e[:, 0] * s, e[:, 1] * s * f], 1).astype(np.float32)
+
+
 class D2Batches(Batches):
     # D2 examples: Rubin blend X (input) and the masked Euclid central E_c (teacher input / likelihood target).
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("blend", "euclid"),
-                 meta_columns=None, val_noise=None, **kw):
+                 meta_columns=None, val_noise=None, shape_targets=False, **kw):
         self.st = Store(cfg.dataset_dir("d2"), meta_columns, shared=True)
+        self.shapes = shape_targets_of(self.st.meta) if shape_targets else None
         self.centering = cfg["deblend"]["d2_centering"]
         keep, self.selection = d2_keep(cfg, self.st.meta)
         rows = d2_rows(self.st.meta, split, self.centering, keep) if indices is None else indices
@@ -652,6 +677,8 @@ class D2Batches(Batches):
                                                                               "euclid_mask"))
                 fill = _apply_aug(self.st.take("euclid_fill", rows), ks, fl, two_d=True)
                 x["e_in"], x["e_flux"], x["e_w"] = self.prep.euclid(f, iv, m, fill, rng)
+        if self.shapes is not None:
+            x["e_shape"] = aug_shape(self.shapes[rows], ks, fl)
         if not self.train and self.val_noise:
             x.update(fixed_draws(rows, self.val_noise, salt=2))
         return x, np.zeros((len(rows),), np.float32)

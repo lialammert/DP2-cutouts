@@ -54,6 +54,8 @@ def cfg(tmp_path_factory):
     # Alignment columns of D1 / D2 (frame offset, 2026-11-30); their own generator, so that the draws above are as
     # before.
     ra = np.random.default_rng(7)
+    rs = np.random.default_rng(11)
+    common.update(e1_vis=rs.normal(0, 0.25, n), e2_vis=rs.normal(0, 0.25, n), hsm_vis_ok=rs.random(n) > 0.1)
     common.update(astrometric_west_arcsec=ra.normal(0, 0.1, n), astrometric_north_arcsec=ra.normal(0, 0.1, n),
                   rubin_subpixel_dx=ra.uniform(-0.5, 0.5, n), rubin_subpixel_dy=ra.uniform(-0.5, 0.5, n),
                   euclid_subpixel_dx=np.full(n, -0.5), euclid_subpixel_dy=np.full(n, -0.5))
@@ -2341,8 +2343,9 @@ def test_b2_resumes_b_with_an_auxiliary_reconstruction_head(cfg, tmp_path):
     rd = train.train(cfg2, "b2", max_steps=3)
     assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
     assert all(p.read_bytes() == b for p, b in before.items())
-    c = json.loads((rd / "b2_calibration.json").read_text())
-    assert c["lambda_e"] > 0 and c["lambda_r"] > 0 and np.isfinite([c["lambda_e"], c["lambda_r"]]).all()
+    c = json.loads((rd / "aux_calibration.json").read_text())
+    lam = c["lambdas"]
+    assert lam["vis"] > 0 and lam["rubin"] > 0 and np.isfinite([lam["vis"], lam["rubin"]]).all()
     assert c["median_norms"]["g_vis"] > 0 and c["median_norms"]["g_rubin"] > 0 and c["median_norms"]["g_cfm"] > 0
     recs = json.loads((rd / "grad_terms.json").read_text())["records"]
     assert len(recs) >= 1 and {"cos_cfm_vis", "cos_cfm_rubin", "ratio_vis"} <= set(recs[0])
@@ -2460,6 +2463,88 @@ def test_bgeo_pullback_metrics_match_finite_differences(cfg, tmp_path):
         lc_mod.SETS = (("d2", "val", "D2 (blends)"),)
         lc = lc_mod.run(cfg, cache=tmp_path / "abB", out=tmp_path / "lc")
         assert len(lc["d2"]["dims"]["slope"]) == d and (tmp_path / "lc" / "figures" / "latent_dz_violins.png").exists()
+        # latent_traversal.py: K1 / K2 decodings of one-dimension moves, statistical associations (D1 + D2 val)
+        mods["ab_predict"].run(cfg, n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=4, k_cal=3, chunk=4,
+                               students=("B",), out=tmp_path / "abB1")
+        spec = importlib.util.spec_from_file_location("latent_traversal", d_ / "latent_traversal.py")
+        mods["latent_traversal"] = importlib.util.module_from_spec(spec)
+        sys.modules["latent_traversal"] = mods["latent_traversal"]
+        spec.loader.exec_module(mods["latent_traversal"])
+        lt = mods["latent_traversal"].run(cfg, cache=tmp_path / "abB1", out=tmp_path / "lt", n_gal=2, snr_min=-1e9,
+                                          focus=(1, 2), controls=(3,), split="val")
+        assert lt["n_galaxies"] == 2 and len(lt["sensitivity"]) == d and {"d1", "d2"} <= set(lt["statistical"])
+        assert (tmp_path / "lt" / "figures" / "latent_traversal_dim1.png").exists()
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
+
+
+def test_b3_resumes_b_with_an_auxiliary_ellipticity_head(cfg, tmp_path):
+    # B3 (2026-12-01): as B2 with a frozen MLP1 (K1 latent + PSF -> VIS shape) reading the auxiliary head; the VIS
+    # shape targets follow the D4 augmentation; one loss weight from the backbone gradients; MLP1 untouched (frozen
+    # check); the start validates as B's best; B3 reloads as a B.
+    from dp2_cutouts.deblend import data, train
+    from dp2_cutouts.mlconfig import MLConfig
+    for st in ("k1", "k2", "B"):                  # k2: the evaluation decodes B3's draws as a B
+        if not (train.run_dir(cfg, st) / "DONE").exists():
+            train.train(cfg, st, max_steps=2)
+    rb = train.run_dir(cfg, "B")
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["b3"] = "t_b3"
+    raw["deblend"]["b3"] = dict(lambda_target_ratio=1.0, calib_batches=2, ridge_batches=2, grad_monitor_every=1,
+                                min_ridge_r2=None, shape_mlp_batches=2, shape_mlp_draws=4, shape_mlp_epochs=20,
+                                train=dict(learning_rate=1e-5, warmup_frac=0.0, final_lr_frac=0.1, epochs=1))
+    cfg3 = MLConfig(raw=raw, path=cfg.path)
+    # the shape targets are D4-transformed with the images
+    s = train.settings(cfg3, "b3")
+    s["model"]["aux"] = "shape"
+    tr, va = train._loaders(cfg3, s, "mixed", 0)
+    ds = tr.a
+    x, _ = ds[0]
+    rows = ds.rows(0)
+    ks, fl = ds.augment(ds.rng(0), len(rows))
+    ref = data.aug_shape(ds.shapes[rows], ks, fl)
+    assert np.allclose(np.nan_to_num(x["e_shape"], nan=9), np.nan_to_num(ref, nan=9))
+    rd = train.train(cfg3, "b3", max_steps=3)
+    assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+    c = json.loads((rd / "aux_calibration.json").read_text())
+    assert c["lambdas"]["shape"] > 0 and c["median_norms"]["g_shape"] > 0
+    recs = json.loads((rd / "grad_terms.json").read_text())["records"]
+    assert "cos_cfm_shape" in recs[0] and "ratio_shape" in recs[0]
+    hist = (rd / "history.csv").read_text().splitlines()[0].split(",")
+    assert {"mse_e_d2", "mse_e_d1", "val_mse_e_d2"} <= set(hist)
+    run = json.loads((rd / "run.json").read_text())
+    assert run["settings"]["shape_head"]["galaxies"] > 0
+    start = json.loads((rd / "start_val.json").read_text())
+    assert start["cfm_d2"] == pytest.approx(json.loads((rb / "best.json").read_text())["value"], rel=1e-4)
+    stu = train.load_student(cfg3, "B", rd, int(cfg["deblend"]["latent_dim"]), run["settings"])
+    assert stu.stats is not None and (rd / "shape_head_best.weights.h5").exists()
+    # evaluation: ab_predict as a B (runs.B -> the B3 run), then aux_eval on its cache
+    import importlib.util
+    import sys
+    from pathlib import Path
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("plot_k1_ellipticity", "flat8_limits", "ab_common", "ab_predict", "central_shapes", "audit_frugal",
+                     "aux_eval"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        cfg_b = MLConfig(raw=json.loads(json.dumps(raw)), path=cfg.path)
+        cfg_b.raw["deblend"]["runs"]["B"] = "t_b3"
+        # (the toy D1 has no test split: val here)
+        mods["ab_predict"].run(cfg, n_d2=6, n_d1=6, d2_splits=("val", "test"), d1_split="val", k=4, k_cal=3, chunk=4,
+                               students=("B",), out=tmp_path / "b")
+        mods["ab_predict"].run(cfg_b, n_d2=6, n_d1=6, d2_splits=("val",), d1_split="val", k=4, k_cal=3, chunk=4,
+                               students=("B",), out=tmp_path / "b3", rows_from=tmp_path / "b")
+        for ds_, sp_ in (("d2", "val"), ("d1", "val")):               # the very galaxies of B's cache
+            assert np.array_equal(np.load(tmp_path / "b" / f"cache_{ds_}_{sp_}.npz")["rows"],
+                                  np.load(tmp_path / "b3" / f"cache_{ds_}_{sp_}.npz")["rows"])
+        ae = mods["aux_eval"].run(cfg3, "b3", tmp_path / "b3", out=tmp_path / "b3")
+        assert "aux MLP1 ellipticity" in ae["d2_val"]["shapes_vs_euclid"] and "aux" in ae["d2_val"]["latent"]
     finally:
         for name in mods:
             sys.modules.pop(name, None)

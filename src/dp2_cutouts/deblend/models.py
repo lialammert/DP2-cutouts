@@ -550,6 +550,17 @@ class RunB2Model(Tracked):
         self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "nll_e_d2", "nll_e_d1", "nll_r_d1", "chi2_e_d2",
                              "chi2_e_d1", "chi2_r_d1"])
 
+    # the auxiliary objectives and their weights (shared interface with RunB3Model: optim.term_grad_stats,
+    # train.aux_init, optim.AuxGradMonitor)
+    aux_terms = ("vis", "rubin")
+
+    @property
+    def lambdas(self):
+        return dict(vis=self.lambda_e, rubin=self.lambda_r)
+
+    def set_lambdas(self, lam):
+        self.lambda_e, self.lambda_r = float(lam["vis"]), float(lam["rubin"])
+
     def grad_groups(self):
         return dict(backbone=self.student.context.trainable_variables,
                     field=self.student.field.trainable_variables, aux=self.aux.trainable_variables)
@@ -586,6 +597,89 @@ class RunB2Model(Tracked):
     def loss_terms(self, x, out, training=False):
         t, g = self.terms(x, out)
         t["total_loss"] = g["cfm"] + self.lambda_e * g["vis"] + self.lambda_r * g["rubin"]
+        return t
+
+
+class ShapeHead(keras.Model):
+    # B3's frozen parameter decoder MLP1: K1 latent (raw units) + PSF features -> (e1, e2); MLP 256 -> 128 -> 2 (SiLU)
+    # on inputs standardised with its own training statistics (xm, xs), outputs in units of (ym, ys): the statistics
+    # are weights of the model, so that the convention travels with it (train.b3_shape_head fits it).
+    def __init__(self, d_in, **kw):
+        super().__init__(**kw)
+        self.net = keras.Sequential([keras.layers.Dense(256, activation="silu"), keras.layers.Dense(128, activation="silu"),
+                                     keras.layers.Dense(2)], name="net")
+        self.xm = self.add_weight(shape=(int(d_in),), initializer="zeros", trainable=False, name="xm")
+        self.xs = self.add_weight(shape=(int(d_in),), initializer="ones", trainable=False, name="xs")
+        self.ym = self.add_weight(shape=(2,), initializer="zeros", trainable=False, name="ym")
+        self.ys = self.add_weight(shape=(2,), initializer="ones", trainable=False, name="ys")
+
+    def call(self, z, cond=None):
+        x = z if cond is None else ops.concatenate([z, cond], -1)
+        return self.net((x - self.xm) / self.xs) * self.ys + self.ym
+
+
+class RunB3Model(Tracked):
+    # B3 (2026-12-01, Anna): as B2, with an auxiliary ellipticity supervision instead of the image reconstructions:
+    # the auxiliary Dense(d) head on the PSF-conditioned embedding predicts a standardised latent, turned into B's
+    # raw latent units and read by the frozen MLP1 (ShapeHead, fitted on K1's posterior draws -> VIS shape) with the
+    # PSF features:
+    #   L = CFM_D2 + lambda_replay CFM_D1 + lambda_s (MSE_e,D2 + MSE_e,D1)
+    # MSE over the valid VIS shape targets only (x["e_shape"], data.shape_targets_of; D4-transformed with the images).
+    # Gradients into the head and the backbone, never through the ODE; no latent MSE.
+    aux_terms = ("shape",)
+
+    def __init__(self, k1_encoder, student, aux, shape_head, stats, lambda_replay=1.0, lambda_s=0.0, seed=0, **kw):
+        super().__init__(**kw)
+        self.teacher = k1_encoder
+        self.teacher.trainable = False
+        self.student, self.aux, self.shape_head = student, aux, shape_head
+        self.shape_head.trainable = False
+        self.z_mean, self.z_std = _t(stats["mean"]), _t(stats["std"])
+        self.lambda_replay, self.lambda_s = float(lambda_replay), float(lambda_s)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "mse_e_d2", "mse_e_d1", "n_valid_e_d2", "n_valid_e_d1"])
+
+    @property
+    def lambdas(self):
+        return dict(shape=self.lambda_s)
+
+    def set_lambdas(self, lam):
+        self.lambda_s = float(lam["shape"])
+
+    def grad_groups(self):
+        return dict(backbone=self.student.context.trainable_variables,
+                    field=self.student.field.trainable_variables, aux=self.aux.trainable_variables)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            mu, lv = self.teacher(x[p + "e_in"], training=False)
+            mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+            c = x.get(p + side + "_psf")
+            h = self.student(x[p + side + "_in"], cond=c, training=training)
+            out[f"h_{name}"] = h
+            _cfm_targets(out, name, x, p, training, self.student.stats, self.seed_gen, mu, lv)
+            z = self.aux(h) * self.z_std + self.z_mean
+            out[f"e_{name}"] = self.shape_head(z, cond=c)
+        return out
+
+    def terms(self, x, out):
+        t = {}
+        for name, p, side in halves(x):
+            t[f"cfm_{name}"] = _cfm_loss(self.student.field, out, name, self.seed_gen)
+            y = x[p + "e_shape"]
+            ok = ops.cast(ops.all(ops.isfinite(y), axis=-1), "float32")
+            d = ops.where(ops.isfinite(y), out[f"e_{name}"] - ops.nan_to_num(y), 0.0)
+            n = ops.maximum(ops.sum(ok), 1.0)
+            t[f"mse_e_{name}"] = ops.sum(ops.sum(d * d, axis=-1) * ok) / n
+            t[f"n_valid_e_{name}"] = ops.sum(ok)
+        g = dict(cfm=t["cfm_d2"] + self.lambda_replay * t.get("cfm_d1", 0.0),
+                 shape=t["mse_e_d2"] + t.get("mse_e_d1", 0.0))
+        return t, g
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out)
+        t["total_loss"] = g["cfm"] + self.lambda_s * g["shape"]
         return t
 
 

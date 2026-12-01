@@ -32,9 +32,10 @@ from pathlib import Path
 
 STAGES = ("rubin_vae", "k1", "k2", "A", "B", "c1", "c2", "c3")
 DEPENDS = dict(rubin_vae=(), k1=(), k2=("k1",), A=("k1",), B=("k1",), c1=(), c2=("c1",), c3=("c1", "c2"),
-               k12=("k1", "k2"), b2=("k1", "k2", "B"))
+               k12=("k1", "k2"), b2=("k1", "k2", "B"), b3=("k1", "B"))
 # Stages trained by hand only, outside the campaign (2026-11-30): k12, the joint fine-tuning of K1's encoder and K2.
-EXTRA_STAGES = ("k12", "b2")         # b2 (2026-11-30): Run B resumed with an auxiliary reconstruction head
+EXTRA_STAGES = ("k12", "b2", "b3")   # b2 / b3 (2026-11-30 / 12-01): Run B resumed with an auxiliary reconstruction
+                                     # head / an auxiliary ellipticity head
 STUDENTS = ("A", "B", "c2", "c3")
 # Evaluations and the trainings they need; None: every training of the campaign. The check_* evaluations always
 # read the val split (they decide whether the next stages may train).

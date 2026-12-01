@@ -55,14 +55,14 @@ from .campaign import DEPENDS, EXTRA_STAGES, STAGES, run_dir, run_name  # noqa: 
 from .layers import ConvDecoder
 from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, FactorizedRubinVAE, ImageEncoder,
                      AuxHead, ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel,
-                     RunB2Model,
+                     RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves)
-from .optim import (B2GradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
+from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     term_grad_stats)
 from .tracking import WandbLogger, images_enabled
 
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
-MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2")
+MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -507,7 +507,7 @@ def val_noise(stage, s):
     if stage == "A":
         sp = dict(eps_t=("normal", (d,)), a_masks=("uniform", (int(m.get("val_draws", 32)), int(m.get("embed", 128)))))
         return dict(d2=sp, d1=sp)
-    if stage in ("B", "c3", "b2"):
+    if stage in ("B", "c3", "b2", "b3"):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_eps=("normal", (M, d)), cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, d)))
         return dict(d2=sp, d1=sp)
@@ -531,8 +531,9 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     # every epoch of dbl2_rubin_vae_flat8 left the GPU at ~20 % for ~2.5 min while 20 000 val galaxies were read from
     # Lustre). Same batches in the same order (no `block`: validation rows keep their order), so the same results.
     vkw = {k: v for k, v in kw.items() if k != "block"}
+    shp = s["model"].get("aux") == "shape"
     if which == "d1":
-        cols = data.train_columns(cfg, "d1")
+        cols = tuple(data.train_columns(cfg, "d1")) + (data.SHAPE_COLUMNS if shp else ())
         vmin = tr.get("val_min_snr")
         if vmin is not None:
             cols = tuple(cols) + ("snr_i",)
@@ -559,11 +560,11 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         pool = s.get("mask_pool")
         prob = float(s["model"].get("mask_augment_prob", 0.0))
         return (data.D1Batches(cfg, "train", bs, True, seed, fields=fields, mask_pool=pool, mask_prob=prob,
-                               meta_columns=cols, **kw),
+                               meta_columns=cols, shape_targets=shp, **kw),
                 data.D1Batches(cfg, "val", bs, False, seed, indices=vidx, fields=fields, meta_columns=cols,
-                               val_noise=noise.get("d1"), **vkw))
+                               val_noise=noise.get("d1"), shape_targets=shp, **vkw))
     if which == "d2":
-        cols = data.train_columns(cfg, "d2")
+        cols = tuple(data.train_columns(cfg, "d2")) + (data.SHAPE_COLUMNS if shp else ())
         st = data.Store(cfg.dataset_dir("d2"), cols, shared=True)
         keep, info = data.d2_keep(cfg, st.meta)
         print(f"D2 selection (deblend.d2_selection): {info or 'none'}")
@@ -572,9 +573,9 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         if mx and len(rows) > int(mx):
             rows = np.sort(np.random.default_rng(seed).choice(rows, int(mx), replace=False))
         rows = _trim(rows, g)
-        return (data.D2Batches(cfg, "train", bs, True, seed, meta_columns=cols, **kw),
+        return (data.D2Batches(cfg, "train", bs, True, seed, meta_columns=cols, shape_targets=shp, **kw),
                 data.D2Batches(cfg, "val", bs, False, seed, indices=rows, meta_columns=cols,
-                               val_noise=noise.get("d2"), **vkw))
+                               val_noise=noise.get("d2"), shape_targets=shp, **vkw))
     if which == "mixed":
         # Balanced D2 / D1 batches (deblend.<stage>.d1_batch_size, default = batch_size): an epoch is one pass
         # over D2; the D1 batch of step i is batch i of D1's own order, reshuffled at every epoch.
@@ -602,8 +603,8 @@ def build(cfg, stage, s, seed, deps):
     sr, se = stats["rubin"]["scale"], stats["euclid"]["scale"]
     d, m = s["d"], s["model"]
     frozen, subs = {}, {}
-    if stage == "b2":
-        # B2 takes B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
+    if stage in ("b2", "b3"):
+        # B2 / B3 take B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
         # draws are set: the same fixed triplets as B, so that its start validates exactly as B's best checkpoint)
         s_b = json.loads((deps["B"] / "run.json").read_text())["settings"]
         for k in ("context", "hidden", "time_dim", "encoder", "standardise", "stats_batches", "replay", "lambda_replay",
@@ -683,7 +684,7 @@ def build(cfg, stage, s, seed, deps):
         # B2 (2026-11-30): Run B's student (backbone + CFM field) from B's best checkpoint, trainable, with B's
         # architecture, latent standardisation and data settings; an auxiliary Dense(d) head on its PSF-conditioned
         # embedding, decoded by the frozen K1 VIS and K2 Rubin decoders (models.RunB2Model). The head starts from a
-        # ridge of the teacher mean on the embedding, the loss weights from the backbone gradient norms (b2_init).
+        # ridge of the teacher mean on the embedding, the loss weights from the backbone gradient norms (aux_init).
         # (B's settings were merged into m at the top of build: the validation draws follow them)
         enc = load_k1_encoder(cfg, deps["k1"], d)
         dec_e = load_decoder(deps["k1"] / "decoder_best.weights.h5", n_e, 1, d)
@@ -694,10 +695,31 @@ def build(cfg, stage, s, seed, deps):
         student.load_weights(str(deps["B"] / "student_best.weights.h5"))
         student.trainable = True
         aux = AuxHead(d, name="aux_head")
+        m["aux"] = "recon"
         loaders = _loaders(cfg, s, replay, seed, noise=noise)
         model = RunB2Model(enc, student, aux, dec_e, dec_r, se, sr, stats_b, float(m.get("lambda_replay", 1.0)),
                            seed=seed, name="run_b2")
         frozen, subs = dict(k1_encoder=enc, dec_e=dec_e, dec_r=dec_r), dict(student=student, aux=aux)
+        s["latent_stats"] = stats_b
+        s["init_from_run"] = str(deps["B"])
+    elif stage == "b3":
+        # B3 (2026-12-01): B's student as in B2, the same auxiliary Dense(d) head, read by a frozen MLP1 (ShapeHead)
+        # fitted here, before training, on K1's posterior draws of training batches -> their VIS shape targets
+        # (b3_shape_head); models.RunB3Model.
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        replay = "mixed" if m.get("replay", True) else "d2"
+        stats_b = json.loads((deps["B"] / "latent_stats.json").read_text())
+        student = _cfm_student(m, d, stats_b)
+        student(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        student.load_weights(str(deps["B"] / "student_best.weights.h5"))
+        student.trainable = True
+        aux = AuxHead(d, name="aux_head")
+        m["aux"] = "shape"
+        loaders = _loaders(cfg, s, replay, seed, noise=noise)
+        head, s["shape_head"] = b3_shape_head(enc, loaders[0], m, d, data.n_cond(cfg), seed)
+        model = RunB3Model(enc, student, aux, head, stats_b, float(m.get("lambda_replay", 1.0)), seed=seed,
+                           name="run_b3")
+        frozen, subs = dict(k1_encoder=enc, shape_head=head), dict(student=student, aux=aux, shape_head=head)
         s["latent_stats"] = stats_b
         s["init_from_run"] = str(deps["B"])
     elif stage == "c1":
@@ -755,8 +777,8 @@ def build(cfg, stage, s, seed, deps):
         raise ValueError(f"unknown deblend stage {stage!r}; known: {STAGES}")
     x0, _ = loaders[1][0]
     model({k: v[:2] for k, v in x0.items()})
-    if stage == "b2":
-        s["b2_init"] = b2_init(model, loaders[0], m, s.get("_run_dir"))
+    if stage in ("b2", "b3"):
+        s["aux_init"] = aux_init(model, loaders[0], m, s.get("_run_dir"))
     src = init_dir(cfg, stage, s) if stage in ("rubin_vae", "k1", "c1") else None
     if src is not None:
         s["warm_start_check"] = {}
@@ -815,27 +837,89 @@ def b2_aux_ridge(model, ds, n_batches=40, holdout=0.2, lams=(1e-4, 1e-3, 1e-2, 1
                 holdout_R2_by_lam={f"{k:g}": v[0] for k, v in scores.items()})
 
 
-def b2_init(model, ds, m, run_dir=None):
-    # The auxiliary head (b2_aux_ridge), then the loss weights: on calib_batches training batches, the norms of the
-    # unweighted gradients of the CFM, VIS and Rubin objectives on the shared backbone (optim.term_grad_stats);
-    # lambda_e = target x median(|g_cfm| / |g_vis|), lambda_r = target x median(|g_cfm| / |g_rubin|), then fixed.
-    # A resumed run takes them from <run>/b2_calibration.json (its weights come back from the backup).
-    p = Path(run_dir) / "b2_calibration.json" if run_dir else None
+def b3_shape_head(enc, ds, m, d, n_cond, seed=0):
+    # MLP1 of B3, with the protocol of scripts/inspect/noreco_ablation.py (2026-12-01): on shape_mlp_batches training
+    # batches (both halves, D4-augmented as in training), M = shape_mlp_draws draws of K1's posterior per galaxy (raw
+    # latent units) + the batch's PSF features -> the galaxy's VIS shape target (data.shape_targets_of, valid ones
+    # only); MLP 256 -> 128 -> 2 (SiLU), inputs / targets standardised with these training statistics (kept in the
+    # model), MSE, Adam 1e-3, early stopping on 15 % of the galaxies (whole galaxies: their draws stay together).
+    # The ablation's own MLP1 was not saved; this one is refitted on the targets B3 is trained on, from training
+    # galaxies only. Held-out R^2 of the teacher mean reported.
+    import keras as K
+    rng = np.random.default_rng(seed)
+    M = int(m.get("shape_mlp_draws", 8))
+    X, Y, G, XM, YM, GM = [], [], [], [], [], []
+    gid = 0
+    nb = min(len(ds), int(m.get("shape_mlp_batches", 60)))
+    for j in range(nb):
+        x, _ = ds[(j * 7919) % len(ds)]
+        for name, p, side in halves(x):
+            if p + "e_shape" not in x:
+                continue
+            mu, lv = enc(x[p + "e_in"], training=False)
+            mu, lv = _n(mu).astype(np.float64), _n(lv).astype(np.float64)
+            c = _n(x[p + side + "_psf"]).astype(np.float64) if (p + side + "_psf") in x else np.zeros((len(mu), 0))
+            y = np.asarray(x[p + "e_shape"], np.float64)
+            ok = np.isfinite(y).all(1)
+            mu, lv, c, y = mu[ok], lv[ok], c[ok], y[ok]
+            n = len(mu)
+            z = mu[:, None] + np.exp(0.5 * lv)[:, None] * rng.standard_normal((n, M, d))
+            X.append(np.c_[z.reshape(-1, d), np.repeat(c, M, 0)])
+            Y.append(np.repeat(y, M, 0))
+            G.append(np.repeat(np.arange(gid, gid + n), M))
+            XM.append(np.c_[mu, c])
+            YM.append(y)
+            GM.append(np.arange(gid, gid + n))
+            gid += n
+    X, Y, G = np.concatenate(X), np.concatenate(Y), np.concatenate(G)
+    XM, YM, GM = np.concatenate(XM), np.concatenate(YM), np.concatenate(GM)
+    xm, xs = X.mean(0), X.std(0) + 1e-6
+    ym, ys = Y.mean(0), Y.std(0) + 1e-6
+    held_g = rng.permutation(gid)[:max(int(0.15 * gid), 1)]
+    held = np.isin(G, held_g)
+    head = ShapeHead(d + n_cond, name="shape_head")
+    head(ops.zeros((1, d)), cond=ops.zeros((1, n_cond)) if n_cond else None)
+    head.net.compile(optimizer=K.optimizers.Adam(1e-3), loss="mse")
+    Xn, Yn = ((X - xm) / xs).astype(np.float32), ((Y - ym) / ys).astype(np.float32)
+    h = head.net.fit(Xn[~held], Yn[~held], validation_data=(Xn[held], Yn[held]), epochs=int(m.get("shape_mlp_epochs", 600)),
+                     batch_size=256, verbose=0,
+                     callbacks=[K.callbacks.EarlyStopping(patience=40, restore_best_weights=True)])
+    head.xm.assign(xm.astype(np.float32))
+    head.xs.assign(xs.astype(np.float32))
+    head.ym.assign(ym.astype(np.float32))
+    head.ys.assign(ys.astype(np.float32))
+    hm = np.isin(GM, held_g)
+    P = _n(head(XM[hm, :d].astype(np.float32), cond=XM[hm, d:].astype(np.float32) if n_cond else None))
+    r2 = [float(1 - np.sum((YM[hm, k] - P[:, k]) ** 2) / np.sum((YM[hm, k] - YM[hm, k].mean()) ** 2)) for k in range(2)]
+    info = dict(galaxies=int(gid), rows=int(len(X)), draws_per_galaxy=M, batches=int(nb), epochs=len(h.history["loss"]),
+                best_val_mse_std=float(np.min(h.history["val_loss"])), heldout_R2_teacher_mean=r2,
+                target="VIS adaptive-moment distortion (e1_vis, e2_vis), D4-transformed")
+    print(f"deblend b3: MLP1 fitted on {gid} training galaxies x {M} K1 draws ({info['epochs']} epochs); held-out R^2 "
+          f"of the VIS shape from the teacher mean: e1 {r2[0]:.3f}, e2 {r2[1]:.3f}", flush=True)
+    return head, info
+
+
+def aux_init(model, ds, m, run_dir=None):
+    # The auxiliary head (b2_aux_ridge: the same initialisation for B2 and B3), then the loss weights of the
+    # auxiliary objectives (model.aux_terms): on calib_batches training batches, the norms of the unweighted
+    # gradients on the shared backbone (optim.term_grad_stats); lambda_k = target x median(|g_cfm| / |g_k|), then
+    # fixed (B2: target 0.5 for each of its two NLL; B3: 1.0, the combined target of B2's two). A resumed run takes
+    # them from <run>/aux_calibration.json (its weights come back from the backup).
+    p = Path(run_dir) / "aux_calibration.json" if run_dir else None
     ridge = b2_aux_ridge(model, ds, int(m.get("ridge_batches", 40)))
-    print(f"deblend b2: auxiliary head from a ridge on {ridge['n']} galaxies ({ridge['features']} features, lambda "
+    print(f"deblend aux: head from a ridge on {ridge['n']} galaxies ({ridge['features']} features, lambda "
           f"{ridge['lam_rel']:g}): held-out R^2 of the teacher mean {ridge['holdout_R2_variance_weighted']:.3f} "
           f"(variance-weighted), {ridge['holdout_R2_mean_per_dim']:.3f} (mean per dimension)", flush=True)
     rmin = m.get("min_ridge_r2", 0.2)
     if rmin is not None and not ridge["holdout_R2_variance_weighted"] >= float(rmin):
         # a degenerate head has ~zero weights: its gradients on the backbone are ~zero and the calibration would
         # give absurd loss weights (the toy campaign: lambda ~ 1e8)
-        raise RuntimeError(f"deblend b2: the ridge head explains R^2 {ridge['holdout_R2_variance_weighted']:.3f} < "
+        raise RuntimeError(f"deblend aux: the ridge head explains R^2 {ridge['holdout_R2_variance_weighted']:.3f} < "
                            f"min_ridge_r2 {rmin} of the teacher mean: not training with a degenerate head")
     if p is not None and p.exists():
         c = json.loads(p.read_text())
-        model.lambda_e, model.lambda_r = float(c["lambda_e"]), float(c["lambda_r"])
-        print(f"deblend b2: loss weights from {p}: lambda_e {model.lambda_e:.4g}, lambda_r {model.lambda_r:.4g}",
-              flush=True)
+        model.set_lambdas(c["lambdas"])
+        print(f"deblend aux: loss weights from {p}: {model.lambdas}", flush=True)
         return dict(ridge=ridge, calibration={k: v for k, v in c.items() if k != "records"})
     target = float(m.get("lambda_target_ratio", 0.5))
     recs = []
@@ -843,17 +927,15 @@ def b2_init(model, ds, m, run_dir=None):
     for j in range(nb):
         x, _ = ds[(j * 7919) % len(ds)]
         recs.append(term_grad_stats(model, x))
-
-    def med(k):
-        return float(np.median([r["g_cfm"] / max(r[k], 1e-30) for r in recs]))
-    model.lambda_e, model.lambda_r = target * med("g_vis"), target * med("g_rubin")
-    c = dict(lambda_e=model.lambda_e, lambda_r=model.lambda_r, target_ratio=target, batches=nb,
-             median_norms={k: float(np.median([r[k] for r in recs])) for k in ("g_cfm", "g_vis", "g_rubin")},
-             median_cosines={k: float(np.median([r[k] for r in recs])) for k in ("cos_cfm_vis", "cos_cfm_rubin",
-                                                                                   "cos_vis_rubin")}, records=recs)
-    print(f"deblend b2: loss weights for {target:g} x the CFM gradient norm on the backbone: lambda_e "
-          f"{model.lambda_e:.4g}, lambda_r {model.lambda_r:.4g}; median norms {c['median_norms']}; median cosines "
-          f"{c['median_cosines']}", flush=True)
+    lam = {k: target * float(np.median([r["g_cfm"] / max(r[f"g_{k}"], 1e-30) for r in recs])) for k in model.aux_terms}
+    model.set_lambdas(lam)
+    names = ("g_cfm",) + tuple(f"g_{k}" for k in model.aux_terms)
+    c = dict(lambdas=lam, target_ratio=target, batches=nb,
+             median_norms={k: float(np.median([r[k] for r in recs])) for k in names},
+             median_cosines={k: float(np.median([r[k] for r in recs])) for k in recs[0] if k.startswith("cos_")},
+             records=recs)
+    print(f"deblend aux: loss weights for {target:g} x the CFM gradient norm on the backbone: {lam}; median norms "
+          f"{c['median_norms']}; median cosines {c['median_cosines']}", flush=True)
     if p is not None:
         write_json(p, c)
     return dict(ridge=ridge, calibration={k: v for k, v in c.items() if k != "records"})
@@ -1030,8 +1112,8 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         # Best checkpoint and early stopping count only once lambda_D1 is fixed.
         start_epoch = min(int(np.ceil((p["warm"] + p["measure"] + p["ramp"]) / spe)), max(epochs - 1, 0))
         extra.append(LambdaD1Protocol(tr, rd, p))
-    if stage == "b2":
-        extra.append(B2GradMonitor(tr, rd, int(m.get("grad_monitor_every", 200)),
+    if stage in ("b2", "b3"):
+        extra.append(AuxGradMonitor(tr, rd, int(m.get("grad_monitor_every", 200)),
                                    int(m.get("grad_monitor_batches", 1))))
     ema = float(m["ema"]) if m.get("ema") else None
     # Steady-state gradient norms (the clipping threshold is read from them): after the warm-up, and for C2 once
