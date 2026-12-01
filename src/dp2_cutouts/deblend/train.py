@@ -588,7 +588,7 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
                                val_noise=noise.get("d1"), shape_targets=shp, geometry=geo, hr=hr, **vkw))
     if which == "d2":
         cols = tuple(data.train_columns(cfg, "d2")) + (data.SHAPE_COLUMNS if shp else ()) + \
-            (geo_.D2_COLUMNS if geo else ())
+            (geo_.D2_COLUMNS if geo or hr else ()) + (("euclid_subpixel_dx", "euclid_subpixel_dy") if hr else ())
         cols = tuple(dict.fromkeys(cols))
         f2 = tuple(s.get("d2_fields", ("blend", "euclid")))
         st = data.Store(cfg.dataset_dir("d2"), cols, shared=True)

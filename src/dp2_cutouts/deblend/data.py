@@ -643,6 +643,7 @@ class D2Batches(Batches):
                  **kw):
         self.st = Store(cfg.dataset_dir("d2"), meta_columns, shared=True)
         self.hr = bool(hr)                    # HR-VAE Stage 1A: the unmasked scene and its targets (hrdata.d2_items)
+        self.comp_xy = None
         # DebVAder-Real (2026-12-01): pseudo.PseudoCache of this split (x["pseudo"], x["pseudo_w"])
         self.pseudo = pseudo
         self.shapes = shape_targets_of(self.st.meta) if shape_targets else None
@@ -659,6 +660,12 @@ class D2Batches(Batches):
         self.psf, self.psf_stats = None, None
         if psf_enabled(cfg) and "blend" in self.fields:
             self.psf, self.psf_stats = psf_raw(self.st.meta, cfg), load_psf_stats(cfg)
+        if self.hr and bool((cfg["deblend"].get("hr1a") or {}).get("mask_foreign", True)):
+            # the companion's VIS position of every row: the sources foreign to the blend are masked (hrdata)
+            from . import geometry as geo_
+            from . import hrdata
+            self.comp_xy = hrdata.companion_xy(self.st.meta, geo_.load_partner_table(cfg),
+                                               int(cfg["euclid"]["stamp_px"]), float(cfg["euclid"]["pixel_scale"]))
         # B-Oracle (2026-12-01): the blend geometry of every row (geometry.py, the partner table of the D2 folder)
         self.geo = None
         if geometry:
@@ -706,7 +713,8 @@ class D2Batches(Batches):
             x["geo"] = geo_.augment(self.geo[rows], ks, fl)
         if self.hr:
             from . import hrdata
-            x.update(hrdata.d2_items(self.st, rows, self.prep.vis, ks, fl, rng, self.prep, _apply_aug))
+            x.update(hrdata.d2_items(self.st, rows, self.prep.vis, ks, fl, rng, self.prep, _apply_aug,
+                                     None if self.comp_xy is None else self.comp_xy[rows]))
         if self.pseudo is not None:
             # the pseudo-target (K2 frame) with the batch's D4 element; the blend's weights moved into the K2 frame by
             # +rc_offset (Rubin-centred input; the displacement turned with the same element)

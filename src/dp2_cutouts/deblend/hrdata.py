@@ -25,6 +25,43 @@ D_OUT, E_IN = 2, 1
 POOL_FILL_DILATE, POOL_MIN_RADIUS = 4, 20.0       # sky blocks: 4 px away from the neighbours, 2" from the centre
 
 
+def companion_xy(meta, partner, n_e, vs):
+    # (N, 2) VIS pixel position (x column, y row) of each D2 row's companion in its stamp (catalogue: the target at
+    # the stamp centre + its sub-pixel offset, the companion at its sky offset; ab_common.positions_d2); NaN unknown
+    from ..pairs.common import sky_offset_arcsec
+    g = lambda k, d=0.0: meta[k].to_numpy(float) if k in meta else np.full(len(meta), d)  # noqa: E731
+    key = partner.set_index(["group_id", "euclid_object_id"])
+    p = key.reindex(list(zip(meta["group_id"].astype(str), meta["euclid_object_id"].astype(np.int64))))
+    w, n = sky_offset_arcsec(g("euclid_ra"), g("euclid_dec"), p["partner_ra"].to_numpy(float),
+                             p["partner_dec"].to_numpy(float))
+    c = (n_e - 1) / 2.0
+    tx, ty = c + g("euclid_subpixel_dx", -0.5), c + g("euclid_subpixel_dy", -0.5)
+    return np.stack([tx + np.asarray(w) / vs, ty + np.asarray(n) / vs], 1).astype(np.float32)
+
+
+def foreign_mask(fill, comp_xy, max_dist=3.0):
+    # fill (B, n, n): the neighbours' segments; comp_xy (B, 2): the companion's position. Sources foreign to the blend
+    # (2026-12-01, Anna) = every connected component of fill except the one holding the companion (or nearest to it
+    # within max_dist px); without a companion position, nothing is foreign. A component merging the companion with
+    # a foreign source stays whole (the binary mask does not separate the MER segments).
+    from scipy import ndimage
+    out = np.zeros_like(fill, bool)
+    for i in range(len(fill)):
+        lab, k = ndimage.label(fill[i])
+        if k == 0 or not np.all(np.isfinite(comp_xy[i])):
+            continue
+        x, y = float(comp_xy[i, 0]), float(comp_xy[i, 1])
+        r, c = int(round(y)), int(round(x))
+        own = lab[r, c] if 0 <= r < lab.shape[0] and 0 <= c < lab.shape[1] else 0
+        if own == 0:
+            yy, xx = np.nonzero(lab)
+            d = np.hypot(xx - x, yy - y)
+            j = int(np.argmin(d))
+            own = lab[yy[j], xx[j]] if d[j] <= max_dist else 0
+        out[i] = (lab > 0) & (lab != own)
+    return out
+
+
 def masks(fill, valid, d_out=D_OUT, e_in=E_IN):
     # fill, valid (B, n, n) bool -> M_c, M_r (B, n, n) bool
     from scipy import ndimage
@@ -73,14 +110,19 @@ def sky_block_fill(img, need, pool, rng, b=4):
     return out
 
 
-def d2_items(st, rows, vis, ks, fl, rng, prep, apply_aug):
-    # the D2 scene and targets of a batch (augmented with the batch's D4 elements)
+def d2_items(st, rows, vis, ks, fl, rng, prep, apply_aug, comp_xy=None):
+    # the D2 scene and targets of a batch (augmented with the batch's D4 elements). comp_xy (B, 2): the companion's
+    # VIS position (unaugmented); the foreign sources (foreign_mask) get weight 0: sky noise in the encoders' input,
+    # out of the three NLL (2026-12-01, Anna)
     src = "euclid_flux_unmasked" if "euclid_flux_unmasked" in st.names() else "euclid_flux"   # (toy stores)
     E = apply_aug(st.take(src, rows)[..., vis:vis + 1], ks, fl).astype(np.float32)
     iv = apply_aug(st.take("euclid_ivar", rows)[..., vis:vis + 1], ks, fl).astype(np.float32)
     bad = apply_aug(st.take("euclid_mask", rows)[..., vis:vis + 1], ks, fl).astype(bool)
-    fill = apply_aug(st.take("euclid_fill", rows), ks, fl, two_d=True).astype(bool)
-    valid = ~bad[..., 0] & (iv[..., 0] > 0) & np.isfinite(E[..., 0])
+    fill0 = st.take("euclid_fill", rows).astype(bool)
+    foreign = apply_aug(foreign_mask(fill0, comp_xy), ks, fl, two_d=True).astype(bool) if comp_xy is not None \
+        else np.zeros_like(fill0)
+    fill = apply_aug(fill0, ks, fl, two_d=True).astype(bool)
+    valid = ~bad[..., 0] & (iv[..., 0] > 0) & np.isfinite(E[..., 0]) & ~foreign
     W = np.where(valid, iv[..., 0], 0.0).astype(np.float32)[..., None]
     E = np.where(np.isfinite(E), E, 0.0)
     mc, mr = masks(fill, valid)

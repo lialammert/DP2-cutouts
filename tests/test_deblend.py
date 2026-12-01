@@ -3103,8 +3103,18 @@ def test_hrvae_outliers_runs(cfg, tmp_path):
             mods[name] = importlib.util.module_from_spec(spec)
             sys.modules[name] = mods[name]
             spec.loader.exec_module(mods[name])
+        _partner_table(cfg)
         r = mods["hrvae_outliers"].run(cfg, "val", n_d1=6, out=tmp_path, n_fig=2)
         assert r["n_d2"] > 0 and "top 5 %" in r["nll_share_of_extreme_d2"] and (tmp_path / "outliers.json").exists()
+        rm = mods["hrvae_outliers"].run(cfg, "val", n_d1=6, out=tmp_path, n_fig=2, mask_foreign=True)
+        assert rm["mask_foreign"] and "companion_component" in rm
+        # foreign_mask: the companion's component kept, the other one masked
+        from dp2_cutouts.deblend import hrdata
+        f = np.zeros((1, 20, 20), bool)
+        f[0, 2:5, 2:5] = True
+        f[0, 12:16, 12:16] = True
+        fm = hrdata.foreign_mask(f, np.array([[13.0, 13.0]]))
+        assert fm[0, 3, 3] and not fm[0, 13, 13] and not hrdata.foreign_mask(f, np.array([[np.nan, np.nan]])).any()
     finally:
         for name in mods:
             sys.modules.pop(name, None)
