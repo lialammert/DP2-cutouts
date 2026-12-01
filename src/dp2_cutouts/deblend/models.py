@@ -1321,7 +1321,8 @@ class HRVAE1AModel(Tracked):
         self.seed_gen = keras.random.SeedGenerator(seed)
         names = ["total_loss"]
         for h in ("d2", "d1"):
-            names += [f"{k}_{h}" for k in ("scene", "central", "residual", "kl_c", "kl_r", "chi2_scene", "floor")]
+            names += [f"{k}_{h}" for k in ("scene", "central", "residual", "kl_c", "kl_r", "chi2_scene", "floor",
+                                           "res_flux", "active_c")]
         self.setup_trackers(names + ["beta_eff"])
 
     def grad_groups(self):
@@ -1362,6 +1363,9 @@ class HRVAE1AModel(Tracked):
             ring = _t((np.hypot(xx - (n - 1) / 2, yy - (n - 1) / 2) > 0.45 * n).astype(np.float32))[None, :, :, None]
             sig = ops.sqrt(ops.maximum(w, 0.0)) * ring
             t[f"floor_{name}"] = ops.sum((ec + er) * sig) / ops.maximum(ops.sum(ops.cast(sig > 0, "float32")), 1.0)
+            # residual share of the reconstructed flux (D1: should go to 0) and active central dimensions
+            t[f"res_flux_{name}"] = ops.sum(er) / ops.maximum(ops.sum(ec + er), 1e-12)
+            t[f"active_c_{name}"] = active_dims(out[f"mu_c_{name}"])
         return t
 
     def loss_terms(self, x, out, training=False):
