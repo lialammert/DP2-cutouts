@@ -57,14 +57,14 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      AuxHead, ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel,
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
-                     RunDVRealModel)
+                     RunDVRealModel, HRVAE1AModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
 
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
-               boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss")
+               boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -519,6 +519,9 @@ def val_noise(stage, s):
     if stage in ("A", "a2"):
         sp = dict(eps_t=("normal", (d,)), a_masks=("uniform", (int(m.get("val_draws", 32)), int(m.get("embed", 128)))))
         return dict(d2=sp, d1=sp)
+    if stage == "hr1a":
+        sp = dict(eps_c=("normal", (d,)), eps_r=("normal", (int(m.get("d_r", 32)),)))
+        return dict(d2=sp, d1=sp)
     if stage == "norecon":
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, 2)))
@@ -549,6 +552,7 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     vkw = {k: v for k, v in kw.items() if k != "block"}
     shp = s["model"].get("aux") == "shape" or bool(s["model"].get("shape_targets"))
     geo = bool(s["model"].get("geometry"))
+    hr = s["stage"] == "hr1a"
     from . import geometry as geo_
     if which == "d1":
         cols = tuple(data.train_columns(cfg, "d1")) + (data.SHAPE_COLUMNS if shp else ()) + \
@@ -579,9 +583,9 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         pool = s.get("mask_pool")
         prob = float(s["model"].get("mask_augment_prob", 0.0))
         return (data.D1Batches(cfg, "train", bs, True, seed, fields=fields, mask_pool=pool, mask_prob=prob,
-                               meta_columns=cols, shape_targets=shp, geometry=geo, **kw),
+                               meta_columns=cols, shape_targets=shp, geometry=geo, hr=hr, **kw),
                 data.D1Batches(cfg, "val", bs, False, seed, indices=vidx, fields=fields, meta_columns=cols,
-                               val_noise=noise.get("d1"), shape_targets=shp, geometry=geo, **vkw))
+                               val_noise=noise.get("d1"), shape_targets=shp, geometry=geo, hr=hr, **vkw))
     if which == "d2":
         cols = tuple(data.train_columns(cfg, "d2")) + (data.SHAPE_COLUMNS if shp else ()) + \
             (geo_.D2_COLUMNS if geo else ())
@@ -597,10 +601,10 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         rows = _trim(rows, g)
         ps = s.get("pseudo") or {}
         return (data.D2Batches(cfg, "train", bs, True, seed, fields=f2, meta_columns=cols, shape_targets=shp,
-                               geometry=geo, pseudo=ps.get("train"), **kw),
+                               geometry=geo, pseudo=ps.get("train"), hr=hr, **kw),
                 data.D2Batches(cfg, "val", bs, False, seed, indices=rows, fields=f2, meta_columns=cols,
                                val_noise=noise.get("d2"), shape_targets=shp, geometry=geo, pseudo=ps.get("val"),
-                               **vkw))
+                               hr=hr, **vkw))
     if which == "mixed":
         # Balanced D2 / D1 batches (deblend.<stage>.d1_batch_size, default = batch_size): an epoch is one pass
         # over D2; the D1 batch of step i is batch i of D1's own order, reshuffled at every epoch.
@@ -850,6 +854,26 @@ def build(cfg, stage, s, seed, deps):
         frozen, subs = dict(dec_r=dec_r), dict(student=student)
         s["latent_stats"] = stats_a
         s["init_from_run"] = str(deps["A"])
+    elif stage == "hr1a":
+        # HR-VAE Stage 1A (2026-12-01, Anna): hierarchical Euclid deblending VAE from scratch on real D1 / D2 scenes
+        # (models.HRVAE1AModel, hrdata.py): the loaders read the Euclid side only (D2: the unmasked scene, the masks
+        # and the targets from the store; D1: the filled isolated stamp), balanced D2 / D1 batches.
+        s["fields"], s["d2_fields"] = ("euclid",), ()
+        loaders = _loaders(cfg, s, "mixed", seed, noise=noise)
+        if "tau" not in m:
+            # positive decoders: tau = the median VIS sky noise of training batches in decoder units (recorded)
+            sig = []
+            for i in range(min(8, len(loaders[0]))):
+                xb, _ = loaders[0][i]
+                w = np.asarray(xb["d2_e_scene_w"])
+                sig.append(np.median(1.0 / np.sqrt(w[w > 0])))
+            m["tau"] = float(np.median(sig) / float(np.ravel(se)[0]))
+        print(f"HR-VAE 1A: positive decoders, tau = {m['tau']:.4g} (sky sigma in decoder units)", flush=True)
+        model = HRVAE1AModel(n_e, se, d, int(m.get("d_r", 32)), float(m.get("lambda_c", 1.0)),
+                             float(m.get("lambda_r", 1.0)), float(m.get("beta", 1.0)),
+                             float(m.get("lambda_replay", 1.0)), seed, int(m.get("embed_proj", 128)),
+                             tau=float(m["tau"]), name="hr1a")
+        subs = dict(enc_c=model.enc_c, enc_r=model.enc_r, dec_c=model.dec_c, dec_r=model.dec_r)
     elif stage == "a2":
         # A2 (2026-12-01): Run A's student (flat8 CNN, Dense 128, PSF, MC dropout, Dense 32) from A's best checkpoint,
         # trainable; its own dropout draws decoded by the frozen K1 VIS and K2 Rubin decoders; latent energy score as

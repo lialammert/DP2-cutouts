@@ -1252,3 +1252,153 @@ class RunDVRealModel(Tracked):
             total = total + self.w[name] * t[f"nll_{name}"]
         t["total_loss"] = total
         return t
+
+
+# ----------------------------------------------------------------------------- HR-VAE Stage 1A (2026-12-01)
+# Positive decoders (2026-12-01): image = tau softplus(raw / tau), tau = the sky noise in decoder units (sigma_sky /
+# scale): linear (slope 1) for the signal, a floor of 0.69 sigma at raw = 0, 0.05 sigma at raw = -3 tau with the
+# gradient still alive. The unscaled versions (softplus(raw - 4), softplus(5 raw) / 5, softplus(raw)) started 30 to
+# 140 sigma above the sky on the test data: the NLL drove every pixel into the flat part of the softplus within 50
+# updates and both decoders stayed at 0 (the overfit test caught it).
+
+
+class PositiveDecoder(keras.Model):
+    # ConvDecoder whose image is softplus(k raw) / k >= 0 (astrophysical signal; decoder units, the caller multiplies
+    # by the scale): linear (slope 1) for the signal, a background floor ln 2 / k at raw = 0 that the NLL removes as
+    # raw goes negative; the floor is tracked in training (floor_*: mean model / sigma on the outer ring).
+    def __init__(self, n, channels, tau=1.0, **kw):
+        super().__init__(**kw)
+        self.net = ConvDecoder(n, channels, name="net")
+        self.tau = float(tau)
+
+    def call(self, z, cond=None):
+        return self.tau * ops.softplus(self.net(z, cond=cond) / self.tau)
+
+
+class ResidualEncoder(keras.Model):
+    # q_r(z_r | E, Delta E, z_c): flat15 embedding (Dense proj + PReLU) of [normalised scene, validity, asinh(Delta E /
+    # scale)], concatenated with z_c, MLP hidden + SiLU -> (mu, log_var) of d_r dimensions.
+    def __init__(self, d_r=32, proj=128, hidden=128, **kw):
+        super().__init__(**kw)
+        self.embed = make_embedder("flat8", "euclid", int(proj), name="embed")
+        self.h = layers.Dense(int(hidden), activation="silu")
+        self.head = layers.Dense(2 * int(d_r))
+        self.d_r = int(d_r)
+
+    def call(self, x_in, z_c, training=False):
+        p = self.head(self.h(ops.concatenate([self.embed(x_in, training=training), z_c], axis=-1)))
+        return p[:, :self.d_r], p[:, self.d_r:]
+
+
+def hr_halves(x):
+    return [(n, p) for n, p in (("d2", "d2_"), ("d1", "d1_")) if p + "e_in" in x] or [("d2", "")]
+
+
+class HRVAE1AModel(Tracked):
+    # HR-VAE Stage 1A (Anna, 2026-12-01): hierarchical Euclid deblending VAE on real D1 / D2 scenes (hrdata.py).
+    #   q_c(z_c | E): flat15 + Dense 128 + diagonal head (32), from the whole scene E (normalised + validity channel;
+    #       no separation mask as input); E_c^ = D_c(z_c) (positive VIS decoder)
+    #   Delta E = E - E_c^ (physical units, not detached); q_r(z_r | E, Delta E, z_c) (ResidualEncoder, 32);
+    #       E_r^ = D_r(z_r) (a second positive decoder; no skip of Delta E: the residual goes through its bottleneck)
+    #   L = scene NLL(E, E_c^ + E_r^; W) + lambda_c NLL(E_c, E_c^; W M_c) + lambda_r NLL(E_r, E_r^; W M_r)
+    #       + beta (KL(q_c || N(0, I)) + KL(q_r || N(0, I)))   (one joint draw (z_c, z_r) per example: the second KL
+    #       is the single-draw estimate of E_{q_c} KL(q_r || p))
+    # per half (D2, D1 replay; weights 1, lambda_replay), means over the examples of the half. A regularised
+    # variational objective, not an exact ELBO: the scene and the individual terms reuse the same observations (on
+    # D1 the central target is the scene itself: the central reconstruction is counted twice there, the residual
+    # term pulls E_r^ to 0 with the same weights).
+    def __init__(self, n_e, scale_e, d=32, d_r=32, lambda_c=1.0, lambda_r=1.0, beta=1.0, lambda_replay=1.0, seed=0,
+                 proj=128, tau=1.0, **kw):
+        super().__init__(**kw)
+        self.enc_c = ImageEncoder(d, arch="flat8", side="euclid", proj=int(proj), name="enc_c")
+        self.enc_r = ResidualEncoder(d_r, proj, name="enc_r")
+        self.dec_c = PositiveDecoder(n_e, 1, tau, name="dec_c")
+        self.dec_r = PositiveDecoder(n_e, 1, tau, name="dec_r")
+        self.scale = _t(scale_e)
+        self.lam = dict(c=float(lambda_c), r=float(lambda_r))
+        self.beta, self.lambda_replay = float(beta), float(lambda_replay)
+        self.kl_warmup = 0
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        names = ["total_loss"]
+        for h in ("d2", "d1"):
+            names += [f"{k}_{h}" for k in ("scene", "central", "residual", "kl_c", "kl_r", "chi2_scene", "floor")]
+        self.setup_trackers(names + ["beta_eff"])
+
+    def grad_groups(self):
+        return dict(enc_c=self.enc_c.trainable_variables, enc_r=self.enc_r.trainable_variables,
+                    dec_c=self.dec_c.trainable_variables, dec_r=self.dec_r.trainable_variables)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p in hr_halves(x):
+            e_in = x[p + "e_in"]
+            mu_c, lv_c = self.enc_c(e_in, training=training)
+            z_c = draw_diag(mu_c, lv_c, x.get(p + "eps_c"), self.seed_gen, training)
+            ec = self.dec_c(z_c) * self.scale
+            de = x[p + "e_scene"] - ec
+            r_in = ops.concatenate([e_in, ops.arcsinh(2.5 * de / self.scale)], axis=-1)
+            mu_r, lv_r = self.enc_r(r_in, z_c, training=training)
+            z_r = draw_diag(mu_r, lv_r, x.get(p + "eps_r"), self.seed_gen, training)
+            er = self.dec_r(z_r) * self.scale
+            out.update({f"{k}_{name}": v for k, v in dict(mu_c=mu_c, lv_c=lv_c, mu_r=mu_r, lv_r=lv_r, ec=ec,
+                                                          er=er).items()})
+        return out
+
+    def terms(self, x, out):
+        # unweighted loss terms per half (gradient audit) and the tracked diagnostics
+        t = {}
+        for name, p in hr_halves(x):
+            ec, er = out[f"ec_{name}"], out[f"er_{name}"]
+            w = x[p + "e_scene_w"]
+            t[f"scene_{name}"] = ops.mean(gaussian_nll(x[p + "e_scene"], ec + er, w))
+            t[f"central_{name}"] = ops.mean(gaussian_nll(x[p + "e_c"], ec, x[p + "e_c_w"]))
+            t[f"residual_{name}"] = ops.mean(gaussian_nll(x[p + "e_r"], er, x[p + "e_r_w"]))
+            t[f"kl_c_{name}"] = ops.mean(kl_diag_std(out[f"mu_c_{name}"], out[f"lv_c_{name}"]))
+            t[f"kl_r_{name}"] = ops.mean(kl_diag_std(out[f"mu_r_{name}"], out[f"lv_r_{name}"]))
+            t[f"chi2_scene_{name}"] = ops.mean(chi2_per_pixel(x[p + "e_scene"], ec + er, w))
+            # background floor: mean model signal / sigma on the outer ring (> 0.45 n from the centre)
+            n = int(ec.shape[1])
+            yy, xx = np.indices((n, n))
+            ring = _t((np.hypot(xx - (n - 1) / 2, yy - (n - 1) / 2) > 0.45 * n).astype(np.float32))[None, :, :, None]
+            sig = ops.sqrt(ops.maximum(w, 0.0)) * ring
+            t[f"floor_{name}"] = ops.sum((ec + er) * sig) / ops.maximum(ops.sum(ops.cast(sig > 0, "float32")), 1.0)
+        return t
+
+    def loss_terms(self, x, out, training=False):
+        t = self.terms(x, out)
+        beta = self.beta * ramp(self.n_updates, self.kl_warmup) if training else self.beta
+        total = 0.0
+        for name, _ in hr_halves(x):
+            wh = 1.0 if name == "d2" else self.lambda_replay
+            total = total + wh * (t[f"scene_{name}"] + self.lam["c"] * t[f"central_{name}"]
+                                  + self.lam["r"] * t[f"residual_{name}"]
+                                  + beta * (t[f"kl_c_{name}"] + t[f"kl_r_{name}"]))
+        t["total_loss"] = total
+        t["beta_eff"] = ops.convert_to_tensor(beta, "float32")
+        return t
+
+
+def hr_grad_audit(model, x, groups=None):
+    # Gradient norm of every loss term (unweighted, summed over the halves) with respect to every parameter group;
+    # JAX. Returns {term: {group: norm}}.
+    import jax
+    groups = groups or model.grad_groups()
+    tv = [v.value for v in model.trainable_variables]
+    ntv = [v.value for v in model.non_trainable_variables]
+    idx = {g: [i for i, v in enumerate(model.trainable_variables) if id(v) in {id(u) for u in vs}]
+           for g, vs in groups.items()}
+    names = ("scene", "central", "residual", "kl_c", "kl_r")
+
+    def term(p, which, x_):
+        mapping = list(zip(model.trainable_variables, p)) + list(zip(model.non_trainable_variables, ntv))
+        with keras.StatelessScope(state_mapping=mapping):
+            out = model(x_, training=True)
+            t = model.terms(x_, out)
+            return sum(t[k] for k in t if k.startswith(which + "_") and not k.startswith("chi2")
+                       and (which != "kl_c" or k.startswith("kl_c_")))
+    xx = {k: jax.numpy.asarray(v) for k, v in x.items()}
+    res = {}
+    for k in names:
+        g = jax.grad(lambda p, k=k: term(p, k, xx))(tv)
+        res[k] = {gn: float(np.sqrt(sum(float(jax.numpy.sum(g[i] ** 2)) for i in ii))) for gn, ii in idx.items()}
+    return res

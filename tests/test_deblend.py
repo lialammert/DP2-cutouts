@@ -3025,3 +3025,55 @@ def test_hrvae_contamination_profiles(cfg, tmp_path):
     finally:
         for name in mods:
             sys.modules.pop(name, None)
+
+
+def test_hrvae_stage1a_targets_gradients_overfit(cfg, tmp_path):
+    # HR-VAE Stage 1A (2026-12-01): (1) targets: M_c / M_r exclusion bands, weights 0 outside the masks, sky blocks in
+    # the excluded target pixels (never weighted), D1 residual target 0; (2) gradient audit: the scene NLL reaches the
+    # four groups, the central NLL only the central encoder / decoder, the residual NLL the residual branch and the
+    # central encoder (through z_c and Delta E, not detached); (3) a short training runs end to end; (4) small-batch
+    # overfit: the scene NLL falls on a fixed batch; the background floor stays small.
+    import keras
+    from dp2_cutouts.deblend import hrdata, train
+    from dp2_cutouts.deblend.models import hr_grad_audit
+    rng = np.random.default_rng(0)
+    fill = np.zeros((1, 33, 33), bool)
+    fill[0, 10:20, 20:30] = True
+    valid = np.ones((1, 33, 33), bool)
+    mc, mr = hrdata.masks(fill, valid)
+    assert not mc[0, 8:22, 18:32].any() and mc[0, 5, 5] and mr[0, 11:19, 21:29].all() and not mr[0, 10, 25]
+    img = rng.normal(size=(1, 33, 33)).astype(np.float32)
+    pool = np.zeros((1, 33, 33), bool)
+    pool[0, 25:, :10] = True
+    out = hrdata.sky_block_fill(img, ~mr, pool, rng)
+    assert np.array_equal(out[mr], img[mr]) and np.isin(out[~mr], img[pool]).all()
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["hr1a"] = "t_hr1a"
+    raw["deblend"]["hr1a"] = dict(d_r=4, kl_warmup_frac=0.1, embed_proj=16)
+    from dp2_cutouts.mlconfig import MLConfig
+    c2 = MLConfig(raw=raw, path=cfg.path)
+    rd = train.train(c2, "hr1a", max_steps=3)
+    assert (rd / "DONE").exists()
+    s = train.settings(c2, "hr1a")
+    s["_run_dir"] = str(tmp_path)
+    model, (tr, va), _, _ = train.build(c2, "hr1a", s, 0, {})
+    x, _ = tr[0]
+    assert {"d2_e_c_w", "d2_e_r_w", "d1_e_r", "d2_e_in"} <= set(x)
+    assert np.all(x["d1_e_r"] == 0) and np.all((x["d2_e_c_w"] > 0) <= (x["d2_e_scene_w"] > 0))
+    model({k: v[:2] for k, v in x.items()})
+    g = hr_grad_audit(model, {k: v[:2] for k, v in x.items()})
+    assert all(g["scene"][k] > 0 for k in ("enc_c", "enc_r", "dec_c", "dec_r"))
+    assert g["central"]["enc_r"] == 0 and g["central"]["dec_r"] == 0 and g["central"]["enc_c"] > 0
+    assert g["residual"]["enc_r"] > 0 and g["residual"]["dec_r"] > 0 and g["residual"]["enc_c"] > 0
+    assert g["residual"]["dec_c"] > 0                    # through Delta E (not detached)
+    # small-batch overfit
+    xb = {k: v[:4] for k, v in x.items()}
+    model.compile(optimizer=keras.optimizers.Adam(1e-3))
+    first = None
+    for i in range(300):
+        logs = model.train_on_batch(xb, np.zeros(4), return_dict=True)
+        first = first if first is not None else logs["scene_d2"]
+        if i % 50 == 0:
+            print("overfit", i, {k: round(float(v), 2) for k, v in logs.items() if k.endswith("_d2")})
+    assert logs["scene_d2"] < 0.5 * first, (first, logs["scene_d2"])
+    assert abs(logs["floor_d2"]) < 1.0

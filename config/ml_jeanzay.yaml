@@ -356,7 +356,7 @@ deblend:
   # input, the extra encoder updates and the amplitude / morphology factorisation are dropped (their runs kept).
   runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
          c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12, b2: dbl3_b2, b3: dbl3_b3,
-         a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon, dvreal: dbl3_dvreal}
+         a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon, dvreal: dbl3_dvreal, hr1a: hr_1a}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
     max_queued: 32                 # jobs of the user in the GPU QoS before the campaign waits (the dev QoS refused
@@ -544,6 +544,14 @@ deblend:
   dvreal: {pseudo_draws: 32, d1_batch_size: 64, weight_d1: 0.25, weight_d2: 0.75, keep_start_if_best: true,
            train: {batch_size: 192, learning_rate: 3.0e-5, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 40,
                    early_stopping_patience: 6, global_clipnorm: 2.985e+5}}
+  # HR-VAE Stage 1A (2026-12-01, Anna; by hand: dp2-ml <cfg> deblend-train hr1a): hierarchical Euclid deblending VAE
+  # from scratch (models.HRVAE1AModel, deblend/hrdata.py): central z_c (32) from the whole VIS scene, residual z_r (32)
+  # from [scene, scene - E_c^] and z_c, two positive VIS decoders; scene NLL + central NLL (M_c = ~dilate(fill, 2))
+  # + residual NLL (M_r = erode(fill, 1)) + KL_c + KL_r; D1 replay 50 / 50 (residual target 0). Epochs and clipnorm
+  # from the GPU benchmark and the pilot (not yet: placeholders).
+  hr1a: {d_r: 32, lambda_c: 1.0, lambda_r: 1.0, beta: 1.0, kl_warmup_frac: 0.1, embed_proj: 128, lambda_replay: 1.0,
+         train: {learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 30, early_stopping_patience: 5,
+                 global_clipnorm: null}}
   # C1 dbl3: Rubin flat8 and Euclid flat15 branches, each -> Dense 128 + PReLU (PSF after the Rubin one: 146 + 128),
   # the same fusion (Dense 256 + SiLU x 2), diagonal head and decoders (one latent draw for both); from scratch on
   # D1; NLL_Rubin + NLL_VIS + beta KL, unweighted. C2 and C3 take the architecture of the run they start from
