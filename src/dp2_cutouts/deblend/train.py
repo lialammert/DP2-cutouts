@@ -872,7 +872,7 @@ def build(cfg, stage, s, seed, deps):
         model = HRVAE1AModel(n_e, se, d, int(m.get("d_r", 32)), float(m.get("lambda_c", 1.0)),
                              float(m.get("lambda_r", 1.0)), float(m.get("beta", 1.0)),
                              float(m.get("lambda_replay", 1.0)), seed, int(m.get("embed_proj", 128)),
-                             tau=float(m["tau"]), name="hr1a")
+                             tau=float(m["tau"]), positive=bool(m.get("positive_output", False)), name="hr1a")
         subs = dict(enc_c=model.enc_c, enc_r=model.enc_r, dec_c=model.dec_c, dec_r=model.dec_r)
     elif stage == "a2":
         # A2 (2026-12-01): Run A's student (flat8 CNN, Dense 128, PSF, MC dropout, Dense 32) from A's best checkpoint,
@@ -1168,6 +1168,10 @@ class HRPilotMonitor(keras.callbacks.Callback):
             r[h] = hr_grad_audit(self.m, xh)
         r["logs"] = {k: float(v) for k, v in (logs or {}).items()}
         self.rec.append(r)
+        keys = ("total_loss", "central_d2", "central_d1", "residual_d1", "kl_c_d2", "active_c_d2", "cen_flux_d2",
+                "res_flux_d2", "cen_flux_d1", "res_flux_d1", "neg_c_d2", "neg_r_d2", "cancel_d2", "cancel_d1",
+                "lv_c_max_d2", "z_c_max_d2", "data_chi2_max_d2")
+        print(f"batch {self.k}: " + ", ".join(f"{k} {r['logs'][k]:.4g}" for k in keys if k in r["logs"]), flush=True)
         write_json(self.rd / "pilot_audit.json", self.rec)
         print(f"audit {self.k}: " + " | ".join(
             f"{h} " + ", ".join(f"{t} " + "/".join(f"{v:.2g}" for v in g.values()) for t, g in r[h].items())

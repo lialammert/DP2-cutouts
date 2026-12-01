@@ -3086,4 +3086,25 @@ def test_hrvae_stage1a_targets_gradients_overfit(cfg, tmp_path):
         if i % 50 == 0:
             print("overfit", i, {k: round(float(v), 2) for k, v in logs.items() if k.endswith("_d2")})
     assert logs["scene_d2"] < 0.5 * first, (first, logs["scene_d2"])
-    assert abs(logs["floor_d2"]) < 1.0
+    assert np.isfinite(logs["cancel_d2"]) and logs["neg_c_d2"] >= 0
+
+
+def test_hrvae_outliers_runs(cfg, tmp_path):
+    # HR-VAE (2026-12-01): zero-model chi2 of the D2 / D1 scenes, the share of the extreme scenes, units, figures
+    import importlib.util
+    import sys
+    from pathlib import Path
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("ab_common", "hrvae_outliers"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        r = mods["hrvae_outliers"].run(cfg, "val", n_d1=6, out=tmp_path, n_fig=2)
+        assert r["n_d2"] > 0 and "top 5 %" in r["nll_share_of_extreme_d2"] and (tmp_path / "outliers.json").exists()
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)

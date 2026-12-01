@@ -1266,14 +1266,19 @@ class PositiveDecoder(keras.Model):
     # ConvDecoder whose image is softplus(k raw) / k >= 0 (astrophysical signal; decoder units, the caller multiplies
     # by the scale): linear (slope 1) for the signal, a background floor ln 2 / k at raw = 0 that the NLL removes as
     # raw goes negative; the floor is tracked in training (floor_*: mean model / sigma on the outer ring).
-    def __init__(self, n, channels, tau=1.0, **kw):
+    def __init__(self, n, channels, tau=1.0, positive=False, **kw):
         super().__init__(**kw)
         self.net = ConvDecoder(n, channels, name="net")
         self.tau = float(tau)
+        self.positive = bool(positive)
 
     def call(self, z, cond=None):
-        # (image, raw / tau): the pre-softplus activation in units of tau is returned for the saturation diagnostics
-        r = self.net(z, cond=cond) / self.tau
+        # (image, raw / tau). positive=False (default since 2026-12-01, Anna): the linear output of K1 / K2 (the image is
+        # raw itself); the softplus version saturated the central decoder within 25 updates (pilot 1081640)
+        r = self.net(z, cond=cond)
+        if not self.positive:
+            return r, r / self.tau
+        r = r / self.tau
         return self.tau * ops.softplus(r), r
 
 
@@ -1295,8 +1300,8 @@ class ResidualEncoder(keras.Model):
 
 
 LV_MIN, LV_MAX = -10.0, 5.0      # log-variance bounds of q_c and q_r (Anna, 2026-12-01)
-DIAG_KEYS = ("lv_c_max", "lv_r_max", "mu_r_max", "z_c_max", "z_r_max", "ec_max_sig", "er_max_sig", "sat_c", "sat_r",
-             "data_chi2", "data_chi2_max")
+DIAG_KEYS = ("lv_c_max", "lv_r_max", "mu_r_max", "z_c_max", "z_r_max", "ec_max_sig", "er_max_sig", "neg_c", "neg_r",
+             "cancel", "data_chi2", "data_chi2_max")
 
 
 def hr_halves(x):
@@ -1317,12 +1322,12 @@ class HRVAE1AModel(Tracked):
     # D1 the central target is the scene itself: the central reconstruction is counted twice there, the residual
     # term pulls E_r^ to 0 with the same weights).
     def __init__(self, n_e, scale_e, d=32, d_r=32, lambda_c=1.0, lambda_r=1.0, beta=1.0, lambda_replay=1.0, seed=0,
-                 proj=128, tau=1.0, **kw):
+                 proj=128, tau=1.0, positive=False, **kw):
         super().__init__(**kw)
         self.enc_c = ImageEncoder(d, arch="flat8", side="euclid", proj=int(proj), name="enc_c")
         self.enc_r = ResidualEncoder(d_r, proj, name="enc_r")
-        self.dec_c = PositiveDecoder(n_e, 1, tau, name="dec_c")
-        self.dec_r = PositiveDecoder(n_e, 1, tau, name="dec_r")
+        self.dec_c = PositiveDecoder(n_e, 1, tau, positive, name="dec_c")
+        self.dec_r = PositiveDecoder(n_e, 1, tau, positive, name="dec_r")
         self.scale = _t(scale_e)
         self.lam = dict(c=float(lambda_c), r=float(lambda_r))
         self.beta, self.lambda_replay = float(beta), float(lambda_replay)
@@ -1394,8 +1399,13 @@ class HRVAE1AModel(Tracked):
                 t[f"z_r_max_{name}"] = ops.max(nz(out[f"z_r_{name}"]))
                 t[f"ec_max_sig_{name}"] = ops.max(ec * ops.sqrt(ops.maximum(w, 0.0)))
                 t[f"er_max_sig_{name}"] = ops.max(er * ops.sqrt(ops.maximum(w, 0.0)))
-                t[f"sat_c_{name}"] = ops.mean(ops.cast(out[f"raw_c_{name}"] < -5.0, "float32"))
-                t[f"sat_r_{name}"] = ops.mean(ops.cast(out[f"raw_r_{name}"] < -5.0, "float32"))
+                # linear outputs (2026-12-01): negative flux of each component relative to the observed scene flux,
+                # and the cancellation between them, sum(|E_c^| + |E_r^|) / sum(|E_c^ + E_r^|) over the valid pixels
+                # (1: no compensation; >> 1: the two components cancel each other)
+                t[f"neg_c_{name}"] = -ops.sum(ops.minimum(ec, 0.0) * vmask) / f_obs
+                t[f"neg_r_{name}"] = -ops.sum(ops.minimum(er, 0.0) * vmask) / f_obs
+                t[f"cancel_{name}"] = ops.sum((ops.abs(ec) + ops.abs(er)) * vmask) / ops.maximum(
+                    ops.sum(ops.abs(ec + er) * vmask), 1e-12)
                 # the observed scene against a zero model: chi2 per valid pixel, batch mean and max (outliers)
                 e0 = ops.sum(w * x[p + "e_scene"] ** 2, axis=(1, 2, 3)) / ops.maximum(
                     ops.sum(vmask, axis=(1, 2, 3)), 1.0)
