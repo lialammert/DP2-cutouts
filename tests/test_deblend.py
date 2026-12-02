@@ -2910,9 +2910,12 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         mods["shape_gallery"] = importlib.util.module_from_spec(spec)
         sys.modules["shape_gallery"] = mods["shape_gallery"]
         spec.loader.exec_module(mods["shape_gallery"])
-        pg = mods["shape_gallery"].run(tmp_path / "b", "val", n=3, min_snr=0, min_e=0, max_err=1.0,
-                                       out=tmp_path / "gallery.png")
-        assert pg is not None and pg.exists()
+        sg = mods["shape_gallery"]
+        pg = sg.run(tmp_path / "b", "val", n=3, min_snr=0, max_q=1.0, max_err=1.0, out=tmp_path / "gallery.pdf")
+        assert pg is not None and pg.exists() and pg.with_suffix(".png").exists()
+        assert abs(sg.axis_ratio(0.6, 0.0) - 0.5) < 1e-9
+        known, new = sg.split_new(np.array([[10.0, 10.0], [30.0, 30.0]]), np.array([[10.5, 10.0]]), 3.0)
+        assert len(known) == 1 and len(new) == 1 and new[0, 0] == 30.0
     finally:
         for name in mods:
             sys.modules.pop(name, None)
