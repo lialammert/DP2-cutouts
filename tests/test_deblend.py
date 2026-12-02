@@ -2890,6 +2890,21 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert t0["models"]["NoRecon"]["e1"] == r["d2_val"]["models"]["NoRecon"]["all"]["e1"]
         assert rt["d1_val"][">=70"]["n"] <= rt["d1_val"][">=0"]["n"]
         assert (tmp_path / "shape_compare" / "shape_thresholds.json").exists()
+        # shape_calibration (2026-12-02): S/N-binned calibration, cross-validated and D1 -> D2, figures
+        spec = importlib.util.spec_from_file_location("shape_calibration", d_ / "shape_calibration.py")
+        mods["shape_calibration"] = importlib.util.module_from_spec(spec)
+        sys.modules["shape_calibration"] = mods["shape_calibration"]
+        spec.loader.exec_module(mods["shape_calibration"])
+        sca = mods["shape_calibration"]
+        y_ = np.random.default_rng(1).uniform(-0.5, 0.5, (400, 2))
+        s_ = np.random.default_rng(2).uniform(0, 100, 400)
+        e_ = 0.6 * y_ + 0.02 + np.where(s_[:, None] > 50, 0.3 * y_, 0.0)        # m -0.4 / -0.1 by S/N, c 0.02
+        ec = sca.cross_calibrate(e_, y_, s_, (0, 50, 1e9), 4, np.random.default_rng(0))
+        assert all(abs(sca.fit_mc(ec[:, j], y_[:, j])[0]) < 1e-6 for j in (0, 1))
+        rc_ = sca.run(c2, tmp_path / "b", tmp_path / "o", tmp_path / "n", k=3, out=tmp_path, folds=2, n_boot=5,
+                      cal_edges=(0, 1e9), sets=(("d2", "val"), ("d1", "val")))
+        assert set(rc_["sets"]["d2_val"]["models"]) == {"B", "Oracle", "NoRecon"} and "transfer_d1_to_d2" in rc_
+        assert (tmp_path / "shape_compare" / "figures" / "shape_pred_vs_ref_d2_val_calibrated.png").exists()
     finally:
         for name in mods:
             sys.modules.pop(name, None)
