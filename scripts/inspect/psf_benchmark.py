@@ -18,8 +18,23 @@
 #            these files hold a stamp for every catalogue object (~240 MB each), nothing is written to disk but the
 #            tile index (cache/tiles_vis_psf.json).
 #            The MER mosaic frame is north up, east left (CD1_1 < 0): x towards west, as the stamps.
+#   bench    (Jean Zay, CPU, parallel over galaxies) on the D1 stamps of the targets, the PSF-corrected VIS and Rubin i
+#            ellipticities of five estimators, each instrument with its TRUE local PSF (psf_bands.npz i band, vis_psf.npz):
+#            REGAUSS, LINEAR, BJ, KSB (galsim.hsm.EstimateShear) and ngmix (Gaussian model, PSF fitted by 3 coelliptic
+#            Gaussians, ngmix.bootstrap). Convention: every shape as a distortion e = (a^2 - b^2) / (a^2 + b^2) (KSB and
+#            ngmix return a shear g: e = 2 g / (1 + |g|^2)); pixel units of each stamp (0.2" Rubin, 0.1" VIS), both
+#            frames x towards west, y towards north (the Rubin WCS Jacobian of psf_bands.npz is checked); the bad pixels
+#            (MMU mask, ivar <= 0, non-finite, the VIS neighbour fill) excluded (HSM badpix, ngmix weight 0); start at
+#            the catalogue position. Control: REGAUSS with the former Gaussian PSFs (Rubin: the catalogue sigma, e1, e2
+#            of the i band; VIS: euclid.vis_psf_fwhm, round), on the same galaxies. Also the raw adaptive moments of
+#            both stamps (frame check: positive VIS / Rubin slopes in e1 and e2). Per estimator: VIS vs Rubin R^2,
+#            RMSE, OLS and Theil-Sen slopes, additive bias, failure rate, CPU time per measurement, on the galaxies
+#            valid for that estimator, overall and by S/N_i and resolution_i; true vs Gaussian PSF for REGAUSS on each
+#            instrument; the true PSFs' HSM size and ellipticity against the catalogue / assumed values. Writes
+#            bench.json and bench_galaxies.csv (ellipticities, flags, times; no pixels).
 # Usage: python scripts/inspect/psf_benchmark.py <ML config> select [--n 500] [--split test] [--seed 0] [--out DIR]
 #        python scripts/inspect/psf_benchmark.py - vis-psf --targets targets_psf.csv --out vis_psf.npz [--cache DIR]
+#        python scripts/inspect/psf_benchmark.py <ML config> bench [--estimators ...] [--workers N] [--out DIR]
 
 import argparse
 import json
@@ -321,10 +336,293 @@ def vis_psf(targets, out, cache, max_tile_deg=0.45, good_arcsec=1.0):
     return res
 
 
+# ----------------------------------------------------------------------------- estimators
+ESTIMATORS = ("REGAUSS", "LINEAR", "BJ", "KSB", "ngmix")
+
+
+def g_to_e(g1, g2):
+    g = complex(g1, g2)
+    e = 2 * g / (1 + abs(g) ** 2)
+    return e.real, e.imag
+
+
+def hsm_shape(img, bad, xy, psf, method):
+    # (e1, e2, error) PSF-corrected with galsim.hsm (pixel units, 0-based xy)
+    import galsim
+    try:
+        gi = galsim.Image(np.ascontiguousarray(img, np.float64), scale=1.0)
+        bp = galsim.Image(np.ascontiguousarray(bad, np.int32), scale=1.0)
+        pi = galsim.Image(np.ascontiguousarray(psf, np.float64), scale=1.0)
+        r = galsim.hsm.EstimateShear(gi, pi, badpix=bp, shear_est=method, strict=False,
+                                     guess_centroid=galsim.PositionD(float(xy[0]) + 1.0, float(xy[1]) + 1.0))
+    except Exception as e:  # noqa: BLE001 - a failure is a result
+        return np.nan, np.nan, f"{type(e).__name__}: {e}"[:120]
+    if r.error_message:
+        return np.nan, np.nan, r.error_message.strip()[:120]
+    e1, e2 = g_to_e(r.corrected_g1, r.corrected_g2) if r.meas_type == "g" else (r.corrected_e1, r.corrected_e2)
+    if not np.hypot(e1, e2) < 1:
+        return np.nan, np.nan, "|e| >= 1"
+    return float(e1), float(e2), ""
+
+
+def raw_moments(img, bad, xy):
+    # adaptive moments of the stamp (PSF included): (e1, e2, sigma px, error)
+    import galsim
+    try:
+        m = galsim.hsm.FindAdaptiveMom(galsim.Image(np.ascontiguousarray(img, np.float64), scale=1.0),
+                                       badpix=galsim.Image(np.ascontiguousarray(bad, np.int32), scale=1.0),
+                                       guess_centroid=galsim.PositionD(float(xy[0]) + 1.0, float(xy[1]) + 1.0),
+                                       strict=False)
+    except Exception as e:  # noqa: BLE001
+        return np.nan, np.nan, np.nan, f"{type(e).__name__}"
+    if m.error_message:
+        return np.nan, np.nan, np.nan, m.error_message.strip()[:120]
+    return float(m.observed_shape.e1), float(m.observed_shape.e2), float(m.moments_sigma), ""
+
+
+def ngmix_shape(img, wt, xy, psf, seed, t_guess=4.0):
+    # Gaussian model convolved with the PSF fitted by 3 coelliptic Gaussians (ngmix.bootstrap) -> (e1, e2, error)
+    import ngmix
+    try:
+        rng = np.random.default_rng(seed)
+        pc = (psf.shape[0] - 1) / 2
+        pobs = ngmix.Observation(np.asarray(psf, np.float64),
+                                 weight=np.full(psf.shape, 1.0 / (1e-4 * float(np.max(psf))) ** 2),
+                                 jacobian=ngmix.DiagonalJacobian(row=pc, col=pc, scale=1.0))
+        obs = ngmix.Observation(np.asarray(img, np.float64), weight=np.asarray(wt, np.float64),
+                                jacobian=ngmix.DiagonalJacobian(row=float(xy[1]), col=float(xy[0]), scale=1.0),
+                                psf=pobs)
+        prun = ngmix.runners.PSFRunner(fitter=ngmix.fitting.CoellipFitter(ngauss=3),
+                                       guesser=ngmix.guessers.CoellipPSFGuesser(rng=rng, ngauss=3), ntry=4)
+        run = ngmix.runners.Runner(fitter=ngmix.fitting.Fitter(model="gauss"),
+                                   guesser=ngmix.guessers.TPSFFluxGuesser(rng=rng, T=float(t_guess)), ntry=4)
+        res = ngmix.bootstrap.bootstrap(obs, runner=run, psf_runner=prun)
+    except Exception as e:  # noqa: BLE001
+        return np.nan, np.nan, f"{type(e).__name__}: {e}"[:120]
+    if res["flags"]:
+        return np.nan, np.nan, f"flags {res['flags']}"
+    e1, e2 = g_to_e(*res["g"])
+    if not np.hypot(e1, e2) < 1:
+        return np.nan, np.nan, "|e| >= 1"
+    return float(e1), float(e2), ""
+
+
+def measure_one(item):
+    # every estimator on both stamps of one galaxy (one process task) -> flat dict
+    import time as _t
+    out = dict(i=item["i"])
+    for side in ("rubin", "vis"):
+        d = item[side]
+        bad = d["bad"]
+        wt = np.where(bad, 0.0, d["ivar"])
+        e1, e2, sig, err = raw_moments(d["img"], bad, d["xy"])
+        out.update({f"{side}_raw_e1": e1, f"{side}_raw_e2": e2, f"{side}_raw_sigma_px": sig, f"{side}_raw_err": err})
+        tg = max(2 * sig ** 2 - 2 * d["psf_sigma_px"] ** 2, 1.0) if np.isfinite(sig) else 4.0
+        for est in item["estimators"]:
+            t0 = _t.perf_counter()
+            if est == "ngmix":
+                e1, e2, err = ngmix_shape(d["img"], wt, d["xy"], d["psf"], item["seed"], tg)
+            else:
+                e1, e2, err = hsm_shape(d["img"], bad, d["xy"], d["psf"], est)
+            out.update({f"{side}_{est}_e1": e1, f"{side}_{est}_e2": e2, f"{side}_{est}_err": err,
+                        f"{side}_{est}_s": _t.perf_counter() - t0})
+        e1, e2, err = hsm_shape(d["img"], bad, d["xy"], d["psf_gauss"], "REGAUSS")
+        out.update({f"{side}_REGAUSS_gauss_e1": e1, f"{side}_REGAUSS_gauss_e2": e2, f"{side}_REGAUSS_gauss_err": err})
+        ps = raw_moments(d["psf"], np.zeros(d["psf"].shape, bool), ((d["psf"].shape[1] - 1) / 2,) * 2)
+        out.update({f"{side}_psf_e1": ps[0], f"{side}_psf_e2": ps[1], f"{side}_psf_sigma_px": ps[2]})
+    return out
+
+
+def _many(items, workers):
+    if workers <= 1 or len(items) < 8:
+        return [measure_one(x) for x in items]
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(int(workers), mp_context=mp.get_context("spawn")) as ex:
+        return list(ex.map(measure_one, items, chunksize=4))
+
+
+# ----------------------------------------------------------------------------- metrics
+def theil_sen(x, y):
+    from scipy.stats import theilslopes
+    return float(theilslopes(y, x)[0]) if len(x) >= 10 else np.nan
+
+
+def relation(x, y):
+    # y (VIS) against x (Rubin), finite pairs: n, R^2 of y = x, RMSE, OLS slope / intercept, Theil-Sen slope, bias
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    r = dict(n=int(ok.sum()))
+    if len(x) < 10:
+        return r
+    ss = np.sum((y - y.mean()) ** 2)
+    a, b = np.polyfit(x, y, 1)
+    r.update(R2=float(1 - np.sum((y - x) ** 2) / ss) if ss > 0 else np.nan, rmse=float(np.sqrt(np.mean((y - x) ** 2))),
+             slope_ols=float(a), intercept_ols=float(b), slope_theil_sen=theil_sen(x, y), bias=float(np.mean(x - y)),
+             rho2=float(np.corrcoef(x, y)[0, 1] ** 2))
+    return r
+
+
+def _binned(df, fn, col, edges):
+    v = df[col].to_numpy(float)
+    out = {}
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        sel = (v >= lo) & (v < hi)
+        out[f"{lo:g}-{hi:g}" if hi < 1e9 else f">={lo:g}"] = fn(df[sel])
+    return out
+
+
+def summarise(df, estimators):
+    res = dict(n=int(len(df)), estimators={})
+
+    def rel(d, a, b):
+        return {q: relation(d[f"{a}_{q}"].to_numpy(float), d[f"{b}_{q}"].to_numpy(float)) for q in ("e1", "e2")}
+    for est in estimators:
+        fail_r = df[f"rubin_{est}_e1"].isna()
+        fail_v = df[f"vis_{est}_e1"].isna()
+        r = dict(failure_rubin=float(fail_r.mean()), failure_vis=float(fail_v.mean()),
+                 failure_either=float((fail_r | fail_v).mean()),
+                 ms_rubin=float(1e3 * df[f"rubin_{est}_s"].median()), ms_vis=float(1e3 * df[f"vis_{est}_s"].median()),
+                 errors_rubin=df.loc[fail_r, f"rubin_{est}_err"].value_counts().head(3).to_dict(),
+                 errors_vis=df.loc[fail_v, f"vis_{est}_err"].value_counts().head(3).to_dict())
+        f = lambda d, est=est: rel(d, f"rubin_{est}", f"vis_{est}")  # noqa: E731
+        r["vis_vs_rubin"] = f(df)
+        r["by_snr_i"] = _binned(df, f, "snr_i", SNR_EDGES)
+        r["by_resolution_i"] = _binned(df, f, "resolution_i", RES_EDGES)
+        res["estimators"][est] = r
+    # REGAUSS: true vs Gaussian PSF on each instrument, and the VIS / Rubin relation with the Gaussian PSFs
+    g = dict(rubin_true_vs_gauss=rel(df, "rubin_REGAUSS_gauss", "rubin_REGAUSS"),
+             vis_true_vs_gauss=rel(df, "vis_REGAUSS_gauss", "vis_REGAUSS"),
+             vis_vs_rubin_gauss=rel(df, "rubin_REGAUSS_gauss", "vis_REGAUSS_gauss"),
+             failure_gauss_rubin=float(df["rubin_REGAUSS_gauss_e1"].isna().mean()),
+             failure_gauss_vis=float(df["vis_REGAUSS_gauss_e1"].isna().mean()))
+    for side in ("rubin", "vis"):
+        a = np.hypot(df[f"{side}_REGAUSS_e1"], df[f"{side}_REGAUSS_e2"])
+        b = np.hypot(df[f"{side}_REGAUSS_gauss_e1"], df[f"{side}_REGAUSS_gauss_e2"])
+        ok = np.isfinite(a) & np.isfinite(b)
+        g[f"{side}_median_abs_e_true_over_gauss"] = float(np.median(a[ok] / np.maximum(b[ok], 1e-6))) if ok.any() else np.nan
+        g[f"{side}_by_resolution_i"] = _binned(df, lambda d, side=side: rel(d, f"{side}_REGAUSS_gauss",
+                                                                            f"{side}_REGAUSS"), "resolution_i", RES_EDGES)
+    res["regauss_gaussian_psf_control"] = g
+    # frame check: raw moments, VIS against Rubin (positive slopes expected for both components)
+    res["frame_check_raw_moments"] = rel(df[df["snr_i"] >= 50], "rubin_raw", "vis_raw")
+    # the true PSFs against the catalogue / assumed ones
+    res["psf"] = dict(
+        rubin_sigma_px_true_median=float(df["rubin_psf_sigma_px"].median()),
+        rubin_sigma_px_catalogue_median=float(df["rubin_psf_sigma_cat_px"].median()),
+        rubin_sigma_ratio_true_over_catalogue=float((df["rubin_psf_sigma_px"] / df["rubin_psf_sigma_cat_px"]).median()),
+        rubin_e1_true_vs_catalogue=relation(df["rubin_psf_e1_cat"].to_numpy(float), df["rubin_psf_e1"].to_numpy(float)),
+        rubin_e2_true_vs_catalogue=relation(df["rubin_psf_e2_cat"].to_numpy(float), df["rubin_psf_e2"].to_numpy(float)),
+        vis_sigma_px_true_median=float(df["vis_psf_sigma_px"].median()),
+        vis_sigma_px_assumed=float(df["vis_psf_sigma_assumed_px"].iloc[0]) if len(df) else np.nan,
+        vis_fwhm_mer_median=float(df["vis_fwhm_mer"].median()))
+    return res
+
+
+def bench(cfg, out=None, estimators=ESTIMATORS, workers=None, max_n=None):
+    import time
+    import pandas as pd
+    from dp2_cutouts.deblend import data, shapes
+    from dp2_cutouts.deblend.evaluate import psf_sigma_arcsec_from_fwhm
+    d = out_dir(cfg, out)
+    t = pd.read_csv(d / "targets_psf.csv")
+    R, V = np.load(d / "psf_bands.npz"), np.load(d / "vis_psf.npz")
+    if not (np.array_equal(R["d1_row"], t["d1_row"]) and np.array_equal(V["d1_row"], t["d1_row"])):
+        raise RuntimeError("targets_psf.csv, psf_bands.npz and vis_psf.npz do not hold the same galaxies in order")
+    ib = list(R["bands"]).index("i")
+    keep = np.asarray(R["ok"][:, ib], bool) & np.asarray(V["ok"], bool)
+    if max_n:
+        keep &= np.arange(len(t)) < int(max_n)
+    # frame of the Rubin stamps from the coadd WCS: x towards west (d xi / dx < 0), y towards north
+    J = np.nanmedian(R["wcs_jacobian_arcsec"][:, ib], axis=0)
+    rs = float(cfg["rubin"].get("pixel_scale", 0.2))
+    vs = float(cfg["euclid"]["pixel_scale"])
+    if not (J[0, 0] < 0 and J[1, 1] > 0 and abs(abs(J[0, 0]) - rs) < 0.01 * rs and abs(J[0, 1]) < 0.01 * rs):
+        raise RuntimeError(f"unexpected Rubin pixel frame {J.tolist()}: x west / y north at {rs}\" expected")
+    vis = list(cfg["euclid"]["bands"]).index(cfg["deblend"]["euclid_band"])
+    rows = t["d1_row"].to_numpy(np.int64)
+    cols = ["rubin_subpixel_dx", "rubin_subpixel_dy", "euclid_subpixel_dx", "euclid_subpixel_dy", "psf_sigma_i",
+            "psf_e1_i", "psf_e2_i"]
+    st = data.Store(cfg.dataset_dir("d1"), cols, shared=True)
+    m = st.meta.iloc[rows].reset_index(drop=True)
+    vfwhm = float(cfg["euclid"].get("vis_psf_fwhm", 0.16))
+    vsig_assumed = psf_sigma_arcsec_from_fwhm(vfwhm) / vs
+    rf, riv, rmask = (st.take(k, rows)[..., ib] for k in ("rubin_flux", "rubin_ivar", "rubin_mask"))
+    ef, eiv, emask = (st.take(k, rows)[..., vis] for k in ("euclid_flux", "euclid_ivar", "euclid_mask"))
+    efill = st.take("euclid_fill", rows).astype(bool) if "euclid_fill" in st.names() else np.zeros(ef.shape, bool)
+    nr, ne = rf.shape[1], ef.shape[1]
+    items = []
+    for i in np.flatnonzero(keep):
+        mi = m.iloc[i]
+        sig_c = float(mi["psf_sigma_i"]) / rs
+        r_bad = rmask[i].astype(bool) | ~(riv[i] > 0) | ~np.isfinite(riv[i]) | ~np.isfinite(rf[i])
+        v_bad = emask[i].astype(bool) | ~(eiv[i] > 0) | ~np.isfinite(eiv[i]) | ~np.isfinite(ef[i]) | efill[i]
+        items.append(dict(
+            i=int(i), seed=int(1000 + i), estimators=tuple(estimators),
+            rubin=dict(img=np.nan_to_num(rf[i]).astype(np.float64), ivar=np.nan_to_num(riv[i]).astype(np.float64),
+                       bad=r_bad, xy=((nr - 1) / 2 + float(mi["rubin_subpixel_dx"]), (nr - 1) / 2 + float(mi["rubin_subpixel_dy"])),
+                       psf=R["kernel"][i, ib].astype(np.float64),
+                       psf_gauss=shapes.gaussian_psf_image(sig_c, float(mi["psf_e1_i"]), float(mi["psf_e2_i"])),
+                       psf_sigma_px=sig_c),
+            vis=dict(img=np.nan_to_num(ef[i]).astype(np.float64), ivar=np.nan_to_num(eiv[i]).astype(np.float64),
+                     bad=v_bad, xy=((ne - 1) / 2 + float(mi["euclid_subpixel_dx"]), (ne - 1) / 2 + float(mi["euclid_subpixel_dy"])),
+                     psf=V["psf"][i].astype(np.float64), psf_gauss=shapes.gaussian_psf_image(vsig_assumed, 0.0, 0.0),
+                     psf_sigma_px=vsig_assumed)))
+    w = int(workers or os.environ.get("SLURM_CPUS_PER_TASK") or 4)
+    t0 = time.time()
+    recs = _many(items, w)
+    print(f"{len(recs)} galaxies x 2 stamps x {len(estimators)} estimators (+ controls) in {time.time() - t0:.0f} s "
+          f"on {w} processes", flush=True)
+    df = pd.DataFrame(recs).set_index("i").sort_index()
+    base = t.iloc[df.index][["object_id", "d1_row", "snr_i", "resolution_i", "cell"]]
+    df = pd.concat([base, df], axis=1)
+    df["rubin_psf_sigma_cat_px"] = m["psf_sigma_i"].to_numpy(float)[df.index] / rs
+    df["rubin_psf_e1_cat"] = m["psf_e1_i"].to_numpy(float)[df.index]
+    df["rubin_psf_e2_cat"] = m["psf_e2_i"].to_numpy(float)[df.index]
+    df["vis_psf_sigma_assumed_px"] = vsig_assumed
+    df["vis_fwhm_mer"] = np.asarray(V["fwhm"], float)[df.index]
+    df.to_csv(d / "bench_galaxies.csv", index=False)
+    res = summarise(df, estimators)
+    res.update(n_targets=int(len(t)), n_psf_ok=int(keep.sum()), rubin_frame_jacobian=J.tolist(), vis_psf_fwhm_assumed=vfwhm,
+               convention="distortion e = (a^2 - b^2) / (a^2 + b^2), KSB / ngmix shears converted; pixel units")
+    (d / "bench.json").write_text(json.dumps(res, indent=1, default=float))
+    print_bench(res)
+    print(f"-> {d / 'bench.json'}, {d / 'bench_galaxies.csv'}")
+    return res
+
+
+def print_bench(res):
+    f = lambda v: "   -  " if v is None or not np.isfinite(v) else f"{v:+.3f}"  # noqa: E731
+    print(f"\n===== estimators, VIS vs Rubin i, true PSFs ({res['n']} galaxies) =====")
+    for est, r in res["estimators"].items():
+        a = r["vis_vs_rubin"]
+        print(f"  {est:8s} fail R/V {r['failure_rubin']:.3f}/{r['failure_vis']:.3f}  {r['ms_rubin']:.1f}/{r['ms_vis']:.1f} ms | "
+              + " | ".join(f"{q}: n {a[q]['n']} R2 {f(a[q].get('R2'))} rmse {f(a[q].get('rmse'))} slope "
+                           f"{f(a[q].get('slope_theil_sen'))} bias {f(a[q].get('bias'))}" for q in ("e1", "e2")))
+        for b, v in r["by_snr_i"].items():
+            print(f"      S/N {b:8s} " + " | ".join(f"{q}: n {v[q]['n']} R2 {f(v[q].get('R2'))} slope "
+                                                    f"{f(v[q].get('slope_theil_sen'))}" for q in ("e1", "e2")))
+    g = res["regauss_gaussian_psf_control"]
+    print("\n===== REGAUSS, Gaussian PSF approximation =====")
+    for k in ("rubin_true_vs_gauss", "vis_true_vs_gauss", "vis_vs_rubin_gauss"):
+        print(f"  {k:22s} " + " | ".join(f"{q}: R2 {f(g[k][q].get('R2'))} slope {f(g[k][q].get('slope_theil_sen'))} "
+                                       f"bias {f(g[k][q].get('bias'))}" for q in ("e1", "e2")))
+    print(f"  |e| true / Gaussian PSF (median): Rubin {g['rubin_median_abs_e_true_over_gauss']:.3f}, VIS "
+          f"{g['vis_median_abs_e_true_over_gauss']:.3f}; failures with the Gaussian: Rubin {g['failure_gauss_rubin']:.3f}, "
+          f"VIS {g['failure_gauss_vis']:.3f}")
+    fc = res["frame_check_raw_moments"]
+    print("  frame check (raw moments, S/N >= 50): " + " | ".join(
+        f"{q} slope {f(fc[q].get('slope_theil_sen'))}" for q in ("e1", "e2")))
+    print("  PSFs: " + json.dumps(res["psf"], default=float))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config", help="ML config ('-' for vis-psf)")
-    ap.add_argument("step", choices=["select", "vis-psf"])
+    ap.add_argument("step", choices=["select", "vis-psf", "bench"])
+    ap.add_argument("--estimators", nargs="+", default=list(ESTIMATORS))
+    ap.add_argument("--workers", type=int)
+    ap.add_argument("--max-n", type=int)
     ap.add_argument("--targets")
     ap.add_argument("--cache", default="vis_psf_tiles")
     ap.add_argument("--n", type=int, default=500)
@@ -339,6 +637,8 @@ def main():
     cfg = MLConfig.load(a.config)
     if a.step == "select":
         select(cfg, a.n, a.split, a.seed, a.out)
+    elif a.step == "bench":
+        bench(cfg, a.out, tuple(a.estimators), a.workers, a.max_n)
 
 
 if __name__ == "__main__":

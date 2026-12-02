@@ -3411,3 +3411,35 @@ def test_compact_scene_gives_the_same_hr_items(cfg, tmp_path):
             xa, xb = a[i][0], b[i][0]
             for k in ("e_scene", "e_scene_w", "e_c_w", "e_r_w"):
                 np.testing.assert_array_equal(xa[k], xb[k])
+
+
+def test_psf_benchmark_bench_on_toy_d1(cfg, tmp_path):
+    # PSF benchmark, bench step (2026-12-02): five estimators on the D1 stamps with given PSF images (Gaussians here),
+    # the Gaussian-PSF REGAUSS control, the frame check and the summaries, from the targets / PSF files of the step
+    import importlib.util
+    from pathlib import Path
+
+    import pandas as pd
+
+    from dp2_cutouts.deblend import shapes
+    spec = importlib.util.spec_from_file_location("psf_benchmark", Path(__file__).parents[1] / "scripts" / "inspect" /
+                                                  "psf_benchmark.py")
+    pb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pb)
+    n = 10
+    rows = np.arange(n)
+    pd.DataFrame(dict(object_id=1000 + rows, d1_row=rows, snr_i=np.linspace(6, 120, n), resolution_i=np.linspace(0.1, 0.9, n),
+                      cell="x")).to_csv(tmp_path / "targets_psf.csv", index=False)
+    kern = np.stack([np.stack([np.pad(shapes.gaussian_psf_image(1.6, 0.0, 0.0), 5)] * 6)] * n)
+    np.savez(tmp_path / "psf_bands.npz", d1_row=rows, bands=np.array(list("ugrizy")), ok=np.ones((n, 6), bool),
+             kernel=kern, wcs_jacobian_arcsec=np.tile(np.array([[-0.2, 0.0], [0.0, 0.2]]), (n, 6, 1, 1)))
+    vp = np.stack([shapes.gaussian_psf_image(0.9, 0.0, 0.0, n=21)] * n)
+    np.savez(tmp_path / "vis_psf.npz", d1_row=rows, ok=np.ones(n, bool), psf=vp, fwhm=np.full(n, 0.2))
+    res = pb.bench(cfg, tmp_path, estimators=("REGAUSS", "KSB", "ngmix"), workers=1)
+    df = pd.read_csv(tmp_path / "bench_galaxies.csv")
+    assert len(df) == n and {"rubin_REGAUSS_e1", "vis_ngmix_e2", "rubin_REGAUSS_gauss_e1", "vis_raw_sigma_px"} <= set(df)
+    assert set(res["estimators"]) == {"REGAUSS", "KSB", "ngmix"} and "vis_true_vs_gauss" in res["regauss_gaussian_psf_control"]
+    assert res["psf"]["rubin_sigma_px_true_median"] > 0
+    # conversions: a shear g -> distortion
+    e1, e2 = pb.g_to_e(0.2, 0.0)
+    assert abs(e1 - 0.4 / 1.04) < 1e-12 and e2 == 0
