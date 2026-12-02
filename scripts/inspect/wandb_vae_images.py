@@ -12,6 +12,8 @@
 #       rubin_vae k1 c1
 #   ... wandb_vae_images.py config/ml_jeanzay.yaml rubin_vae --run dbl2_rubin_vae   (a run other than the config's:
 #       deblend.runs.<stage> replaced for this call; one stage only)
+#   ... wandb_vae_images.py config/ml_jeanzay.yaml k2 --run dbl4_k2d --upstream k1=dbl4_k1d   (2026-12-02, K2':
+#       its latents come from K1', not from the config's K1: the upstream runs replaced too)
 
 import argparse
 import json
@@ -28,13 +30,18 @@ def main():
     ap.add_argument("stages", nargs="+", choices=["rubin_vae", "k1", "k2", "c1"])
     ap.add_argument("--n", type=int, default=4)
     ap.add_argument("--run", help="run name to use instead of deblend.runs.<stage> (one stage only)")
+    ap.add_argument("--upstream", nargs="+", default=[], metavar="STAGE=RUN",
+                    help="runs of the stages the drawn stage depends on (e.g. k1=dbl4_k1d for K2')")
     a = ap.parse_args()
     cfg = MLConfig.load(a.config, [])
+    over = dict(u.split("=", 1) for u in a.upstream)
     if a.run:
         if len(a.stages) != 1:
             ap.error("--run needs exactly one stage")
+        over[a.stages[0]] = a.run
+    if over:
         raw = json.loads(json.dumps(cfg.raw))
-        raw["deblend"]["runs"][a.stages[0]] = a.run
+        raw["deblend"]["runs"].update(over)
         cfg = MLConfig(raw=raw, path=cfg.path)
     import wandb
     for stage in a.stages:
