@@ -357,17 +357,95 @@ def patch_list(cfg, cat):
     return sorted({(int(t), int(p)) for t, p in zip(cat["tract"], cat["patch"])})
 
 
+# Version of what the patch files hold. Bump it in any commit that adds, removes or redefines a column of the
+# table_* files or an array of the stamps_* files (a new cut, a changed definition, a new mask bit): patch files
+# written by an older version are then recomputed instead of being silently reused.
+#   1  "ok" marker, before the fingerprint (any done marker that is not JSON counts as 1)
+#   2  fill cut (fill_pass, masked_fraction_in_ellipse), FILLED_SKY bit, INEXACT_PSF columns
+STAMPS_FORMAT = 2
+
+
+def _stamps_input_paths(cfg):
+    """Files of the working folder that the stamps step reads (written by SelectSources' steps)."""
+    return {"catalog": cfg.data(TABLES_DIR, "catalog.parquet", makedirs=False),
+            "rubin_objects": cfg.data(RUBIN_DIR, "catalog", "object_box.parquet", makedirs=False),
+            "copaings_lsst": copaings_dir(cfg) / "catalogs" / "lsst.parquet"}
+
+
+def _sha256(path, chunk=1 << 24):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def stamps_params(cfg):
+    """
+    Fingerprint of the stamps patch files: everything run_patch depends on apart from the coadd pixels, which are
+    identified by the Butler repo and collections (or the SODA source). It includes the content hash of the input
+    catalogues, so a SelectSources re-run that changes them invalidates the patch files. Stored in the `done`
+    marker; a patch whose marker differs is recomputed. The patch list is left out: adding a patch must not
+    recompute the others. Returned in its JSON round-trip form, so it compares equal to a marker read back.
+    """
+    pixels = {k: v for k, v in dict(cfg["pixels"]).items() if k != "patches"}
+    inputs = {name: (_sha256(p) if p.exists() else None) for name, p in _stamps_input_paths(cfg).items()}
+    params = dict(format=STAMPS_FORMAT, bands=list(cfg["bands"]), pixel_scale=float(cfg["pixel_scale"]),
+                  psf_px=int(cfg["psf_px"]), cuts=dict(cfg["cuts"]), masking=dict(cfg["masking"]),
+                  targets=(cfg.raw.get("stamps") or {}).get("targets", "isolated"), pixels=pixels,
+                  butler=cfg.raw.get("butler"), inputs=inputs)
+    return json.loads(json.dumps(params, sort_keys=True, default=str))
+
+
+def _flatten(d, prefix=""):
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flatten(v, f"{prefix}{k}."))
+        else:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
+def marker_differences(done, params):
+    """
+    Why the patch files behind the `done` marker cannot be reused with `params`: [] if they can, else readable
+    differences ("key: old -> new"). A marker that is not a JSON object (the old "ok" marker) never matches.
+    """
+    try:
+        old = json.loads(done.read_text())
+    except FileNotFoundError:
+        return ["no done marker"]
+    except ValueError:
+        old = None
+    if not isinstance(old, dict):
+        return [f"format: 1 (marker without a fingerprint) -> {params['format']}"]
+    a, b = _flatten(old), _flatten(params)
+    return [f"{k}: {a.get(k, 'absent')} -> {b.get(k, 'absent')}"
+            for k in sorted(set(a) | set(b)) if a.get(k, "absent") != b.get(k, "absent")]
+
+
 def run(cfg):
-    """Cut the stamps patch by patch. Each patch writes three patch files; a patch whose `done` marker exists
-    is skipped, so an interrupted run resumes where it stopped. Delete the patch files to recompute a patch."""
+    """Cut the stamps patch by patch. Each patch writes three patch files and, last, a `done` marker holding the
+    fingerprint of the run (stamps_params). A patch whose marker matches the current fingerprint is skipped, so an
+    interrupted run resumes where it stopped; a patch made with other settings, other input catalogues or an older
+    STAMPS_FORMAT is recomputed. Delete the done marker to force a recompute."""
     cat = pd.read_parquet(cfg.data(TABLES_DIR, "catalog.parquet"))
     patches = patch_list(cfg, cat)
     log(f"stamps: {len(patches)} patch(es): {', '.join(f'{t}/{p}' for t, p in patches)}")
+    params = stamps_params(cfg)
     for n_done, (tract, patch) in enumerate(patches):
         done = patch_files_path(cfg, "done", tract, patch, "txt")
         if done.exists():
-            log(f"patch {tract}/{patch}: already done, skipped")
-            continue
+            diff = marker_differences(done, params)
+            if not diff:
+                log(f"patch {tract}/{patch}: already done with the same settings and inputs, skipped")
+                continue
+            shown = diff if len(diff) <= 10 else diff[:10] + [f"... and {len(diff) - 10} more"]
+            log(f"patch {tract}/{patch}: patch files made with other settings or inputs, recomputing:\n    "
+                + "\n    ".join(shown))
+            done.unlink()               # while recomputing, the old files must not count as complete
         log(f"patch {tract}/{patch} ({n_done + 1} of {len(patches)}): loading the coadds")
         t0 = time.monotonic()
         img = load_images(cfg, tract, patch)
@@ -378,7 +456,8 @@ def run(cfg):
         stamps_df.to_parquet(patch_files_path(cfg, "stamps", tract, patch), index=False)
         with open(patch_files_path(cfg, "stamps", tract, patch, "json"), "w") as f:
             json.dump(info, f, indent=2)
-        done.write_text("ok\n")          # written last: its presence means the three files are complete
+        # Written last: its presence means the three files are complete, its content says what made them.
+        done.write_text(json.dumps(params, indent=1, sort_keys=True) + "\n")
         log(f"patch {tract}/{patch}: done ({elapsed_since(t0)} in total)")
         del img
 
