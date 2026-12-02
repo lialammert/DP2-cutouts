@@ -13,7 +13,7 @@ import pandas as pd
 from ..common import masks
 from ..common.progress import log
 from ..config import EXPORT_DIR, TABLES_DIR
-from .package import selection
+from .package import check_patch_tables, selection
 from .stamps import split_of
 
 SCALE_PERCENTILE = 99.9     # as debvader-keras scripts/recompute_stats.py
@@ -97,8 +97,9 @@ def export_isolated(cfg, out_dir):
         raise FileNotFoundError(f"no stamps patch file in {patch_files_dir(cfg)}: run the stamps step first")
 
     # Which objects: every cut of export.apply (cut*_pass columns, in_region, mask_pass).
+    check_patch_tables(tables, cfg["export"]["apply"])
     table = pd.concat([pd.read_parquet(f) for f in tables], ignore_index=True)
-    final = table[selection(table, cfg["export"]["apply"])].reset_index(drop=True)
+    final = table[selection(table, cfg["export"]["apply"], "the stamps patch tables")].reset_index(drop=True)
     N = len(final)
     row_of = {int(o): k for k, o in enumerate(final["object_id"])}
     log(f"export isolated: {N:,} objects pass {cfg['export']['apply']} (of {len(table):,} rows in the patch files)")
