@@ -153,12 +153,14 @@ def export_eval(cfg, cache, out=None):
         rows = np.load(p)["rows"].astype(np.int64)
         have = set(pq.read_schema(cfg.dataset_dir(dset) / "meta.parquet").names)
         ra, dec = ("euclid_ra", "euclid_dec") if dset == "d2" and "euclid_ra" in have else ("ra", "dec")
-        cols = ["object_id", "tract", "patch", "x_tract", "y_tract", ra, dec]
+        # D2 rows are Euclid targets: their id is euclid_object_id (no object_id column)
+        oid = "object_id" if "object_id" in have else "euclid_object_id"
+        cols = [oid, "tract", "patch", "x_tract", "y_tract", ra, dec]
         miss = [c for c in cols if c not in have]
         if miss:
             raise RuntimeError(f"{dset} metadata lacks {miss}")
         m = data.Store(cfg.dataset_dir(dset), cols, shared=True).meta.iloc[rows].reset_index(drop=True)
-        t = m[cols].rename(columns={ra: "ra", dec: "dec"})
+        t = m[cols].rename(columns={ra: "ra", dec: "dec", oid: "object_id"})
         t.insert(0, "dataset", f"{dset}_{sp}")
         t.insert(1, "row", rows)
         t.insert(2, "d1_row", rows if dset == "d1" else -1)
