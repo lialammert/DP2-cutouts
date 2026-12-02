@@ -2877,6 +2877,19 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert "contamination" in r["d2_val"]["models"]["NoRecon"] and "cov90" in \
             r["d1_val"]["models"]["Oracle"]["coverage"]["e1"]
         assert set(r["d2_val"]["paired"]) == {"Oracle-B", "NoRecon-B"}
+        # shape_thresholds (2026-12-02): cumulative S/N_i cuts on the same caches; at threshold 0 it is shape_compare
+        spec = importlib.util.spec_from_file_location("shape_thresholds", d_ / "shape_thresholds.py")
+        mods["shape_thresholds"] = importlib.util.module_from_spec(spec)
+        sys.modules["shape_thresholds"] = mods["shape_thresholds"]
+        spec.loader.exec_module(mods["shape_thresholds"])
+        rt = mods["shape_thresholds"].run(c2, tmp_path / "b", tmp_path / "o", tmp_path / "n",
+                                          extra=[("B2", tmp_path / "b", "B")], snr=(0, 70), k=3, out=tmp_path,
+                                          sets=(("d2", "val"), ("d1", "val")))
+        t0 = rt["d2_val"][">=0"]
+        assert t0["share"] == 1.0 and set(t0["models"]) == {"B", "Oracle", "B2", "NoRecon"}
+        assert t0["models"]["NoRecon"]["e1"] == r["d2_val"]["models"]["NoRecon"]["all"]["e1"]
+        assert rt["d1_val"][">=70"]["n"] <= rt["d1_val"][">=0"]["n"]
+        assert (tmp_path / "shape_compare" / "shape_thresholds.json").exists()
     finally:
         for name in mods:
             sys.modules.pop(name, None)
