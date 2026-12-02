@@ -3397,6 +3397,18 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     # K2' on the frozen K1' (runs.k1 = the K1' run)
     raw["deblend"]["k2"] = dict(train=dict(batch_size=4))
     assert (train.train(MLConfig(raw=raw, path=cfg.path), "k2", max_steps=2) / "DONE").exists()
+    # robustness of K1' / K2' (2026-12-02): the same D2 targets encoded from the whole blend and from the masked central
+    from pathlib import Path
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "k1d_robustness", Path(__file__).parents[1] / "scripts" / "inspect" / "k1d_robustness.py")
+    kr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kr)
+    rob = kr.run(MLConfig(raw=raw, path=cfg.path), None, n=6, k1d="t_k1d", k2d="t_k2d", out=tmp_path / "rob")
+    r_ = rob["encoders"]["K1'"]
+    assert len(r_["latent"]["r2_mu_scene_vs_masked_per_dim"]) == raw["deblend"]["latent_dim"]
+    assert "chi2_scene_median" in r_["vis"] and "flux_ratio_scene_over_masked_median" in r_["rubin"]
+    assert (tmp_path / "rob" / "robustness.json").exists()
     # B': teacher on the whole blend
     raw["deblend"]["B"] = dict(json.loads(json.dumps(cfg.raw["deblend"].get("B") or {})), teacher_input="scene",
                                stats_batches=2, train=dict(batch_size=4, epochs=1))
