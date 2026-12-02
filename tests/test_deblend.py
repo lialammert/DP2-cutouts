@@ -3409,6 +3409,14 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     assert len(r_["latent"]["r2_mu_scene_vs_masked_per_dim"]) == raw["deblend"]["latent_dim"]
     assert "chi2_scene_median" in r_["vis"] and "flux_ratio_scene_over_masked_median" in r_["rubin"]
     assert (tmp_path / "rob" / "robustness.json").exists()
+    # gallery of K1' on whole blends
+    spec = importlib.util.spec_from_file_location(
+        "k1d_gallery", Path(__file__).parents[1] / "scripts" / "inspect" / "k1d_gallery.py")
+    kg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kg)
+    gal = kg.run(MLConfig(raw=raw, path=cfg.path), k1d="t_k1d", n=4, pool=6, out=tmp_path / "gal")
+    assert len(gal["rows"]) == 4 and len(gal["K1' scene"]["chi2"]) == 4
+    assert (tmp_path / "gal" / "k1d_gallery_p1.png").exists()
     # B': teacher on the whole blend
     raw["deblend"]["B"] = dict(json.loads(json.dumps(cfg.raw["deblend"].get("B") or {})), teacher_input="scene",
                                stats_batches=2, train=dict(batch_size=4, epochs=1))
