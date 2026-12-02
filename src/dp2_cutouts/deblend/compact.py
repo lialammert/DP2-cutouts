@@ -298,10 +298,8 @@ def open_scene(cfg, need_rows, train):
         return None
     mem = train and "d2" in (opt.get("in_memory") or [])
     if mem:
-        lim = memory_limit_bytes()
         size = len(np.unique(need)) * int(si["bytes_per_row"])
-        if lim is not None and size > float(opt.get("memory_fraction", 0.6)) * lim:
-            mem = False
+        mem = fits_in_memory(size, float(opt.get("memory_fraction", 0.6)), "d2 compact scene")
     return Side(d / "scene.npy", pos_of, need, mem, "d2 compact scene")
 
 
@@ -343,6 +341,22 @@ def build(cfg, which, workers=8):
 
 
 # ----------------------------------------------------------------------------- read side
+# Bytes already loaded in memory by this process (every Side opened in memory): the guards of the in-memory loads
+# count them, so that the sides of one job together stay under memory_fraction of its allocation (2026-12-03: B' on
+# 1 V100 / 10 cores, D2 euclid 10.1 GB + rubin 14.9 GB loaded, then the 20 GB scene side passed its own guard alone
+# and the job was OOM-killed).
+RESIDENT = {"bytes": 0}
+
+
+def fits_in_memory(size, frac, label):
+    lim = memory_limit_bytes()
+    if lim is None or RESIDENT["bytes"] + size <= frac * lim:
+        return True
+    print(f"{label}: {size / 1e9:.1f} GB to load + {RESIDENT['bytes'] / 1e9:.1f} GB already in memory > {frac:.0%} "
+          f"of the {lim / 1e9:.0f} GB this job may use: kept memory-mapped", flush=True)
+    return False
+
+
 def memory_limit_bytes():
     # Memory this job may use: Slurm's allocation (SLURM_MEM_PER_NODE, or SLURM_MEM_PER_CPU x cpus, in MB), the
     # job's own cgroup limit, else the node's available memory. (On Jean Zay the root cgroup files are not the job's:
@@ -401,6 +415,7 @@ class Side:
             pos = np.unique(pos_of_row[np.asarray(need_rows, np.int64)])
             t0 = time.time()
             self.arr = self.read_positions(pos)
+            RESIDENT["bytes"] += int(self.arr.nbytes)
             self.local = pos                         # position in the copy -> index in self.arr (searchsorted)
             print(f"{label}: {len(pos):,} rows loaded in memory ({self.arr.nbytes / 1e9:.1f} GB, "
                   f"{time.time() - t0:.0f} s)", flush=True)
@@ -503,10 +518,5 @@ def open_sides(cfg, which, need_rows, train):
     mem = train and which in (opt.get("in_memory") or [])
     if mem:
         size = len(np.unique(need)) * int(info["bytes_per_row"])
-        lim = memory_limit_bytes()
-        frac = float(opt.get("memory_fraction", 0.6))
-        if lim is not None and size > frac * lim:
-            print(f"{which}: {size / 1e9:.1f} GB to load > {frac:.0%} of the {lim / 1e9:.0f} GB this job may use: "
-                  "kept memory-mapped", flush=True)
-            mem = False
+        mem = fits_in_memory(size, float(opt.get("memory_fraction", 0.6)), f"{which} compact")
     return {s: Side(d / f"{s}.npy", pos_of, need, mem, f"{which} compact {s}") for s in info["sides"]}

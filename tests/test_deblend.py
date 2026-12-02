@@ -3495,3 +3495,15 @@ def test_psf_benchmark_bench_on_toy_d1(cfg, tmp_path):
     # conversions: a shear g -> distortion
     e1, e2 = pb.g_to_e(0.2, 0.0)
     assert abs(e1 - 0.4 / 1.04) < 1e-12 and e2 == 0
+
+
+def test_in_memory_guard_counts_what_is_already_loaded(monkeypatch):
+    # 2026-12-03, B' OOM-killed on 1 V100 / 10 cores: D2 euclid + rubin loaded (25 GB), then the 20 GB scene side
+    # passed its own guard alone. The guard now counts the bytes already in memory.
+    from dp2_cutouts.deblend import compact
+    monkeypatch.setattr(compact, "memory_limit_bytes", lambda: 40 * 10 ** 9)
+    monkeypatch.setitem(compact.RESIDENT, "bytes", 0)
+    assert compact.fits_in_memory(20 * 10 ** 9, 0.6, "t")
+    monkeypatch.setitem(compact.RESIDENT, "bytes", 25 * 10 ** 9)
+    assert not compact.fits_in_memory(20 * 10 ** 9, 0.6, "t")
+    assert compact.fits_in_memory(10 ** 6, 0.9, "t")
