@@ -33,12 +33,45 @@ MASKBITS_TYPE = pa.list_(pa.list_(pa.list_(pa.int32())))
 DROP = ["sky_window_x_tract", "sky_window_y_tract"]
 
 
-def selection(table, apply):
+def selection_column(name):
+    """Column of the patch tables that holds the decision of cut `name` of export.apply."""
+    return "in_region" if name == "in_region" else f"{name}_pass"
+
+
+def selection(table, apply, source="the table"):
+    """True for the rows that pass every cut of `apply`. A cut without its column is an error, not a rejection:
+    it means the table was made by an older version of the code or with other settings."""
+    missing = [selection_column(n) for n in apply if selection_column(n) not in table]
+    if missing:
+        raise KeyError(f"{source} has no column {missing} for the cuts in export.apply {list(apply)}: it was made "
+                       "before these cuts existed or with other settings. Recompute it (for the stamps patch "
+                       "files: delete their done_* marker and re-run the stamps step).")
     keep = np.ones(len(table), bool)
     for name in apply:
-        col = "in_region" if name == "in_region" else f"{name}_pass"
-        keep &= table[col].astype("boolean").fillna(False).to_numpy(dtype=bool)
+        keep &= table[selection_column(name)].astype("boolean").fillna(False).to_numpy(dtype=bool)
     return keep
+
+
+def check_patch_tables(paths, apply):
+    """
+    Every stamps patch table must hold the columns of the cuts in `apply`. Checked file by file, before the
+    tables are concatenated: after a concat, a column missing from one stale file would be filled with NaN and
+    silently reject all its objects.
+    """
+    import pyarrow.parquet as pq
+
+    need = [selection_column(n) for n in apply]
+    stale = {}
+    for p in paths:
+        names = set(pq.read_schema(p).names)
+        missing = [c for c in need if c not in names]
+        if missing:
+            stale[str(p)] = missing
+    if stale:
+        lines = "\n".join(f"  {p}: missing {m}" for p, m in stale.items())
+        raise RuntimeError(f"stale stamps patch files, made before the cuts in export.apply {list(apply)} "
+                           f"existed:\n{lines}\nDelete the matching done_<tract>_<patch>.txt markers and re-run the "
+                           "stamps step (MakeCutouts) to recompute them.")
 
 
 def image_column(st, bands, n, mmu_mask):
