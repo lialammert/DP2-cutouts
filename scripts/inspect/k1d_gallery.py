@@ -141,8 +141,10 @@ def run(cfg, k1d="dbl4_k1d", n=12, pool=200, out=None, seed=0):
     from dp2_cutouts.deblend import data, train
     d = Path(out or data.deblend_dir(cfg) / "diagnostics" / "k1d_gallery")
     d.mkdir(parents=True, exist_ok=True)
+    note("D2 val rows")
     rows = np.asarray(data.D2Batches(cfg, "val", 64, False, fields=("euclid",)).rows_all, np.int64)
     rows = np.sort(np.random.default_rng(seed).choice(rows, min(int(pool), len(rows)), replace=False))
+    note(f"reading {len(rows)} scenes")
     it = load_items(cfg, rows)
     note(f"{len(it['rows'])} D2 val galaxies read")
     sel, ratio = pick(it, int(n), seed)
@@ -157,6 +159,7 @@ def run(cfg, k1d="dbl4_k1d", n=12, pool=200, out=None, seed=0):
         if not (rd / "decoder_best.weights.h5").exists():
             note(f"{name}: no weights in {rd}, skipped")
             continue
+        note(f"{name}: encoding / decoding ({rd.name})")
         dec[name] = decode(cfg, rd, it, dl, se, n_e)
         dec[name]["metrics_s"] = metrics(it, dec[name]["s"])
         dec[name]["metrics_m"] = metrics(it, dec[name]["m"])
@@ -185,6 +188,7 @@ def run(cfg, k1d="dbl4_k1d", n=12, pool=200, out=None, seed=0):
 
 
 def main():
+    note("start (imports)")
     from dp2_cutouts.mlconfig import MLConfig
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
