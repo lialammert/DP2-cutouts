@@ -3162,6 +3162,10 @@ def test_hrvae_two_phases(cfg, tmp_path):
             r["t_hr1a_p2"]["central_shape"]["e1"]["n"] < 3
         assert r["t_hr1a_cen"]["d1_control"]["max_er_sigma"]["median"] == 0
         assert r["t_hr1a_p1"]["options"]["residual_input"] == "raw"
+        # evaluation by chunks (cuDNN failure on a 320-example eager call, 2026-12-02): same numbers
+        mods["hrvae_residual_check"].Chunked.__init__.__defaults__ = (4,)
+        r4 = mods["hrvae_phase_eval"].run(MLConfig(raw=raw, path=cfg.path), runs[2:3], n=6, n_d1=2, tag="test4")
+        assert np.isclose(r4["t_hr1a_p2"]["nll"]["scene"]["mean"], r["t_hr1a_p2"]["nll"]["scene"]["mean"], rtol=1e-4)
     finally:
         for name in mods:
             sys.modules.pop(name, None)

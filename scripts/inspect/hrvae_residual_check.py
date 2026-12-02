@@ -54,10 +54,42 @@ def load(cfg, n_d2, n_d1):
         n = len(x[f"{h}_e_in"])
         x[f"{h}_eps_c"] = np.zeros((n, s["d"]), np.float32)
         x[f"{h}_eps_r"] = np.zeros((n, int(m.get("d_r", 32))), np.float32)
-    model(x)
+    model({k: v[:2] for k, v in x.items()})          # build on 2 examples (a 320-example eager call failed in cuDNN)
     for name in ("enc_c", "enc_r", "dec_c", "dec_r"):
         getattr(model, name).load_weights(str(rd / f"{name}_best.weights.h5"))
     return model, x, comp, rd, s
+
+
+class Chunked:
+    # the model evaluated by chunks of `size` examples per half (and its decoders): eager calls on hundreds of
+    # examples stopped in cuDNN (CUDNN_STATUS_EXECUTION_FAILED, job 1098520, 2026-12-02); numpy outputs
+    def __init__(self, model, size=32):
+        self._m, self._s = model, int(size)
+
+    def __getattr__(self, k):
+        v = getattr(self._m, k)
+        return _ChunkFn(v, self._s) if k in ("dec_c", "dec_r") else v
+
+    def __call__(self, x, training=False):
+        pref = [p for p in ("d2_", "d1_") if p + "e_in" in x] or [""]
+        out = {}
+        for p in pref:
+            sub = {k: v for k, v in x.items() if k.startswith(p)} if p else dict(x)
+            n = len(sub[p + "e_in"])
+            parts = [self._m({k: v[s:s + self._s] for k, v in sub.items()}, training=training)
+                     for s in range(0, n, self._s)]
+            for k in parts[0]:
+                out[k] = np.concatenate([np_(o[k]) for o in parts])
+        return out
+
+
+class _ChunkFn:
+    def __init__(self, f, size):
+        self.f, self.s = f, size
+
+    def __call__(self, z):
+        parts = [self.f(z[s:s + self.s]) for s in range(0, len(z), self.s)]
+        return tuple(np.concatenate([np_(p[j]) for p in parts]) for j in range(len(parts[0])))
 
 
 def np_(v):

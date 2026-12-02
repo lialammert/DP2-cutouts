@@ -150,6 +150,7 @@ def run(cfg0, runs, n=256, n_d1=64, tag="phases"):
     for r in runs:
         cfg = MLConfig(raw=apply_overrides(cfg0.raw, [f"deblend.runs.hr1a={r}"]), path=cfg0.path)
         model, x, comp, rd, s = rc.load(cfg, n, n_d1)
+        model = rc.Chunked(model)
         if X is None:
             X, C = x, comp
         res[r], imgs[r] = evaluate(model, X, C, meta, cfg)
