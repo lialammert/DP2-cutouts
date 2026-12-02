@@ -16,10 +16,12 @@
 #                       green   matched to a VIS detection (same detector on the unmasked VIS stamp, Gaussian VIS PSF;
 #                               positions moved into the Rubin frame through the target's catalogue positions in both
 #                               stamps, 0.1" / 0.2"): an unrecognized blend confirmed by Euclid;
-#                       violet  no VIS detection although Euclid should see it: expected VIS S/N = kappa x its Rubin
-#                               residual S/N >= 2 x --det-thresh, kappa = VIS / Rubin significance of the target itself
-#                               (same galaxy in both, a per-stamp depth ratio): a false detection (subtraction artefact);
-#                       orange  no VIS detection and below that: possibly real but under Euclid's depth (unconfirmable);
+#                       violet  not confirmed by Euclid despite a high estimated detectability: estimated VIS S/N =
+#                               kappa x its Rubin residual S/N >= 2 x --det-thresh, kappa = VIS / Rubin significance of
+#                               the TARGET (a per-stamp depth ratio). Caveat: it assumes the neighbour has the target's
+#                               colour and size; a neighbour much redder than the target can be real and missed by VIS,
+#                               so violet is not a proof of a false detection (Anna, 2026-12-02);
+#                       orange  not confirmed by Euclid, low estimated detectability (cannot be confirmed by VIS);
 #   VIS observed      neighbour masks outlined in red, the VIS detections (black x); A, B VIS: their VIS draw means
 #                     (K1's decoder).
 # Targets resolved in VIS only (--min-res: resolution factor R2 = 1 - sigma_PSF^2 / sigma_obs^2 of the adaptive
@@ -43,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ab_common as ac  # noqa: E402
 
 C_TXT, C_T, C_KNOWN = "#191919", "#00b894", "#191919"
-C_CLASS = dict(euclid="#008a17", false="#6a4ce2", below="#f2a600")
+C_CLASS = dict(euclid="#008a17", unconf_high="#6a4ce2", unconf_low="#f2a600")
 
 
 def stretch(img, top, soft):
@@ -122,8 +124,8 @@ def local_max(smap, xy, r=2):
 
 def classify(res_det, blend_det, vis_det_r, kappa, radius_px, thresh):
     # residual detections that match no detection of the blend (new), each classified against Euclid:
-    # "euclid" (a VIS detection within the radius), "false" (none, although kappa x its Rubin S/N >= 2 thresh), "below"
-    # (none, and Euclid would not reach it) -> list of (x, y, class)
+    # "euclid" (a VIS detection within the radius), "unconf_high" (none, although the estimated VIS S/N kappa x its
+    # Rubin S/N >= 2 thresh), "unconf_low" (none, low estimated detectability) -> list of (x, y, class)
     known = np.zeros(len(res_det), bool)
     for a, _, _ in ac.match(res_det[:, :2], blend_det[:, :2], radius_px):
         known[a] = True
@@ -136,7 +138,7 @@ def classify(res_det, blend_det, vis_det_r, kappa, radius_px, thresh):
         if conf[k]:
             cls = "euclid"
         else:
-            cls = "false" if np.isfinite(kappa) and kappa * snr >= 2 * thresh else "below"
+            cls = "unconf_high" if np.isfinite(kappa) and kappa * snr >= 2 * thresh else "unconf_low"
         out.append((x, y, cls))
     return out
 
@@ -242,7 +244,8 @@ def run(cache, split="val", n=8, min_snr=80.0, max_q=0.5, max_err=0.08, select="
                 for k_, col in C_CLASS.items():
                     mark(ax, np.array([(x, y) for x, y, q in cl if q == k_]).reshape(-1, 2), col, ms=7, mew=1.4)
                 nc = {k_: sum(q == k_ for _, _, q in cl) for k_ in C_CLASS}
-                ax.set_xlabel(f"new: {nc['euclid']} in Euclid, {nc['false']} false, {nc['below']} below Euclid depth"
+                ax.set_xlabel(f"new: {nc['euclid']} in Euclid, not in Euclid: {nc['unconf_high']} high / "
+                              f"{nc['unconf_low']} low est. detectability"
                               f"\n$\\kappa$ (VIS / Rubin S/N) {kappa:.2f}", fontsize=5.5, color=C_TXT, labelpad=2)
             elif key == "vis":
                 side = "e"
@@ -276,8 +279,9 @@ def run(cache, split="val", n=8, min_snr=80.0, max_q=0.5, max_err=0.08, select="
                  f"deblends and generated VIS: mean over the draws. Catalogue target +; VIS masks red. Detection "
                  f"({det_thresh:g}$\\sigma$, PSF-matched filter): black x = Rubin detections of the blend (also drawn on "
                  f"the residuals) / VIS detections on the VIS stamp; new residual detections: green = confirmed by a "
-                 f"VIS detection, violet = false (Euclid should see it: $\\kappa$ S/N$_{{res}} \\geq$ "
-                 f"{2 * det_thresh:g}), orange = below Euclid's depth (unconfirmable).",
+                 f"VIS detection, violet = not confirmed by Euclid despite a high estimated detectability ($\\kappa$ "
+                 f"S/N$_{{res}} \\geq$ {2 * det_thresh:g}, $\\kappa$ = VIS / Rubin S/N of the target: assumes the "
+                 f"neighbour's colour), orange = not confirmed, low estimated detectability.",
                  fontsize=7, color=C_TXT, x=0.01, ha="left", wrap=True)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
     out = Path(out or Path(cache) / "shape_compare" / "figures" / f"shape_gallery_d2_{split}.pdf")
