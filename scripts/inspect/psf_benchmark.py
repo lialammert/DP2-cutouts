@@ -554,20 +554,22 @@ def relation(x, y):
 
 
 def boot_relation(x, y, rng, n_boot=300):
-    # relation() plus bootstrap 95 % intervals of R^2 and of the Theil-Sen slope
+    # relation() plus 95 % intervals: R^2 by bootstrap (vectorised, cheap); the Theil-Sen slope by its own
+    # distribution-free interval (scipy.stats.theilslopes, Sen 1968) instead of a bootstrap of it (2026-12-02: 300
+    # Theil-Sen fits on ~2000 galaxies per comparison, 2 M pair slopes each, made the step-2 analysis take ~1 h)
+    from scipy.stats import theilslopes
     r = relation(x, y)
     ok = np.isfinite(x) & np.isfinite(y)
     x, y = x[ok], y[ok]
     if len(x) < 20:
         return r
-    bs = []
-    for _ in range(int(n_boot)):
-        i = rng.integers(0, len(x), len(x))
-        b = relation(x[i], y[i])
-        bs.append((b.get("R2", np.nan), b.get("slope_theil_sen", np.nan)))
-    bs = np.asarray(bs, float)
-    r["R2_ci"] = [float(v) for v in np.nanpercentile(bs[:, 0], [2.5, 97.5])]
-    r["slope_theil_sen_ci"] = [float(v) for v in np.nanpercentile(bs[:, 1], [2.5, 97.5])]
+    i = rng.integers(0, len(x), (int(n_boot), len(x)))
+    xb, yb = x[i], y[i]
+    ss = np.sum((yb - yb.mean(1, keepdims=True)) ** 2, 1)
+    r2 = np.where(ss > 0, 1 - np.sum((yb - xb) ** 2, 1) / np.where(ss > 0, ss, 1), np.nan)
+    r["R2_ci"] = [float(v) for v in np.nanpercentile(r2, [2.5, 97.5])]
+    ts = theilslopes(y, x, alpha=0.95)
+    r["slope_theil_sen_ci"] = [float(ts[2]), float(ts[3])]
     return r
 
 
