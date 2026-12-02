@@ -2905,6 +2905,14 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
                       cal_edges=(0, 1e9), sets=(("d2", "val"), ("d1", "val")))
         assert set(rc_["sets"]["d2_val"]["models"]) == {"B", "Oracle", "NoRecon"} and "transfer_d1_to_d2" in rc_
         assert (tmp_path / "shape_compare" / "figures" / "shape_pred_vs_ref_d2_val_calibrated.png").exists()
+        # shape_gallery (2026-12-02): rows picked from the cache, no cut on the toy data
+        spec = importlib.util.spec_from_file_location("shape_gallery", d_ / "shape_gallery.py")
+        mods["shape_gallery"] = importlib.util.module_from_spec(spec)
+        sys.modules["shape_gallery"] = mods["shape_gallery"]
+        spec.loader.exec_module(mods["shape_gallery"])
+        pg = mods["shape_gallery"].run(tmp_path / "b", "val", n=3, min_snr=0, min_e=0, max_err=1.0,
+                                       out=tmp_path / "gallery.png")
+        assert pg is not None and pg.exists()
     finally:
         for name in mods:
             sys.modules.pop(name, None)
