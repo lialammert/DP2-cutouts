@@ -2914,8 +2914,9 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         pg = sg.run(tmp_path / "b", "val", n=3, min_snr=0, max_q=1.0, max_err=1.0, out=tmp_path / "gallery.pdf")
         assert pg is not None and pg.exists() and pg.with_suffix(".png").exists()
         assert abs(sg.axis_ratio(0.6, 0.0) - 0.5) < 1e-9
-        known, new = sg.split_new(np.array([[10.0, 10.0], [30.0, 30.0]]), np.array([[10.5, 10.0]]), 3.0)
-        assert len(known) == 1 and len(new) == 1 and new[0, 0] == 30.0
+        res = np.array([[10.0, 10.0, 9.0], [30.0, 30.0, 8.0], [5.0, 40.0, 30.0], [40.0, 5.0, 6.0]])
+        cl = sg.classify(res, np.array([[10.5, 10.0, 20.0]]), np.array([[30.5, 30.0]]), 0.5, 3.0, 5.0)
+        assert [q for _, _, q in cl] == ["euclid", "unconf_high", "unconf_low"]     # (10, 10) matches the blend: not new
     finally:
         for name in mods:
             sys.modules.pop(name, None)
@@ -3327,3 +3328,47 @@ def test_hrvae_residual_check_runs(cfg, tmp_path):
     finally:
         for name in mods:
             sys.modules.pop(name, None)
+
+
+def test_bprime_k1d_k2d_bd(cfg, tmp_path):
+    # B' (2026-12-02, Anna): K1' = K1's VAE on mixed batches (D2 whole VIS blend -> masked central, D1 isolated ->
+    # isolated), loss 0.5 / 0.5 per half; K2' = the k2 stage on the frozen K1'; B' = the B stage on K1' with the D2
+    # teacher reading the whole VIS blend (teacher_input scene); the D1 replay unchanged
+    from keras import ops
+
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    _partner_table(cfg)
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"].update(k1d="t_k1d", k1="t_k1d", k2="t_k2d", B="t_bd")
+    raw["deblend"]["k1d"] = dict(embed_proj=16, weight_d2=0.5, d1_batch_size=4, kl_warmup_frac=0.1,
+                                 train=dict(batch_size=4, epochs=1))
+    c = MLConfig(raw=raw, path=cfg.path)
+    rd = train.train(c, "k1d", max_steps=2)
+    assert (rd / "DONE").exists() and (rd / "encoder_best.weights.h5").exists()
+    st = train.settings(c, "k1d")
+    st["_run_dir"] = str(tmp_path)
+    model, (tr, va), _, _ = train.build(c, "k1d", st, 0, {})
+    x, _ = tr[0]
+    # D2 input = the whole scene (hrdata), target = the masked central; D1 unchanged
+    assert {"d2_e_in", "d2_e_flux", "d2_e_w", "d2_e_scene", "d1_e_in", "d1_e_flux"} <= set(x)
+    # (the toy D2 has no euclid_flux_unmasked: there the scene equals the masked central; d2_e_scene marks the hr path)
+    t = model.loss_terms(x, model(x, training=False))
+    tot = float(ops.convert_to_numpy(t["total_loss"]))
+    parts = [float(ops.convert_to_numpy(t[k])) for k in ("nll_d2", "kl_d2", "nll_d1", "kl_d1")]
+    assert abs(tot - 0.5 * (parts[0] + parts[1] + parts[2] + parts[3])) < 1e-3 * abs(tot) + 1e-3
+    # K2' on the frozen K1' (runs.k1 = the K1' run)
+    raw["deblend"]["k2"] = dict(train=dict(batch_size=4))
+    assert (train.train(MLConfig(raw=raw, path=cfg.path), "k2", max_steps=2) / "DONE").exists()
+    # B': teacher on the whole blend
+    raw["deblend"]["B"] = dict(json.loads(json.dumps(cfg.raw["deblend"].get("B") or {})), teacher_input="scene",
+                               stats_batches=2, train=dict(batch_size=4, epochs=1))
+    cb = MLConfig(raw=raw, path=cfg.path)
+    rb = train.train(cb, "B", max_steps=2)
+    assert (rb / "DONE").exists()
+    sb = train.settings(cb, "B")
+    sb["_run_dir"] = str(tmp_path / "b")
+    mb, (trb, _), _, _ = train.build(cb, "B", sb, 0, {"k1": train.dep_dir(cb, "k1")})
+    xb, _ = trb[0]
+    assert "d2_e_scene" in xb and "d1_e_in" in xb
+    np.testing.assert_allclose(np.asarray(xb["d2_e_in"]).shape, np.asarray(xb["d2_e_flux"]).shape[:-1] + (2,))

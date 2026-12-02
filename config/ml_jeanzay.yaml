@@ -356,7 +356,8 @@ deblend:
   # input, the extra encoder updates and the amplitude / morphology factorisation are dropped (their runs kept).
   runs: {rubin_vae: dbl2_rubin_vae_flat8_mlphead, k1: dbl3_k1, k2: dbl3_k2, A: dbl3_runA, B: dbl3_runB, c1: dbl3_c1,
          c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12, b2: dbl3_b2, b3: dbl3_b3,
-         a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon, dvreal: dbl3_dvreal, hr1a: hr_1a}
+         a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon, dvreal: dbl3_dvreal, hr1a: hr_1a,
+         k1d: dbl4_k1d}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
     max_queued: 32                 # jobs of the user in the GPU QoS before the campaign waits (the dev QoS refused
@@ -449,6 +450,15 @@ deblend:
        train: {gpus: 4, global_clipnorm: 5.96e+4}}           # pilot: Q50 1.5e4, Q99 9.4e4, max 1.5e5
   # K2, A, B dbl3 (2026-11-30): global_clipnorm = steady Q95 of their dbl3 pilots (jobs 1000868-1000870, 300
   # unclipped updates on 1 V100 each, from dbl3_k1; scripts/inspect/clip_thresholds.py); dbl2 values in brackets.
+  # K1' (2026-12-02, Anna; by hand: dp2-ml <cfg> deblend-train k1d): K1's architecture and settings (flat8, embed
+  # 128, beta 1, KL warm-up 10 %, 4 GPUs, peak lr 2e-4, warm-up 2 %, cosine to 1 %) on mixed batches: per update
+  # 128 D2 (whole VIS blend -> masked central) + 384 D1 (isolated -> isolated) = K1's 512, loss 0.5 / 0.5 per half
+  # (models.K1DModel). An epoch = one pass over D2 train (~695 updates): 53 epochs ~ K1's 36 580 updates (each D2
+  # blend seen ~53 times, each D1 galaxy ~15 times against K1's 20). global_clipnorm: K1's until the K1' pilot.
+  # K2' / B': the k2 / B stages with deblend.runs.k1 = the K1' run (and B.teacher_input scene for B').
+  k1d: {beta: 1.0, kl_warmup_frac: 0.1, encoder: flat8, embed_proj: 128, weight_d2: 0.5, d1_batch_size: 384,
+        train: {gpus: 4, batch_size: 32, learning_rate: 2.0e-4, lr_scaling: none, epochs: 53,
+                global_clipnorm: 5.96e+4}}
   k2: {train: {gpus: 1, global_clipnorm: 2.985e+5}}          # [3.76e5] 1 GPU (2026-11-28): 4 V100 on one node waited
                                                              # ~10 h behind the single-GPU jobs of the queue
   # K12 (2026-11-30, Anna; trained by hand, outside the campaign): joint fine-tuning of the teacher from the best
@@ -471,7 +481,7 @@ deblend:
       stats_batches: 100, encoder: flat8, train: {epochs: 60, global_clipnorm: 10.59}}  # [11.9] energy score of
                                                                          # 8 dropout draws against one K1 draw
   B: {context: 128, hidden: [128, 128, 128, 128, 128], time_dim: 32, standardise: true, stats_batches: 100,
-      replay: true, lambda_replay: 1.0, ema: 0.999, val_triplets: 8, encoder: flat8,
+      replay: true, lambda_replay: 1.0, ema: 0.999, val_triplets: 8, encoder: flat8, teacher_input: central,
       train: {epochs: 60, global_clipnorm: 7.5}}                 # [13.3] 2026-11-30: 7.5 = steady Q95 of the run
                                        # itself (epochs 7-10 of job 1003857: Q50 5.3, Q95 6.7-7.5); the pilot's 2.113 (its
                                        # 300 first updates, median 0.47) clipped every update. Restarted from zero.

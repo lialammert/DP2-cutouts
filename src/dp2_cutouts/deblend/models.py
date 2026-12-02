@@ -255,6 +255,60 @@ class ImageVAE(Tracked):
         return super().train_step((tv, ntv, ov, mv), data)
 
 
+# ----------------------------------------------------------------------------- K1' (deblending Euclid VAE)
+class K1DModel(Tracked):
+    # K1' (2026-12-02, Anna): the Euclid VAE of K1 (same encoder, 32-D diagonal posterior, decoder, likelihood and
+    # beta) trained under a deblending constraint, on mixed batches:
+    #   D1 (d1_*): the isolated VIS stamp (neighbours sky-filled, as K1) -> the same stamp;
+    #   D2 (d2_*): the whole VIS blend (central + companion, the foreign sources sky-filled and out of the likelihood:
+    #       hrdata.d2_items) -> the masked central E_c (the companion's segment sky-filled, weight 0 there).
+    # L = weight_d2 (NLL_D2 + beta KL_D2) + (1 - weight_d2) (NLL_D1 + beta KL_D1), means per half: the two data sets
+    # contribute equally whatever their share of the batch. Saved as encoder / decoder, read back as K1 by K2', B'.
+    def __init__(self, n, scale, d=32, beta=1.0, seed=0, res_hidden=0, arch="conv", head_hidden=0, proj=0,
+                 weight_d2=0.5, **kw):
+        super().__init__(**kw)
+        self.encoder = ImageEncoder(d, res_hidden=res_hidden, arch=arch, head_hidden=head_hidden, side="euclid",
+                                    proj=proj, name="encoder")
+        self.decoder = ConvDecoder(n, 1, name="decoder")
+        self.scale = _t(scale)
+        self.beta = float(beta)
+        self.weight_d2 = float(weight_d2)
+        self.kl_warmup = 0
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "nll_d2", "nll_d1", "kl_d2", "kl_d1", "chi2_d2", "chi2_d1", "beta_eff",
+                             "active_dims"])
+
+    def call(self, x, training=False):
+        out = {}
+        for name in ("d2", "d1"):
+            p = name + "_"
+            if p + "e_in" not in x:
+                continue
+            mu, lv = self.encoder(x[p + "e_in"], training=training)
+            eps = x.get(p + "eps_z")
+            z = draw_diag(mu, lv, eps, self.seed_gen, training) if (training or eps is not None) else mu
+            out[f"mu_{name}"], out[f"log_var_{name}"] = mu, lv
+            out[f"mean_{name}"] = self.decoder(z) * self.scale
+        return out
+
+    def loss_terms(self, x, out, training=False):
+        beta = self.beta * ramp(self.n_updates, self.kl_warmup) if training else self.beta
+        t, total, mus = {}, 0.0, []
+        for name, w in (("d2", self.weight_d2), ("d1", 1.0 - self.weight_d2)):
+            if f"mean_{name}" not in out:
+                continue
+            p = name + "_"
+            t[f"nll_{name}"] = ops.mean(gaussian_nll(x[p + "e_flux"], out[f"mean_{name}"], x[p + "e_w"]))
+            t[f"kl_{name}"] = ops.mean(kl_diag_std(out[f"mu_{name}"], out[f"log_var_{name}"]))
+            t[f"chi2_{name}"] = ops.mean(chi2_per_pixel(x[p + "e_flux"], out[f"mean_{name}"], x[p + "e_w"]))
+            total = total + w * (t[f"nll_{name}"] + beta * t[f"kl_{name}"])
+            mus.append(out[f"mu_{name}"])
+        t["total_loss"] = total
+        t["beta_eff"] = ops.convert_to_tensor(beta, "float32")
+        t["active_dims"] = active_dims(ops.concatenate(mus, axis=0))
+        return t
+
+
 # ----------------------------------------------------------------------------- factorised amplitude / morphology
 class AmpHead(keras.Model):
     # Shared encoder features -> (mu_a, log var_a) of the per-band log-amplitudes; one Dense (2 bands).

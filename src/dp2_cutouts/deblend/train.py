@@ -57,14 +57,15 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      AuxHead, ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel,
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
-                     RunDVRealModel, HRVAE1AModel, hr1a_options)
+                     RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
 
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
-               boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss")
+               boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss",
+               k1d="val_total_loss")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -516,6 +517,8 @@ def val_noise(stage, s):
         return dict(d1=dict(eps_z=("normal", (d,)), eps_a=("normal", (int(m.get("amp_bands", 6)),))))
     if stage in ("rubin_vae", "k1", "k2", "c1", "k12"):
         return dict(d1=dict(eps_z=("normal", (d,))))
+    if stage == "k1d":
+        return dict(d2=dict(eps_z=("normal", (d,))), d1=dict(eps_z=("normal", (d,))))
     if stage in ("A", "a2"):
         sp = dict(eps_t=("normal", (d,)), a_masks=("uniform", (int(m.get("val_draws", 32)), int(m.get("embed", 128)))))
         return dict(d2=sp, d1=sp)
@@ -552,7 +555,9 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     vkw = {k: v for k, v in kw.items() if k != "block"}
     shp = s["model"].get("aux") == "shape" or bool(s["model"].get("shape_targets"))
     geo = bool(s["model"].get("geometry"))
-    hr = s["stage"] == "hr1a"
+    # the whole D2 VIS scene (hrdata.d2_items: e_in = central + companion, foreign sources sky-filled): HR-VAE, K1'
+    # (its D2 input) and B' (teacher_input scene: its D2 teacher targets K1'(whole blend))
+    hr = s["stage"] in ("hr1a", "k1d") or str(s["model"].get("teacher_input", "central")) == "scene"
     from . import geometry as geo_
     if which == "d1":
         cols = tuple(data.train_columns(cfg, "d1")) + (data.SHAPE_COLUMNS if shp else ()) + \
@@ -695,6 +700,15 @@ def build(cfg, stage, s, seed, deps):
                          head_hidden=int(m.get("head_hidden") or 0), proj=int(m.get("embed_proj") or 0), name="k1")
         subs = dict(encoder=model.encoder, decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
+    elif stage == "k1d":
+        # K1' (2026-12-02, Anna): K1's architecture and settings on mixed batches, D2 whole VIS blend -> masked
+        # central, D1 isolated -> isolated (models.K1DModel); Euclid only on both halves
+        s["fields"], s["d2_fields"] = ("euclid",), ("euclid",)
+        model = K1DModel(n_e, se, d, float(m.get("beta", 1.0)), seed, int(m.get("latent_res_hidden") or 0),
+                         str(m.get("encoder") or "conv"), head_hidden=int(m.get("head_hidden") or 0),
+                         proj=int(m.get("embed_proj") or 0), weight_d2=float(m.get("weight_d2", 0.5)), name="k1d")
+        subs = dict(encoder=model.encoder, decoder=model.decoder)
+        loaders = _loaders(cfg, s, "mixed", seed, noise=noise)
     elif stage == "k12":
         # Joint fine-tuning of the teacher (2026-11-30): K1's encoder and K2's Rubin decoder from their best
         # checkpoints (read only: this run writes its own weights), K1's VIS decoder frozen.
@@ -713,6 +727,11 @@ def build(cfg, stage, s, seed, deps):
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
     elif stage in ("A", "B"):
         enc = load_k1_encoder(cfg, deps["k1"], d)
+        if str(m.get("teacher_input", "central")) not in ("central", "scene"):
+            raise ValueError(f"deblend.{stage}.teacher_input must be central or scene")
+        # teacher_input scene (B', 2026-12-02): the D2 teacher reads the whole VIS blend (d2_e_in from
+        # hrdata.d2_items) instead of the masked central; the D1 replay is unchanged
+        print(f"deblend {stage}: teacher input on D2 = {m.get('teacher_input', 'central')}", flush=True)
         loaders = _loaders(cfg, s, replay, seed, noise=noise)
         st_ = shared_k1_stats(cfg, enc, deps["k1"], loaders[0], int(m.get("stats_batches", 100))) \
             if m.get("standardise", True) else None
