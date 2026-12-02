@@ -80,13 +80,16 @@ def psf_maps(d):
     R = np.load(d / "psf_bands_eval.npz")
     V = np.load(d / "vis_psf_eval.npz")
     ib = list(R["bands"]).index("i")
-    rk = {(str(a), int(b)): i for i, (a, b) in enumerate(zip(datasets_of(R), R["row"])) if R["ok"][i, ib]}
-    vk = {(str(a), int(b)): i for i, (a, b) in enumerate(zip(datasets_of(V), V["row"])) if V["ok"][i]}
-    J = np.nanmedian(R["wcs_jacobian_arcsec"][:, ib], axis=0)
+    # every array read ONCE (an NpzFile decompresses the whole array at each item access: 2026-12-02, job 1138923
+    # spent its time re-reading the 309 MB Rubin file once per galaxy)
+    r_ok, v_ok = np.asarray(R["ok"])[:, ib], np.asarray(V["ok"])
+    kern, vpsf = np.asarray(R["kernel"][:, ib], np.float64), np.asarray(V["psf"], np.float64)
+    rk = {(str(a), int(b)): i for i, (a, b) in enumerate(zip(datasets_of(R), np.asarray(R["row"]))) if r_ok[i]}
+    vk = {(str(a), int(b)): i for i, (a, b) in enumerate(zip(datasets_of(V), np.asarray(V["row"]))) if v_ok[i]}
+    J = np.nanmedian(np.asarray(R["wcs_jacobian_arcsec"])[:, ib], axis=0)
     if not (J[0, 0] < 0 and J[1, 1] > 0):
         raise RuntimeError(f"unexpected Rubin frame {J.tolist()}")
-    return {k: (R["kernel"][rk[k], ib].astype(np.float64), V["psf"][vk[k]].astype(np.float64))
-            for k in rk if k in vk}
+    return {k: (kern[rk[k]], vpsf[vk[k]]) for k in rk if k in vk}
 
 
 def cache_keys(p, names):
@@ -120,13 +123,19 @@ def measure(job):
     return out
 
 
+_POOL = None
+
+
 def _pool_map(jobs, workers):
+    # one process pool for the whole run (spawning it per batch re-imported GalSim / ngmix and recompiled numba)
+    global _POOL
     if workers <= 1 or len(jobs) < 16:
         return [measure(j) for j in jobs]
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor
-    with ProcessPoolExecutor(int(workers), mp_context=mp.get_context("spawn")) as ex:
-        return list(ex.map(measure, jobs, chunksize=16))
+    if _POOL is None:
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+        _POOL = ProcessPoolExecutor(int(workers), mp_context=mp.get_context("spawn"))
+    return list(_POOL.map(measure, jobs, chunksize=16))
 
 
 def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=None, chunk=32):
