@@ -375,7 +375,7 @@ def vis_psf(targets, out, cache, max_tile_deg=0.45, good_arcsec=1.0):
         if gals:
             visit(j, gals)
     res["dist_arcsec"][~res["ok"]] = np.nan
-    keys = {c: t[c].to_numpy() for c in ("dataset", "row") if c in t}
+    keys = {c: (t[c].to_numpy().astype(str) if c == "dataset" else t[c].to_numpy()) for c in ("dataset", "row") if c in t}
     np.savez_compressed(out, object_id=t["object_id"].to_numpy(np.int64), d1_row=t["d1_row"].to_numpy(np.int64),
                         **keys, **res, meta=json.dumps(dict(source="Euclid Q1 MER CATALOG-PSF-VIS (IRSA S3, ranged reads)",
                                                     pixel_arcsec=0.1, frame="tile: x west, y north", stamp=21)))

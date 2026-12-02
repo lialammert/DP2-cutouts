@@ -66,13 +66,22 @@ def note(msg):
 
 
 # ----------------------------------------------------------------------------- inputs
+def datasets_of(z, d1="d1_test", d2="d2_val"):
+    # the dataset of every row of a PSF file; the first vis_psf_eval.npz (2026-12-02) stored it as an object array,
+    # which numpy does not load without pickle: rebuilt from d1_row (the D1 row for D1, -1 for D2)
+    try:
+        return np.asarray(z["dataset"]).astype(str)
+    except ValueError:
+        return np.where(np.asarray(z["d1_row"]) >= 0, d1, d2)
+
+
 def psf_maps(d):
     # {(dataset, row): (Rubin i kernel, VIS psf)} for the galaxies whose two PSFs are valid
     R = np.load(d / "psf_bands_eval.npz")
     V = np.load(d / "vis_psf_eval.npz")
     ib = list(R["bands"]).index("i")
-    rk = {(str(a), int(b)): i for i, (a, b) in enumerate(zip(R["dataset"], R["row"])) if R["ok"][i, ib]}
-    vk = {(str(a), int(b)): i for i, (a, b) in enumerate(zip(V["dataset"], V["row"])) if V["ok"][i]}
+    rk = {(str(a), int(b)): i for i, (a, b) in enumerate(zip(datasets_of(R), R["row"])) if R["ok"][i, ib]}
+    vk = {(str(a), int(b)): i for i, (a, b) in enumerate(zip(datasets_of(V), V["row"])) if V["ok"][i]}
     J = np.nanmedian(R["wcs_jacobian_arcsec"][:, ib], axis=0)
     if not (J[0, 0] < 0 and J[1, 1] > 0):
         raise RuntimeError(f"unexpected Rubin frame {J.tolist()}")
