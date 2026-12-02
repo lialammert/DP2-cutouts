@@ -41,7 +41,13 @@
 #            0.01 where the native measurement works; the native REGAUSS is kept (vis_REGAUSS_native). ngmix and the
 #            raw moments stay on the native grid. Summaries also on the galaxies valid for every estimator (common),
 #            with bootstrap 95 % intervals of R^2 and of the Theil-Sen slope.
+#   export-eval  (Jean Zay, CPU) the galaxies of the A / B evaluation caches (ab_predict: d2_val, d1_test; the
+#            same rows as every earlier evaluation) as targets for the true PSFs (2026-12-02, Anna: step 2, kept for
+#            later runs, B' included): <psf_bench>/eval/targets_eval.csv with dataset, row, d1_row (= row for D1, -1
+#            for D2: the RSP script keys on it), object_id, tract, patch, x_tract, y_tract, ra, dec (D2: the Euclid
+#            target's catalogue position). The RSP and VIS steps then run on it unchanged.
 # Usage: python scripts/inspect/psf_benchmark.py <ML config> select [--n 500] [--split test] [--seed 0] [--out DIR]
+#        python scripts/inspect/psf_benchmark.py <ML config> export-eval --cache DIR_AB_PREDICT [--out DIR]
 #        python scripts/inspect/psf_benchmark.py - vis-psf --targets targets_psf.csv --out vis_psf.npz [--cache DIR]
 #        python scripts/inspect/psf_benchmark.py <ML config> bench [--estimators ...] [--workers N] [--out DIR]
 
@@ -128,6 +134,40 @@ def select(cfg, n=500, split="test", seed=0, out=None):
     print(json.dumps(s, indent=1))
     print(f"-> {d / 'targets_psf.csv'} ({len(t)} galaxies, {s['patches']} patches): copy it to the Rubin Science "
           f"Platform and run scripts/rsp/fetch_psf_bands.py there")
+    return t
+
+
+def export_eval(cfg, cache, out=None):
+    import pandas as pd
+    import pyarrow.parquet as pq
+
+    from dp2_cutouts.deblend import data
+    d = out_dir(cfg, out) / "eval"
+    d.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for dset, sp in (("d2", "val"), ("d1", "test")):
+        p = Path(cache) / f"cache_{dset}_{sp}.npz"
+        if not p.exists():
+            print(f"no {p}: skipped", flush=True)
+            continue
+        rows = np.load(p)["rows"].astype(np.int64)
+        have = set(pq.read_schema(cfg.dataset_dir(dset) / "meta.parquet").names)
+        ra, dec = ("euclid_ra", "euclid_dec") if dset == "d2" and "euclid_ra" in have else ("ra", "dec")
+        cols = ["object_id", "tract", "patch", "x_tract", "y_tract", ra, dec]
+        miss = [c for c in cols if c not in have]
+        if miss:
+            raise RuntimeError(f"{dset} metadata lacks {miss}")
+        m = data.Store(cfg.dataset_dir(dset), cols, shared=True).meta.iloc[rows].reset_index(drop=True)
+        t = m[cols].rename(columns={ra: "ra", dec: "dec"})
+        t.insert(0, "dataset", f"{dset}_{sp}")
+        t.insert(1, "row", rows)
+        t.insert(2, "d1_row", rows if dset == "d1" else -1)
+        parts.append(t)
+        print(f"{dset} {sp}: {len(t)} galaxies, {t[['tract', 'patch']].drop_duplicates().shape[0]} patches", flush=True)
+    t = pd.concat(parts, ignore_index=True)
+    t.to_csv(d / "targets_eval.csv", index=False)
+    print(f"-> {d / 'targets_eval.csv'} ({len(t)} galaxies): run scripts/rsp/fetch_psf_bands.py on it on the Rubin "
+          f"Science Platform, and psf_benchmark.py - vis-psf --targets targets_eval.csv", flush=True)
     return t
 
 
@@ -333,8 +373,9 @@ def vis_psf(targets, out, cache, max_tile_deg=0.45, good_arcsec=1.0):
         if gals:
             visit(j, gals)
     res["dist_arcsec"][~res["ok"]] = np.nan
+    keys = {c: t[c].to_numpy() for c in ("dataset", "row") if c in t}
     np.savez_compressed(out, object_id=t["object_id"].to_numpy(np.int64), d1_row=t["d1_row"].to_numpy(np.int64),
-                        **res, meta=json.dumps(dict(source="Euclid Q1 MER CATALOG-PSF-VIS (IRSA S3, ranged reads)",
+                        **keys, **res, meta=json.dumps(dict(source="Euclid Q1 MER CATALOG-PSF-VIS (IRSA S3, ranged reads)",
                                                     pixel_arcsec=0.1, frame="tile: x west, y north", stamp=21)))
     ok = res["ok"]
     d = res["dist_arcsec"]
@@ -715,7 +756,7 @@ def print_bench(res):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config", help="ML config ('-' for vis-psf)")
-    ap.add_argument("step", choices=["select", "vis-psf", "bench"])
+    ap.add_argument("step", choices=["select", "vis-psf", "bench", "export-eval"])
     ap.add_argument("--estimators", nargs="+", default=list(ESTIMATORS))
     ap.add_argument("--workers", type=int)
     ap.add_argument("--max-n", type=int)
@@ -734,6 +775,10 @@ def main():
     cfg = MLConfig.load(a.config)
     if a.step == "select":
         select(cfg, a.n, a.split, a.seed, a.out)
+    elif a.step == "export-eval":
+        if not a.cache or a.cache == "vis_psf_tiles":
+            raise SystemExit("export-eval needs --cache DIR (the ab_predict cache directory)")
+        export_eval(cfg, a.cache, a.out)
     elif a.step == "bench":
         bench(cfg, a.out, tuple(a.estimators), a.workers, a.max_n, a.vis_upsample)
 

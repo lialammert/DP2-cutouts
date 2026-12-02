@@ -206,8 +206,10 @@ def run(targets, out, bands=BANDS, repo="dp2", collections="dp2", skymap=None):
             if K[i][b] is not None:
                 kern[i, b], kshape[i, b] = pad_to(K[i][b], nk), K[i][b].shape
                 stel[i, b], sshape[i, b] = pad_to(S[i][b], ns), S[i][b].shape
-    cols = {c: t[c].to_numpy() for c in ("object_id", "d1_row", "tract", "patch", "x_tract", "y_tract", "ra", "dec")
-            if c in t}
+    cols = {c: t[c].to_numpy() for c in ("dataset", "row", "object_id", "d1_row", "tract", "patch", "x_tract",
+                                         "y_tract", "ra", "dec") if c in t}
+    if "dataset" in cols:
+        cols["dataset"] = cols["dataset"].astype(str)
     np.savez_compressed(
         out, **cols, bands=np.asarray(bands), kernel=kern, kernel_shape=kshape, stellar=stel, stellar_shape=sshape,
         stellar_x0=sx0, stellar_y0=sy0, ok=ok, error=err.astype(str), ref_id=ref.astype(str), wcs_radec=radec,
