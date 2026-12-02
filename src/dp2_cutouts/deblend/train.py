@@ -1626,11 +1626,13 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
     short = bool(max_steps) or (bool(t.get("updates_per_epoch")) and spe < len(tr))
     timer = StepTimer(rd)
     cbs.append(timer)
-    if stage == "k1d":
+    if stage == "k1d" and not (rd / "grad_split_start.json").exists():
+        # once per run (a resumed chunk keeps the first measurement); eager calls: on V100 they can trip the cuDNN
+        # autotuning fallback, run the full training with DP2_V100_AUTOTUNE=0 (K1's level)
         _k1d_grad_split(model, tr, rd, "start")
     model.fit(tr, validation_data=va, epochs=epochs, steps_per_epoch=spe if short else None, callbacks=cbs,
               verbose=2)
-    if stage == "k1d":
+    if stage == "k1d" and not (budget is not None and budget.hit):
         _k1d_grad_split(model, tr, rd, "end")
     if budget is not None and budget.hit:
         print(f"deblend {stage}: stopped on the time budget, not finished (no DONE); the same command resumes")
