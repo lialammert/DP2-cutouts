@@ -18,7 +18,8 @@
 #   export-rubin-vae                Rubin stamps of D1 as a debvader-keras real build, to train the reference VAE
 #                                   (--debvader-run: template run whose config.json gives the architecture)
 #   deblend-stats                   normalisation scales of the deblending campaign (D1 train split)
-#   deblend-compact d1|d2           compact copies for the loaders (flux and weight, VIS only; deblend/compact.py),
+#   deblend-compact d1|d2|d2-scene  compact copies for the loaders (flux and weight, VIS only; d2-scene: the whole
+#                                   VIS blend of D2 for K1' / B' / HR-VAE; deblend/compact.py),
 #                                   used when deblend.data.compact is on; resumes after a walltime cut
 #   deblend-bench                   GPU throughput of each stage against the batch size, and loader throughput
 #                                   (deblend/bench.py; --stages, --batch-sizes, --loader-batches)
@@ -130,9 +131,15 @@ def _deblend(cfg, args, c):
         return
     if c == "deblend-compact":
         from .deblend import compact
-        if args.what not in ("d1", "d2"):
-            sys.exit("deblend-compact needs d1 or d2")
-        info = compact.build(cfg, args.what, int(os.environ.get("SLURM_CPUS_PER_TASK") or 8))
+        if args.what not in ("d1", "d2", "d2-scene"):
+            sys.exit("deblend-compact needs d1, d2 or d2-scene")
+        nw = int(os.environ.get("SLURM_CPUS_PER_TASK") or 8)
+        if args.what == "d2-scene":
+            info = compact.build_scene(cfg, nw)
+            print(f"d2 scene: {info['rows']:,} rows ({info['bytes_per_row'] / 1e3:.0f} kB per row) -> "
+                  f"{compact.compact_dir(cfg, 'd2')}")
+            return
+        info = compact.build(cfg, args.what, nw)
         print(f"{args.what}: compact copy of {info['rows']:,} rows ({info['bytes_per_row'] / 1e3:.0f} kB per row) -> "
               f"{compact.compact_dir(cfg, args.what)}")
         return

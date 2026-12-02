@@ -275,8 +275,10 @@ class K1DModel(Tracked):
         self.weight_d2 = float(weight_d2)
         self.kl_warmup = 0
         self.seed_gen = keras.random.SeedGenerator(seed)
-        self.setup_trackers(["total_loss", "nll_d2", "nll_d1", "kl_d2", "kl_d1", "chi2_d2", "chi2_d1", "beta_eff",
-                             "active_dims"])
+        # per half: NLL (sum over the valid pixels), chi2 per valid pixel (comparable across halves: D2 has fewer
+        # valid pixels, the neighbours being out of the likelihood), number of valid pixels, KL, active dimensions
+        self.setup_trackers(["total_loss", "nll_d2", "nll_d1", "kl_d2", "kl_d1", "chi2_d2", "chi2_d1", "npix_d2",
+                             "npix_d1", "active_dims_d2", "active_dims_d1", "beta_eff", "active_dims"])
 
     def call(self, x, training=False):
         out = {}
@@ -301,6 +303,8 @@ class K1DModel(Tracked):
             t[f"nll_{name}"] = ops.mean(gaussian_nll(x[p + "e_flux"], out[f"mean_{name}"], x[p + "e_w"]))
             t[f"kl_{name}"] = ops.mean(kl_diag_std(out[f"mu_{name}"], out[f"log_var_{name}"]))
             t[f"chi2_{name}"] = ops.mean(chi2_per_pixel(x[p + "e_flux"], out[f"mean_{name}"], x[p + "e_w"]))
+            t[f"npix_{name}"] = ops.mean(ops.sum(ops.cast(x[p + "e_w"] > 0, "float32"), axis=(1, 2, 3)))
+            t[f"active_dims_{name}"] = active_dims(out[f"mu_{name}"])
             total = total + w * (t[f"nll_{name}"] + beta * t[f"kl_{name}"])
             mus.append(out[f"mu_{name}"])
         t["total_loss"] = total
@@ -1531,6 +1535,32 @@ class HRVAE1AModel(Tracked):
         t["total_loss"] = total
         t["beta_eff"] = ops.convert_to_tensor(beta, "float32")
         return t
+
+
+def k1d_grad_split(model, x):
+    # K1' (2026-12-02, Anna): the gradient of each half's ELBO term (NLL + beta KL, unweighted and weighted by its
+    # loss weight) with respect to the ENCODER, on one batch (one latent draw each); norms and their cosine. JAX.
+    import jax
+    tv = [v.value for v in model.trainable_variables]
+    ntv = [v.value for v in model.non_trainable_variables]
+    enc = {id(v) for v in model.encoder.trainable_variables}
+    ii = [i for i, v in enumerate(model.trainable_variables) if id(v) in enc]
+    xx = {k: jax.numpy.asarray(v) for k, v in x.items()}
+
+    def term(p, name):
+        mapping = list(zip(model.trainable_variables, p)) + list(zip(model.non_trainable_variables, ntv))
+        with keras.StatelessScope(state_mapping=mapping):
+            t = model.loss_terms(xx, model(xx, training=True), training=False)
+            return t[f"nll_{name}"] + model.beta * t[f"kl_{name}"]
+    g = {}
+    for name in ("d2", "d1"):
+        gr = jax.grad(lambda p, name=name: term(p, name))(tv)
+        g[name] = np.concatenate([np.asarray(gr[i]).ravel() for i in ii])
+    n2, n1 = float(np.linalg.norm(g["d2"])), float(np.linalg.norm(g["d1"]))
+    w2, w1 = model.weight_d2, 1.0 - model.weight_d2
+    return dict(g_d2=n2, g_d1=n1, g_d2_weighted=w2 * n2, g_d1_weighted=w1 * n1,
+                share_d2_weighted=w2 * n2 / max(w2 * n2 + w1 * n1, 1e-30),
+                cos_d2_d1=float(np.dot(g["d2"], g["d1"]) / max(n2 * n1, 1e-30)))
 
 
 def hr_grad_audit(model, x, groups=None):

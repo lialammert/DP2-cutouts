@@ -20,6 +20,11 @@
 #   d2   euclid.npy (m, 119, 119, 2) and rubin.npy (m, 59, 59, 12) of the targets of deblend.d2_selection in every
 #        split, the Rubin stamp of the centring of deblend.d2_centering
 #   rows.npy  the dataset row held at each position of the copy.
+#   d2 scene (2026-12-02, K1' / B' / HR-VAE: the whole VIS blend, hrdata.d2_items): scene.npy (m, 119, 119, 4) in the
+#        positions of rows.npy, the raw VIS values [unmasked flux, ivar, MMU mask, neighbour fill] (NaN kept: the
+#        loader applies its own validity rules), scene_info.json; built after the d2 copy by
+#        dp2-ml <cfg> deblend-compact d2-scene (the K1' pilot read these four full Euclid arrays from Lustre at every
+#        batch: ~1.7 s per update on 4 V100, against 0.39 s for K1).
 # Layout (version 3, 2026-11-27): the rows are grouped by split (train, val, test, holdout, ...) and shuffled once
 # within each split (fixed seed). Consecutive positions are then unrelated galaxies, so that a loader reads its
 # training batches as a few long contiguous runs, mixed: deblend-bench showed that reading through memory maps,
@@ -173,6 +178,14 @@ def _chunk(job):
         fl, w = euclid_fw(f, iv, m, fill, band)
         fl = noise_fill(fl, w, ~(w > 0), np.random.default_rng([FILL_SEED, k, 0]))
         _write_rows(out / "euclid.npy.tmp", np.concatenate([fl, w], axis=-1), pos)
+    if "scene" in sides:
+        name = "euclid_flux_unmasked" if (src / "euclid_flux_unmasked.npy").exists() else "euclid_flux"
+        f = np.asarray(a(name)[rows])[..., band:band + 1].astype(np.float32)
+        iv = np.asarray(a("euclid_ivar")[rows])[..., band:band + 1].astype(np.float32)
+        m = np.asarray(a("euclid_mask")[rows])[..., band:band + 1].astype(np.float32)
+        fill = (np.asarray(a("euclid_fill")[rows]) if (src / "euclid_fill.npy").exists()
+                else np.zeros(f.shape[:-1], bool)).astype(np.float32)[..., None]
+        _write_rows(out / "scene.npy.tmp", np.concatenate([f, iv, m, fill], axis=-1), pos)
     if "rubin" in sides:
         f, iv, m = (np.asarray(a(n)[rows]) for n in rkeys)
         fl, w = rubin_fw(f, iv, m)
@@ -181,12 +194,13 @@ def _chunk(job):
     return k
 
 
-def copy(src, out, layout, sides, band, rkeys, shapes, workers, extra_info):
+def copy(src, out, layout, sides, band, rkeys, shapes, workers, extra_info, info_name="info.json",
+         rows_name="rows.npy"):
     # layout: the source row of each position of the copy (split_layout); sides: ("euclid", "rubin"); shapes: side ->
     # per-row output shape. Chunks run over the source rows in increasing order (consecutive reads).
     src, out = Path(src), Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "info.json").unlink(missing_ok=True)
+    (out / info_name).unlink(missing_ok=True)
     layout = np.asarray(layout, np.int64)
     m = len(layout)
     order = np.argsort(layout, kind="stable")
@@ -203,7 +217,7 @@ def copy(src, out, layout, sides, band, rkeys, shapes, workers, extra_info):
     if done_file.exists():
         done = {int(s) for s in done_file.read_text().split()}
         print(f"compact: resuming, {len(done)}/{n_chunks} chunks already copied", flush=True)
-    np.save(out / "rows.npy.tmp.npy", layout)
+    np.save(out / f"{rows_name}.tmp.npy", layout)
     jobs = [(k, str(src), str(out), rows[k * CHUNK:(k + 1) * CHUNK], pos_sorted[k * CHUNK:(k + 1) * CHUNK],
              tuple(sides), band, tuple(rkeys)) for k in range(n_chunks) if k not in done]
     t0 = time.time()
@@ -230,15 +244,65 @@ def copy(src, out, layout, sides, band, rkeys, shapes, workers, extra_info):
                 pool.join()
     for side in sides:
         os.replace(out / f"{side}.npy.tmp", out / f"{side}.npy")
-    os.replace(out / "rows.npy.tmp.npy", out / "rows.npy")
+    os.replace(out / f"{rows_name}.tmp.npy", out / rows_name)
     done_file.unlink(missing_ok=True)
     info = dict(version=VERSION, source=source_stamp(src), rows=int(m), sides=list(sides),
                 arrays={s: [m, *shapes[s]] for s in sides},
                 bytes_per_row=int(sum(4 * np.prod(shapes[s]) for s in sides)),
                 filled=True, content="float32 (..., [flux channels, weight channels]); weight = ivar on observed target pixels, "
                         "0 elsewhere, where the flux is a fixed sky-noise draw", **extra_info)
-    (out / "info.json").write_text(json.dumps(info, indent=2))
+    (out / info_name).write_text(json.dumps(info, indent=2))
     return info
+
+
+SCENE_SHAPE_CHANNELS = 4
+
+
+def build_scene(cfg, workers=8):
+    # The D2 scene side (see the header), in the positions of the finished d2 copy (its rows.npy).
+    if read_info(cfg, "d2") is None:
+        raise RuntimeError("deblend-compact d2-scene needs the d2 copy first: dp2-ml <cfg> deblend-compact d2")
+    root, d = Path(cfg.dataset_dir("d2")), compact_dir(cfg, "d2")
+    band = list(cfg["euclid"]["bands"]).index(cfg["deblend"]["euclid_band"])
+    n_e = int(cfg["euclid"]["stamp_px"])
+    layout = np.load(d / "rows.npy")
+    print(f"compact d2 scene: {len(layout):,} rows, {len(layout) * n_e * n_e * 16 / 1e9:.0f} GB -> {d}", flush=True)
+    return copy(root, d, layout, ("scene",), band, (), dict(scene=(n_e, n_e, SCENE_SHAPE_CHANNELS)), workers,
+                dict(euclid_band=cfg["deblend"]["euclid_band"],
+                     channels=["flux_unmasked", "ivar", "mask", "fill"], raw=True),
+                info_name="scene_info.json", rows_name="scene_rows.npy")
+
+
+def open_scene(cfg, need_rows, train):
+    # The D2 scene side for a loader needing `need_rows` (Side), or None (copy off, missing, stale, another layout,
+    # rows missing): the loader then reads the original arrays.
+    opt = cfg["deblend"].get("data") or {}
+    if not opt.get("compact", False) or read_info(cfg, "d2") is None:
+        return None
+    d = compact_dir(cfg, "d2")
+    p = d / "scene_info.json"
+    if not p.exists():
+        print(f"d2: no compact scene in {d} (dp2-ml <cfg> deblend-compact d2-scene): reading the original arrays",
+              flush=True)
+        return None
+    si = json.loads(p.read_text())
+    ok = (si.get("version") == VERSION and si.get("source") == source_stamp(cfg.dataset_dir("d2"))
+          and si.get("euclid_band") == cfg["deblend"]["euclid_band"]
+          and np.array_equal(np.load(d / "scene_rows.npy"), np.load(d / "rows.npy")))
+    if not ok:
+        print(f"d2: the compact scene in {d} does not match the current copy: reading the original arrays", flush=True)
+        return None
+    pos_of = position_key(cfg, "d2")
+    need = np.asarray(need_rows, np.int64)
+    if not (pos_of[need] >= 0).all():
+        return None
+    mem = train and "d2" in (opt.get("in_memory") or [])
+    if mem:
+        lim = memory_limit_bytes()
+        size = len(np.unique(need)) * int(si["bytes_per_row"])
+        if lim is not None and size > float(opt.get("memory_fraction", 0.6)) * lim:
+            mem = False
+    return Side(d / "scene.npy", pos_of, need, mem, "d2 compact scene")
 
 
 def build(cfg, which, workers=8):

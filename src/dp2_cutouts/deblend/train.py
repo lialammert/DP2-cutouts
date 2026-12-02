@@ -57,7 +57,8 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      AuxHead, ImageVAE, JointEncoder, JointVAE, K2Model, K12Model, RubinBlendRegressor, RunAModel,
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
-                     RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel)
+                     RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel,
+                     k1d_grad_split)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
@@ -1418,6 +1419,61 @@ class TimeBudget(keras.callbacks.Callback):
             self.backup._save_model()
 
 
+class StepTimer(keras.callbacks.Callback):
+    # Wall time per training update outside compilation and validation (2026-12-02, Anna): the gaps between
+    # consecutive on_train_batch_end of an epoch, its first 10 updates left out (compilation, warm-up of the loaders);
+    # the validation passes timed apart. Printed at every epoch end and written to <run>/step_time.json.
+    SKIP = 10
+
+    def __init__(self, rd):
+        super().__init__()
+        self.rd, self.rec = Path(rd), []
+
+    def on_epoch_begin(self, epoch, logs=None):
+        self._last, self._gaps, self._n = None, [], 0
+
+    def on_train_batch_end(self, batch, logs=None):
+        now = time.perf_counter()
+        self._n += 1
+        if self._last is not None and self._n > self.SKIP:
+            self._gaps.append(now - self._last)
+        self._last = now
+
+    def on_test_begin(self, logs=None):
+        self._t_val = time.perf_counter()
+
+    def on_test_end(self, logs=None):
+        self._val_s = time.perf_counter() - self._t_val
+
+    def on_epoch_end(self, epoch, logs=None):
+        g = np.asarray(self._gaps)
+        r = dict(epoch=int(epoch), updates_timed=int(len(g)),
+                 step_s_median=float(np.median(g)) if len(g) else None,
+                 step_s_mean=float(np.mean(g)) if len(g) else None,
+                 step_s_q90=float(np.percentile(g, 90)) if len(g) else None,
+                 validation_s=float(getattr(self, "_val_s", float("nan"))))
+        self.rec.append(r)
+        write_json(self.rd / "step_time.json", self.rec)
+        print("step time (outside compilation and validation): " + ", ".join(
+            f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}" for k, v in r.items()), flush=True)
+
+
+def _k1d_grad_split(model, tr, rd, when, n_batches=4, per_half=32):
+    # K1': encoder gradient norms of the D2 and D1 terms (models.k1d_grad_split) on the first train batches (32
+    # examples of each half), written to <run>/grad_split_<when>.json
+    recs = []
+    for i in range(min(n_batches, len(tr))):
+        x, _ = tr[i]
+        x = {k: v[:per_half] for k, v in x.items()}
+        if not model.built:
+            model(x)
+        recs.append(k1d_grad_split(model, x))
+    mean = {k: float(np.mean([r[k] for r in recs])) for k in recs[0]}
+    write_json(Path(rd) / f"grad_split_{when}.json", dict(batches=recs, mean=mean, per_half=per_half))
+    print(f"deblend k1d encoder gradients ({when}, {len(recs)} batches x {per_half} per half): "
+          + ", ".join(f"{k} {v:.4g}" for k, v in mean.items()), flush=True)
+
+
 def train(cfg, stage, seed=None, resume=True, force=False, max_steps=None, time_budget_s=None):
     # time_budget_s: stop after that many seconds (from this call) without writing DONE; the same command resumes
     # from <run>/backup. Ignored with max_steps (pilot runs are short and not resumable).
@@ -1568,8 +1624,14 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         budget = TimeBudget(time_budget_s, backup, t0)
         cbs.append(budget)
     short = bool(max_steps) or (bool(t.get("updates_per_epoch")) and spe < len(tr))
+    timer = StepTimer(rd)
+    cbs.append(timer)
+    if stage == "k1d":
+        _k1d_grad_split(model, tr, rd, "start")
     model.fit(tr, validation_data=va, epochs=epochs, steps_per_epoch=spe if short else None, callbacks=cbs,
               verbose=2)
+    if stage == "k1d":
+        _k1d_grad_split(model, tr, rd, "end")
     if budget is not None and budget.hit:
         print(f"deblend {stage}: stopped on the time budget, not finished (no DONE); the same command resumes")
         return rd

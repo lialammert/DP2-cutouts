@@ -42,7 +42,7 @@ import pandas as pd
 
 from ..ml.data import aug_images, aug_mask2d
 from ..pairs.store import Store
-from .compact import euclid_fw, noise_fill, open_sides, position_key, rubin_fw  # noqa: F401 (noise_fill: callers)
+from .compact import euclid_fw, noise_fill, open_scene, open_sides, position_key, rubin_fw  # noqa: F401 (noise_fill: callers)
 
 
 def asinh_norm(f, s):
@@ -656,6 +656,8 @@ class D2Batches(Batches):
         sfx = "_rc" if self.centering == "rubin" else ""
         self.rkeys = tuple(f"rubin_{q}{sfx}" for q in ("flux", "ivar", "mask"))
         self.sides = open_sides(cfg, "d2", self.rows_all, train)
+        # the whole VIS blend (HR-VAE, K1', B'): the compact scene side when built (compact.build_scene)
+        self.scene = open_scene(cfg, self.rows_all, train) if self.hr else None
         self.val_noise = dict(val_noise or {})
         self.psf, self.psf_stats = None, None
         if psf_enabled(cfg) and "blend" in self.fields:
@@ -714,7 +716,7 @@ class D2Batches(Batches):
         if self.hr:
             from . import hrdata
             x.update(hrdata.d2_items(self.st, rows, self.prep.vis, ks, fl, rng, self.prep, _apply_aug,
-                                     None if self.comp_xy is None else self.comp_xy[rows]))
+                                     None if self.comp_xy is None else self.comp_xy[rows], scene=self.scene))
         if self.pseudo is not None:
             # the pseudo-target (K2 frame) with the batch's D4 element; the blend's weights moved into the K2 frame by
             # +rc_offset (Rubin-centred input; the displacement turned with the same element)

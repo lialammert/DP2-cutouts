@@ -3346,6 +3346,11 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     c = MLConfig(raw=raw, path=cfg.path)
     rd = train.train(c, "k1d", max_steps=2)
     assert (rd / "DONE").exists() and (rd / "encoder_best.weights.h5").exists()
+    # instrumentation (2026-12-02): step times outside compilation / validation, encoder gradients per half
+    assert (rd / "step_time.json").exists() and "validation_s" in json.loads((rd / "step_time.json").read_text())[0]
+    for when in ("start", "end"):
+        gs = json.loads((rd / f"grad_split_{when}.json").read_text())["mean"]
+        assert gs["g_d2"] > 0 and gs["g_d1"] > 0 and 0 < gs["share_d2_weighted"] < 1 and -1 <= gs["cos_d2_d1"] <= 1
     st = train.settings(c, "k1d")
     st["_run_dir"] = str(tmp_path)
     model, (tr, va), _, _ = train.build(c, "k1d", st, 0, {})
@@ -3356,6 +3361,7 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     t = model.loss_terms(x, model(x, training=False))
     tot = float(ops.convert_to_numpy(t["total_loss"]))
     parts = [float(ops.convert_to_numpy(t[k])) for k in ("nll_d2", "kl_d2", "nll_d1", "kl_d1")]
+    assert {"npix_d2", "npix_d1", "active_dims_d2", "active_dims_d1", "chi2_d2", "chi2_d1"} <= set(t)
     assert abs(tot - 0.5 * (parts[0] + parts[1] + parts[2] + parts[3])) < 1e-3 * abs(tot) + 1e-3
     # K2' on the frozen K1' (runs.k1 = the K1' run)
     raw["deblend"]["k2"] = dict(train=dict(batch_size=4))
@@ -3372,3 +3378,36 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     xb, _ = trb[0]
     assert "d2_e_scene" in xb and "d1_e_in" in xb
     np.testing.assert_allclose(np.asarray(xb["d2_e_in"]).shape, np.asarray(xb["d2_e_flux"]).shape[:-1] + (2,))
+
+
+def test_compact_scene_gives_the_same_hr_items(cfg, tmp_path):
+    # deblend-compact d2-scene (2026-12-02, K1' pilot ~4x slower than K1 on the full Euclid reads): the whole-blend
+    # items (hrdata.d2_items) read from the compact scene side equal those read from the original arrays (the
+    # deterministic ones: scene, weights, target masks), in memory (train) and through preads (val)
+    import shutil
+
+    from dp2_cutouts.deblend import compact, data
+    from dp2_cutouts.mlconfig import MLConfig
+    _partner_table(cfg)
+    root = tmp_path / "ml"
+    shutil.copytree(cfg.root / "datasets", root / "datasets")
+    shutil.copytree(data.deblend_dir(cfg), root / "deblend")
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["ml_root"] = str(root)
+    off = MLConfig(raw=json.loads(json.dumps(raw)), path=root / "cfg.yaml")
+    raw["deblend"]["data"] = dict(compact=True, in_memory=["d2"])
+    on = MLConfig(raw=raw, path=root / "cfg.yaml")
+    compact.build(on, "d2", workers=1)
+    assert compact.open_scene(on, data.D2Batches(on, "train", 4, True).rows_all, True) is None   # not built yet
+    info = compact.build_scene(on, workers=2)
+    assert info["sides"] == ["scene"] and compact.read_info(on, "d2") is not None            # main copy untouched
+    for split, train in (("train", True), ("val", False)):
+        a = data.D2Batches(off, split, 4, train, seed=3, hr=True, fields=("euclid",))
+        b = data.D2Batches(on, split, 4, train, seed=3, hr=True, fields=("euclid",))
+        assert a.scene is None and b.scene is not None and (b.scene.local is not None) == train
+        if train:
+            a.order = b.order.copy()
+        for i in range(len(a)):
+            xa, xb = a[i][0], b[i][0]
+            for k in ("e_scene", "e_scene_w", "e_c_w", "e_r_w"):
+                np.testing.assert_array_equal(xa[k], xb[k])

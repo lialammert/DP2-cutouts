@@ -122,15 +122,23 @@ def sky_block_fill(img, need, pool, rng, b=4):
     return out
 
 
-def d2_items(st, rows, vis, ks, fl, rng, prep, apply_aug, comp_xy=None):
+def d2_items(st, rows, vis, ks, fl, rng, prep, apply_aug, comp_xy=None, scene=None):
     # the D2 scene and targets of a batch (augmented with the batch's D4 elements). comp_xy (B, 2): the companion's
     # VIS position (unaugmented); the foreign sources (foreign_mask) get weight 0: sky noise in the encoders' input,
     # out of the three NLL (2026-12-01, Anna)
-    src = "euclid_flux_unmasked" if "euclid_flux_unmasked" in st.names() else "euclid_flux"   # (toy stores)
-    E = apply_aug(st.take(src, rows)[..., vis:vis + 1], ks, fl).astype(np.float32)
-    iv = apply_aug(st.take("euclid_ivar", rows)[..., vis:vis + 1], ks, fl).astype(np.float32)
-    bad = apply_aug(st.take("euclid_mask", rows)[..., vis:vis + 1], ks, fl).astype(bool)
-    fill0 = st.take("euclid_fill", rows).astype(bool)
+    if scene is not None:
+        # the compact scene side (compact.build_scene): raw VIS [unmasked flux, ivar, mask, fill], same values
+        S = scene.take(rows)
+        E = apply_aug(S[..., 0:1], ks, fl).astype(np.float32)
+        iv = apply_aug(S[..., 1:2], ks, fl).astype(np.float32)
+        bad = apply_aug(S[..., 2:3] > 0.5, ks, fl).astype(bool)
+        fill0 = S[..., 3] > 0.5
+    else:
+        src = "euclid_flux_unmasked" if "euclid_flux_unmasked" in st.names() else "euclid_flux"   # (toy stores)
+        E = apply_aug(st.take(src, rows)[..., vis:vis + 1], ks, fl).astype(np.float32)
+        iv = apply_aug(st.take("euclid_ivar", rows)[..., vis:vis + 1], ks, fl).astype(np.float32)
+        bad = apply_aug(st.take("euclid_mask", rows)[..., vis:vis + 1], ks, fl).astype(bool)
+        fill0 = st.take("euclid_fill", rows).astype(bool)
     foreign = apply_aug(foreign_mask(fill0, comp_xy), ks, fl, two_d=True).astype(bool) if comp_xy is not None \
         else np.zeros_like(fill0)
     fill = apply_aug(fill0, ks, fl, two_d=True).astype(bool)
