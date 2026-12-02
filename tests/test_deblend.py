@@ -3090,10 +3090,11 @@ def test_hrvae_stage1a_targets_gradients_overfit(cfg, tmp_path):
     assert np.isfinite(logs["cancel_d2"]) and logs["neg_c_d2"] >= 0
 
 
-def test_hrvae_corrections(cfg, tmp_path):
-    # HR-VAE (2026-12-02): the corrections after the overfitting tests A / B / C: a short residual-only training from
-    # a fresh residual branch (init_parts central) with the scene NLL detached from the residual branch and the bright
-    # scenes tempered
+def test_hrvae_two_phases(cfg, tmp_path):
+    # HR-VAE (2026-12-02, Anna): two-phase hierarchical training. Phase 1: central frozen from a checkpoint, a fresh
+    # residual branch reading R_raw = E - E_c^ only, the scene NLL detached from it; phase 2: from phase 1, both
+    # branches trainable, gradients that do not cross (scene -> central only, residual NLL / KL -> residual only);
+    # control: the central fine-tuned alone (no_residual); R_raw with the GPU input normalisation
     from keras import ops
 
     from dp2_cutouts.deblend import train
@@ -3101,28 +3102,78 @@ def test_hrvae_corrections(cfg, tmp_path):
     from dp2_cutouts.mlconfig import MLConfig
     _partner_table(cfg)
     raw = json.loads(json.dumps(cfg.raw))
-    raw["deblend"]["runs"]["hr1a"] = "t_hr1a_corr0"
+    raw["deblend"]["runs"]["hr1a"] = "t_hr1a_p0"
     raw["deblend"]["hr1a"] = dict(d_r=4, embed_proj=16, train=dict(batch_size=4))
     assert (train.train(MLConfig(raw=raw, path=cfg.path), "hr1a", max_steps=1) / "DONE").exists()
-    raw2 = json.loads(json.dumps(raw))
-    raw2["deblend"]["runs"]["hr1a"] = "t_hr1a_corr"
-    raw2["deblend"]["hr1a"].update(init_from="t_hr1a_corr0", init_parts="central", freeze_central=True,
-                                   replay=False, temper_ref=10.0, residual_scene_grad=False)
+    p1 = dict(init_from="t_hr1a_p0", init_parts="central", freeze_central=True, residual_input="raw",
+              residual_scene_grad=False, central_residual_grad=False, beta_r=0.0)
+    raw1 = json.loads(json.dumps(raw))
+    raw1["deblend"]["runs"]["hr1a"] = "t_hr1a_p1"
+    raw1["deblend"]["hr1a"].update(p1)
+    rd1 = train.train(MLConfig(raw=raw1, path=cfg.path), "hr1a", max_steps=2)
+    assert (rd1 / "DONE").exists() and json.loads((rd1 / "frozen_check.json").read_text())["unchanged"]
+    raw2 = json.loads(json.dumps(raw1))
+    raw2["deblend"]["runs"]["hr1a"] = "t_hr1a_p2"
+    raw2["deblend"]["hr1a"].update(init_from="t_hr1a_p1", init_parts=None, freeze_central=False)
     c2 = MLConfig(raw=raw2, path=cfg.path)
-    rd = train.train(c2, "hr1a", max_steps=2)
-    assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+    assert (train.train(c2, "hr1a", max_steps=2) / "DONE").exists()
     st = train.settings(c2, "hr1a")
     st["_run_dir"] = str(tmp_path)
     model, (tr, va), _, _ = train.build(c2, "hr1a", st, 0, {})
     x, _ = tr[0]
     xb = {k: v[:2] for k, v in x.items()}
-    assert model.temper_ref == 10.0 and not model.scene_grad_r
+    assert model.residual_raw and not model.central_grad_r and not model.scene_grad_r and not model.enc_r.use_zc
     model(xb)
     g = hr_grad_audit(model, xb)
-    assert g["scene"]["enc_r"] == 0 and g["scene"]["dec_r"] == 0 and g["residual"]["dec_r"] > 0
-    t = model.loss_terms(xb, model(xb), training=False)
-    assert np.isfinite(float(ops.convert_to_numpy(t["total_loss"])))
-    assert float(t["scene_t_d2"]) <= float(t["scene_d2"]) + 1e-3
+    assert g["scene"]["enc_r"] == 0 and g["scene"]["dec_r"] == 0 and g["scene"]["enc_c"] > 0 and g["scene"]["dec_c"] > 0
+    assert g["residual"]["enc_c"] == 0 and g["residual"]["dec_c"] == 0
+    assert g["residual"]["enc_r"] > 0 and g["residual"]["dec_r"] > 0
+    assert g["kl_r"]["enc_c"] == 0 and g["kl_r"]["dec_c"] == 0
+    assert np.isfinite(float(ops.convert_to_numpy(model.loss_terms(xb, model(xb))["total_loss"])))
+    # control: the central fine-tuned alone (E_r^ = 0, residual terms out of the loss)
+    rawc = json.loads(json.dumps(raw))
+    rawc["deblend"]["runs"]["hr1a"] = "t_hr1a_cen"
+    rawc["deblend"]["hr1a"].update(init_from="t_hr1a_p0", init_parts="central", no_residual=True)
+    cc = MLConfig(raw=rawc, path=cfg.path)
+    assert (train.train(cc, "hr1a", max_steps=2) / "DONE").exists()
+    stc = train.settings(cc, "hr1a")
+    stc["_run_dir"] = str(tmp_path)
+    mc, (trc, _), _, _ = train.build(cc, "hr1a", stc, 0, {})
+    xc = {k: v[:2] for k, v in trc[0][0].items()}
+    assert np.all(np.asarray(ops.convert_to_numpy(mc(xc)["er_d2"])) == 0)
+    gc = hr_grad_audit(mc, xc)
+    assert gc["scene"]["dec_c"] > 0 and gc["scene"]["dec_r"] == 0
+    # common evaluation of the checkpoints (hrvae_phase_eval.py)
+    import importlib.util
+    import sys
+    from pathlib import Path
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("ab_common", "hrvae_residual_check", "hrvae_residual_compare", "hrvae_phase_eval"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        runs = ("t_hr1a_p0", "t_hr1a_p1", "t_hr1a_p2", "t_hr1a_cen")
+        r = mods["hrvae_phase_eval"].run(MLConfig(raw=raw, path=cfg.path), runs, n=6, n_d1=2, tag="test")
+        assert set(runs) <= set(r) and "r2" in r["t_hr1a_p2"]["central_shape"]["e1"] or \
+            r["t_hr1a_p2"]["central_shape"]["e1"]["n"] < 3
+        assert r["t_hr1a_cen"]["d1_control"]["max_er_sigma"]["median"] == 0
+        assert r["t_hr1a_p1"]["options"]["residual_input"] == "raw"
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
+    # R_raw on Jean Zay's GPU input normalisation
+    raw_g = json.loads(json.dumps(raw1))
+    raw_g["deblend"]["data"] = dict(normalise_on="gpu")
+    raw_g["deblend"]["runs"]["hr1a"] = "t_hr1a_p1_gpu"
+    try:
+        assert (train.train(MLConfig(raw=raw_g, path=cfg.path), "hr1a", max_steps=1) / "DONE").exists()
+    finally:
+        from dp2_cutouts.deblend import layers as _layers
+        _layers.INPUT_NORM.clear()
 
 
 def test_hrvae_outliers_runs(cfg, tmp_path):

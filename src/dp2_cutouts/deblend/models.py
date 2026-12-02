@@ -37,8 +37,9 @@ import numpy as np
 from keras import layers, ops
 
 from . import cfm
-from .layers import (MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, FlatEmbedder, LatentResBlock,  # noqa: F401
-                     MLPDiagGaussianHead, TriLGaussianHead, make_embedder, sample_diag, sample_tril, with_cond)
+from .layers import (INPUT_NORM, MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, FlatEmbedder,  # noqa: F401
+                     LatentResBlock, MLPDiagGaussianHead, TriLGaussianHead, make_embedder, sample_diag, sample_tril,
+                     with_cond)
 from .likelihood import (chi2_per_pixel, diag_to_tril, energy_score, gaussian_nll, kl_diag_diag, kl_diag_std,
                          kl_tril_tril, pixel_energy_score)
 
@@ -1285,8 +1286,9 @@ class PositiveDecoder(keras.Model):
 class ResidualEncoder(keras.Model):
     # q_r(z_r | E, Delta E, z_c): flat15 embedding (Dense proj + PReLU) of [normalised scene, validity, asinh(Delta E /
     # scale)], concatenated with z_c, MLP hidden + SiLU -> (mu, log_var) of d_r dimensions.
-    def __init__(self, d_r=32, proj=128, hidden=128, **kw):
+    def __init__(self, d_r=32, proj=128, hidden=128, use_zc=True, **kw):
         super().__init__(**kw)
+        self.use_zc = bool(use_zc)            # False (2026-12-02, residual_input raw): q_r(z_r | R_raw) only
         self.embed = make_embedder("flat8", "euclid", int(proj), name="embed")
         self.h = layers.Dense(int(hidden), activation="silu")
         self.head = layers.Dense(2 * int(d_r))
@@ -1295,7 +1297,8 @@ class ResidualEncoder(keras.Model):
     def call(self, x_in, z_c, aux=None, training=False):
         # x_in: the scene as the encoders read it (raw or CPU-normalised: FlatEmbedder normalises it in both modes);
         # aux: asinh(2.5 Delta E / scale), appended after that normalisation (FlatEmbedder's aux channels)
-        p = self.head(self.h(ops.concatenate([self.embed(x_in, training=training, aux=aux), z_c], axis=-1)))
+        h = self.embed(x_in, training=training, aux=aux)
+        p = self.head(self.h(ops.concatenate([h, z_c], axis=-1) if self.use_zc else h))
         return p[:, :self.d_r], p[:, self.d_r:]
 
 
@@ -1305,9 +1308,13 @@ DIAG_KEYS = ("lv_c_max", "lv_r_max", "mu_r_max", "z_c_max", "z_r_max", "ec_max_s
 
 
 def hr1a_options(m):
-    # HRVAE1AModel keyword arguments of the corrections from the settings' model block
-    return dict(temper_ref=None if m.get("temper_ref") is None else float(m["temper_ref"]),
-                scene_grad_r=bool(m.get("residual_scene_grad", True)))
+    # HRVAE1AModel keyword arguments of the two-phase training (2026-12-02) from the settings' model block (training
+    # and the inspection scripts)
+    ri = str(m.get("residual_input", "scene"))
+    if ri not in ("scene", "raw"):
+        raise ValueError(f"deblend.hr1a.residual_input must be scene or raw, not {ri!r}")
+    return dict(scene_grad_r=bool(m.get("residual_scene_grad", True)), residual_raw=ri == "raw",
+                central_grad_r=bool(m.get("central_residual_grad", True)), no_residual=bool(m.get("no_residual", False)))
 
 
 def hr_halves(x):
@@ -1328,20 +1335,33 @@ class HRVAE1AModel(Tracked):
     # D1 the central target is the scene itself: the central reconstruction is counted twice there, the residual
     # term pulls E_r^ to 0 with the same weights).
     def __init__(self, n_e, scale_e, d=32, d_r=32, lambda_c=1.0, lambda_r=1.0, beta=1.0, lambda_replay=1.0, seed=0,
-                 proj=128, tau=1.0, positive=False, beta_r=1.0, temper_ref=None, scene_grad_r=True, **kw):
+                 proj=128, tau=1.0, positive=False, beta_r=1.0, scene_grad_r=True, residual_raw=False,
+                 central_grad_r=True, no_residual=False, **kw):
         super().__init__(**kw)
         self.beta_r = float(beta_r)          # factor of the residual KL (diagnostic beta_r = 0, 2026-12-01)
-        # corrections after the overfitting tests A / B / C (2026-12-02, job 1096897: the three succeed on 32 fixed
-        # blends, stochastic or not, recentred or not; E_r^ also reproduces the central's errors and the sky, its peak
-        # at the central, 15-22 % parasitic flux; hr1a keys temper_ref, residual_scene_grad):
-        #   temper_ref: each galaxy's three NLL divided by max(1, chi2_0 / temper_ref), chi2_0 = its scene's chi2 per
-        #       valid pixel against a zero model (data only): the bright scenes no longer hold the loss;
-        #   scene_grad_r false: the scene NLL sees stop_gradient(E_r^): the residual branch learns from its own target
-        #       only and no longer absorbs the central's errors.
-        self.scene_grad_r = bool(scene_grad_r)
-        self.temper_ref = None if temper_ref is None else float(temper_ref)
+        # Two-phase hierarchical training (Anna, 2026-12-02, after the overfitting tests A / B / C, job 1096897: the
+        # three succeed on 32 fixed blends, but E_r^ also reproduces the central's errors and the sky, its peak at the
+        # central, 15-22 % parasitic flux). hr1a keys:
+        #   residual_input raw (residual_raw): q_r(z_r | R_raw), R_raw = E - E_c^ (the encoders' noise-filled scene
+        #       minus the central reconstruction, same input format as the scene: flux, validity), no z_c, no scene
+        #       channel; scene (default): the first version, q_r(z_r | E, asinh(2.5 Delta E / scale), z_c);
+        #   residual_scene_grad false (scene_grad_r): the scene NLL is NLL(E, E_c^ + stop_gradient(E_r^)): it trains
+        #       the central branch only;
+        #   central_residual_grad false (central_grad_r): R_raw = E - stop_gradient(E_c^) (and z_c detached in the
+        #       scene mode): the residual NLL and KL train the residual branch only. The residual still depends on
+        #       the current central reconstruction (hierarchical conditioning), it no longer moves it;
+        #   no_residual: E_r^ = 0 and the residual terms out of the loss (the central fine-tuned alone, control).
+        # Phase 1: central frozen (freeze_central), residual_input raw, residual_scene_grad false. Phase 2: both
+        # branches trainable, plus central_residual_grad false: L_c = NLL_c + beta KL_c + NLL_scene(E_c^ + sg(E_r^)),
+        # L_r = NLL_r + beta beta_r KL_r, minimised as one sum whose gradients do not cross. This asymmetric
+        # optimisation is NOT the exact optimisation of the joint ELBO: each branch ignores the other's terms (the
+        # residual branch no longer sees the scene likelihood, the central no longer sees the residual terms), a
+        # block-wise scheme with stop-gradients whose fixed points need not be stationary points of the joint
+        # objective.
+        self.scene_grad_r, self.residual_raw = bool(scene_grad_r), bool(residual_raw)
+        self.central_grad_r, self.no_residual = bool(central_grad_r), bool(no_residual)
         self.enc_c = ImageEncoder(d, arch="flat8", side="euclid", proj=int(proj), name="enc_c")
-        self.enc_r = ResidualEncoder(d_r, proj, name="enc_r")
+        self.enc_r = ResidualEncoder(d_r, proj, use_zc=not self.residual_raw, name="enc_r")
         self.dec_c = PositiveDecoder(n_e, 1, tau, positive, name="dec_c")
         self.dec_r = PositiveDecoder(n_e, 1, tau, positive, name="dec_r")
         self.scale = _t(scale_e)
@@ -1368,12 +1388,24 @@ class HRVAE1AModel(Tracked):
             z_c = draw_diag(mu_c, lv_c, x.get(p + "eps_c"), self.seed_gen, training)
             ec, raw_c = self.dec_c(z_c)
             ec = ec * self.scale
-            de = x[p + "e_scene"] - ec
-            mu_r, lv_r0 = self.enc_r(e_in, z_c, aux=ops.arcsinh(2.5 * de / self.scale), training=training)
+            ec_in = ec if self.central_grad_r else ops.stop_gradient(ec)
+            zc_in = z_c if self.central_grad_r else ops.stop_gradient(z_c)
+            if self.residual_raw:
+                # R_raw in the encoders' input format: (flux, validity); the flux normalised as the scene's (on the
+                # GPU by FlatEmbedder when INPUT_NORM is set, here otherwise)
+                f_in = e_in[..., :1] if INPUT_NORM else ops.sinh(e_in[..., :1]) * self.scale / 2.5
+                r = f_in - ec_in
+                r = r if INPUT_NORM else ops.arcsinh(2.5 * r / self.scale)
+                mu_r, lv_r0 = self.enc_r(ops.concatenate([r, e_in[..., 1:2]], axis=-1), zc_in, training=training)
+            else:
+                de = x[p + "e_scene"] - ec_in
+                mu_r, lv_r0 = self.enc_r(e_in, zc_in, aux=ops.arcsinh(2.5 * de / self.scale), training=training)
             lv_r = ops.clip(lv_r0, LV_MIN, LV_MAX)
             z_r = draw_diag(mu_r, lv_r, x.get(p + "eps_r"), self.seed_gen, training)
             er, raw_r = self.dec_r(z_r)
             er = er * self.scale
+            if self.no_residual:
+                er = ops.zeros_like(ec)
             out.update({f"{k}_{name}": v for k, v in dict(mu_c=mu_c, lv_c=lv_c, mu_r=mu_r, lv_r=lv_r, ec=ec,
                                                           er=er, lv_c0=lv_c0, lv_r0=lv_r0, z_c=z_c, z_r=z_r,
                                                           raw_c=raw_c, raw_r=raw_r, scene=ec + er).items()})
@@ -1391,13 +1423,6 @@ class HRVAE1AModel(Tracked):
                        residual=gaussian_nll(x[p + "e_r"], er, x[p + "e_r_w"]))
             for k, v in nll.items():
                 t[f"{k}_{name}"] = ops.mean(v)
-            if self.temper_ref is not None:
-                # tempered versions (the loss; the untempered terms stay the tracked metrics)
-                c0 = ops.sum(w * x[p + "e_scene"] ** 2, axis=(1, 2, 3)) / ops.maximum(
-                    ops.sum(ops.cast(w > 0, "float32"), axis=(1, 2, 3)), 1.0)
-                f = ops.stop_gradient(1.0 / ops.maximum(1.0, c0 / self.temper_ref))
-                for k, v in nll.items():
-                    t[f"{k}_t_{name}"] = ops.mean(f * v)
             t[f"kl_c_{name}"] = ops.mean(kl_diag_std(out[f"mu_c_{name}"], out[f"lv_c_{name}"]))
             t[f"kl_r_{name}"] = ops.mean(kl_diag_std(out[f"mu_r_{name}"], out[f"lv_r_{name}"]))
             t[f"chi2_scene_{name}"] = ops.mean(chi2_per_pixel(x[p + "e_scene"], ec + er, w))
@@ -1445,10 +1470,10 @@ class HRVAE1AModel(Tracked):
         total = 0.0
         for name, _ in hr_halves(x):
             wh = 1.0 if name == "d2" else self.lambda_replay
-            q = "_t" if self.temper_ref is not None else ""
-            total = total + wh * (t[f"scene{q}_{name}"] + self.lam["c"] * t[f"central{q}_{name}"]
-                                  + self.lam["r"] * t[f"residual{q}_{name}"]
-                                  + beta * (t[f"kl_c_{name}"] + self.beta_r * t[f"kl_r_{name}"]))
+            lr_, br_ = (0.0, 0.0) if self.no_residual else (self.lam["r"], self.beta_r)
+            total = total + wh * (t[f"scene_{name}"] + self.lam["c"] * t[f"central_{name}"]
+                                  + lr_ * t[f"residual_{name}"]
+                                  + beta * (t[f"kl_c_{name}"] + br_ * t[f"kl_r_{name}"]))
         t["total_loss"] = total
         t["beta_eff"] = ops.convert_to_tensor(beta, "float32")
         return t

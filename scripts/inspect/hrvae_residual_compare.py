@@ -59,7 +59,7 @@ def per_galaxy(model, x, comp, vs):
     er_p = rc.decode(model, mu_r[perm], "r")[..., 0]
     nl_p = 0.5 * (wr * (Er - er_p) ** 2).sum((1, 2))
     kl = 0.5 * (np.exp(lv_r) + mu_r ** 2 - 1 - lv_r)
-    return dict(nl=nl, n0=n0, gain=1 - nl / np.maximum(n0, 1e-30), dpk=dpk, rec=rec, para=para, cb=cb, nl_perm=nl_p,
+    return dict(nl=nl, n0=n0, gain=np.where(n0 > 0, 1 - nl / np.where(n0 > 0, n0, 1.0), np.nan), dpk=dpk, rec=rec, para=para, cb=cb, nl_perm=nl_p,
                 perm_change_sigma=float(np.mean(np.abs((er_p - er) * sig))), kl_dim=kl.mean(0),
                 between=float(mu_r.var(0).mean()), within=float(np.exp(lv_r).mean()), er=er, Er=Er, Mr=Mr)
 
@@ -107,7 +107,7 @@ def run(cfg0, runs=("hr_1a", "hr_1a_res"), n=256):
     pa, pb = P[a][0], P[b][0]
     res["paired"] = dict(nll_ratio_median=float(np.median(pb["nl"] / np.maximum(pa["nl"], 1e-30))),
                          galaxies_better=float(np.mean(pb["nl"] < pa["nl"] - 1.0)),
-                         gain_difference_median=float(np.median(pb["gain"] - pa["gain"])))
+                         gain_difference_median=float(np.nanmedian(pb["gain"] - pa["gain"])))
     d = data.deblend_dir(cfg0) / "diagnostics" / "hrvae_masks"
     (d / "figures").mkdir(parents=True, exist_ok=True)
     (d / f"residual_compare_{a}_{b}.json").write_text(json.dumps(res, indent=1, default=float))

@@ -23,7 +23,7 @@ def main():
     from keras import ops
 
     from dp2_cutouts.deblend import data, geometry, hrdata, train
-    from dp2_cutouts.deblend.models import HRVAE1AModel
+    from dp2_cutouts.deblend.models import HRVAE1AModel, hr1a_options
     from dp2_cutouts.mlconfig import MLConfig
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
@@ -38,7 +38,7 @@ def main():
     n_e = int(cfg["euclid"]["stamp_px"])
     se = data.load_norm_stats(cfg)["euclid"]["scale"]
     model = HRVAE1AModel(n_e, se, s["d"], int(m.get("d_r", 32)), proj=int(m.get("embed_proj", 128)),
-                         tau=float(m.get("tau", 1.0)), positive=bool(m.get("positive_output", False)))
+                         tau=float(m.get("tau", 1.0)), positive=bool(m.get("positive_output", False)), **hr1a_options(m))
     cols = tuple(dict.fromkeys(data.train_columns(cfg, "d2") + geometry.D2_COLUMNS +
                                ("euclid_subpixel_dx", "euclid_subpixel_dy")))
     d2 = data.D2Batches(cfg, "val", 4, False, fields=(), meta_columns=cols, hr=True)

@@ -28,14 +28,14 @@ import ab_common as ac  # noqa: E402
 
 def load(cfg, n_d2, n_d1):
     from dp2_cutouts.deblend import data, geometry, train
-    from dp2_cutouts.deblend.models import HRVAE1AModel
+    from dp2_cutouts.deblend.models import HRVAE1AModel, hr1a_options
     rd = train.run_dir(cfg, "hr1a")
     s = json.loads((rd / "run.json").read_text())["settings"]
     m = s["model"]
     n_e = int(cfg["euclid"]["stamp_px"])
     model = HRVAE1AModel(n_e, data.load_norm_stats(cfg)["euclid"]["scale"], s["d"], int(m.get("d_r", 32)),
                          proj=int(m.get("embed_proj", 128)), tau=float(m.get("tau", 1.0)),
-                         positive=bool(m.get("positive_output", False)))
+                         positive=bool(m.get("positive_output", False)), **hr1a_options(m))
     cols = tuple(dict.fromkeys(data.train_columns(cfg, "d2") + geometry.D2_COLUMNS +
                                ("euclid_subpixel_dx", "euclid_subpixel_dy")))
     # a random sample of the D2 val rows (fixed seed; the first rows of the loader are not a random sample)
