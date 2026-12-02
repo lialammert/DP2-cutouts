@@ -2877,6 +2877,37 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert "contamination" in r["d2_val"]["models"]["NoRecon"] and "cov90" in \
             r["d1_val"]["models"]["Oracle"]["coverage"]["e1"]
         assert set(r["d2_val"]["paired"]) == {"Oracle-B", "NoRecon-B"}
+        # psf_eval (2026-12-02, step 2): the cached latents decoded again, every image measured with given PSFs
+        # (Gaussians here), the comparisons and the two calibrations, on the toy caches
+        spec = importlib.util.spec_from_file_location("psf_eval", d_ / "psf_eval.py")
+        mods["psf_eval"] = importlib.util.module_from_spec(spec)
+        sys.modules["psf_eval"] = mods["psf_eval"]
+        for name in ("psf_benchmark",):
+            sp_ = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(sp_)
+            sys.modules[name] = mods[name]
+            sp_.loader.exec_module(mods[name])
+        spec.loader.exec_module(mods["psf_eval"])
+        from dp2_cutouts.deblend import shapes as shp_
+        ev = tmp_path / "psf_bench" / "eval"
+        ev.mkdir(parents=True)
+        keys = [(f"{a}_{b}", int(r_)) for a, b in (("d2", "val"), ("d1", "val"))
+                for r_ in np.load(tmp_path / "b" / f"cache_{a}_{b}.npz")["rows"]]
+        nk = len(keys)
+        np.savez(ev / "psf_bands_eval.npz", dataset=np.array([k[0] for k in keys]), row=np.array([k[1] for k in keys]),
+                 bands=np.array(list("ugrizy")), ok=np.ones((nk, 6), bool),
+                 kernel=np.stack([np.stack([np.pad(shp_.gaussian_psf_image(1.6, 0, 0), 5)] * 6)] * nk),
+                 wcs_jacobian_arcsec=np.tile(np.array([[-0.2, 0.0], [0.0, 0.2]]), (nk, 6, 1, 1)))
+        np.savez(ev / "vis_psf_eval.npz", dataset=np.array([k[0] for k in keys]), row=np.array([k[1] for k in keys]),
+                 ok=np.ones(nk, bool), psf=np.stack([shp_.gaussian_psf_image(0.9, 0, 0, n=21)] * nk))
+        res = mods["psf_eval"].run(c2, tmp_path / "b", k_draws=2, estimators=("REGAUSS", "ngmix"), workers=1,
+                                   out=tmp_path / "psf_bench", sets=(("d2", "val"), ("d1", "val")))
+        assert (ev / "shapes_eval.npz").exists() and (ev / "psf_eval.json").exists()
+        R = res["ngmix"]
+        assert {"D1 Rubin obs vs VIS obs", "D2 teacher Rubin vs B", "D2 B vs VIS obs", "D1 K1 VIS vs VIS obs"} <= set(R)
+        assert {"calibration common (teacher D1)", "calibration model (B on D1)"} <= set(R)
+        z_ = np.load(ev / "shapes_eval.npz")
+        assert z_["d2_val__rubin_B_ngmix"].shape[1:] == (2, 2)
         # shape_thresholds (2026-12-02): cumulative S/N_i cuts on the same caches; at threshold 0 it is shape_compare
         spec = importlib.util.spec_from_file_location("shape_thresholds", d_ / "shape_thresholds.py")
         mods["shape_thresholds"] = importlib.util.module_from_spec(spec)
