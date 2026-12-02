@@ -127,3 +127,33 @@ def test_export_writes_filled_flags(tmp_path):
 
     meta = np.load(out / "meta.npz")
     np.testing.assert_allclose(meta["masked_fraction_in_ellipse"], table["masked_fraction_in_ellipse"][keep])
+
+
+def test_export_refuses_stale_patch_tables(tmp_path):
+    """A patch table without the column of a cut in export.apply (made before the cut existed) is an error,
+    even next to an up-to-date table: after a concat it would otherwise reject its objects silently."""
+    import pandas as pd
+
+    from dp2_cutouts.stages.export_debvader import export_isolated, patch_files_dir
+
+    cfg, _, table = _synthetic_patch_files(tmp_path)
+    d = patch_files_dir(cfg)
+    stale = table.drop(columns=["fill_pass"]).assign(patch=35, object_id=table["object_id"] + 100)
+    stale.to_parquet(d / "table_5063_35.parquet", index=False)
+    with pytest.raises(RuntimeError, match=r"table_5063_35\.parquet: missing \['fill_pass'\]"):
+        export_isolated(cfg, tmp_path / "isolated")
+    # the up-to-date table alone is not reported
+    with pytest.raises(RuntimeError) as err:
+        export_isolated(cfg, tmp_path / "isolated")
+    assert "table_5063_34" not in str(err.value)
+
+
+def test_selection_missing_column_is_an_error():
+    import pandas as pd
+
+    from dp2_cutouts.stages.package import selection
+
+    t = pd.DataFrame(dict(cut1_pass=[True, False], in_region=[True, True]))
+    assert selection(t, ["cut1", "in_region"]).tolist() == [True, False]
+    with pytest.raises(KeyError, match="fill_pass"):
+        selection(t, ["cut1", "fill"])
