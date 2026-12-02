@@ -32,6 +32,15 @@
 #            valid for that estimator, overall and by S/N_i and resolution_i; true vs Gaussian PSF for REGAUSS on each
 #            instrument; the true PSFs' HSM size and ellipticity against the catalogue / assumed values. Writes
 #            bench.json and bench_galaxies.csv (ellipticities, flags, times; no pixels).
+#            VIS upsampling (--vis-upsample, default 2; 2026-12-02, first run job 1130232): ~30 % of the MER PSF stamps
+#            (the peakiest, 19.6 % of the flux in the central 0.1" pixel) made every HSM estimator fail ("collapsed to
+#            singular moment matrix": adaptive moments of an undersampled PSF). The VIS stamp and both its PSFs (true,
+#            Gaussian control) are interpolated (lanczos5) onto a k times finer grid before HSM; the bad pixels are
+#            set to 0 before the interpolation and their mask grown by one fine pixel. Tested on the peaky stamps
+#            convolved with known exponentials (k = 2 and 3 agree, within 0.01-0.03 of the truth) and identical to
+#            0.01 where the native measurement works; the native REGAUSS is kept (vis_REGAUSS_native). ngmix and the
+#            raw moments stay on the native grid. Summaries also on the galaxies valid for every estimator (common),
+#            with bootstrap 95 % intervals of R^2 and of the Theil-Sen slope.
 # Usage: python scripts/inspect/psf_benchmark.py <ML config> select [--n 500] [--split test] [--seed 0] [--out DIR]
 #        python scripts/inspect/psf_benchmark.py - vis-psf --targets targets_psf.csv --out vis_psf.npz [--cache DIR]
 #        python scripts/inspect/psf_benchmark.py <ML config> bench [--estimators ...] [--workers N] [--out DIR]
@@ -407,6 +416,33 @@ def ngmix_shape(img, wt, xy, psf, seed, t_guess=4.0):
     return float(e1), float(e2), ""
 
 
+def upsample(img, k):
+    # the image interpolated (lanczos5) onto a k times finer grid, odd size kept for a PSF (centred)
+    import galsim
+    if k <= 1:
+        return img
+    ii = galsim.InterpolatedImage(galsim.Image(np.ascontiguousarray(img, np.float64), scale=1.0),
+                                  x_interpolant="lanczos5")
+    n = img.shape[0] * k + (1 if img.shape[0] % 2 else 0)
+    return ii.drawImage(nx=n, ny=n, scale=1.0 / k, method="no_pixel").array
+
+
+def fine_xy(xy, k, n_native):
+    # a native pixel position on the k times finer grid of upsample (same centre)
+    c0, c1 = (n_native - 1) / 2, (n_native * k + (1 if n_native % 2 else 0) - 1) / 2
+    return (c1 + k * (xy[0] - c0), c1 + k * (xy[1] - c0))
+
+
+def fine_mask(bad, k):
+    from scipy import ndimage
+    if k <= 1:
+        return bad
+    n = bad.shape[0] * k + (1 if bad.shape[0] % 2 else 0)
+    m = np.zeros((n, n), bool)
+    m[:bad.shape[0] * k, :bad.shape[1] * k] = np.kron(bad, np.ones((k, k), bool))
+    return ndimage.binary_dilation(m, iterations=1)
+
+
 def measure_one(item):
     # every estimator on both stamps of one galaxy (one process task) -> flat dict
     import time as _t
@@ -418,15 +454,26 @@ def measure_one(item):
         e1, e2, sig, err = raw_moments(d["img"], bad, d["xy"])
         out.update({f"{side}_raw_e1": e1, f"{side}_raw_e2": e2, f"{side}_raw_sigma_px": sig, f"{side}_raw_err": err})
         tg = max(2 * sig ** 2 - 2 * d["psf_sigma_px"] ** 2, 1.0) if np.isfinite(sig) else 4.0
+        k = int(d.get("upsample", 1))
+        n0 = d["img"].shape[0]
+        if k > 1:
+            # HSM on a k times finer grid (undersampled VIS PSF, see the header); native REGAUSS kept for reference
+            e1, e2, err = hsm_shape(d["img"], bad, d["xy"], d["psf"], "REGAUSS")
+            out.update({f"{side}_REGAUSS_native_e1": e1, f"{side}_REGAUSS_native_e2": e2,
+                        f"{side}_REGAUSS_native_err": err})
+            h_img, h_bad = upsample(np.where(bad, 0.0, d["img"]), k), fine_mask(bad, k)
+            h_xy, h_psf, h_gauss = fine_xy(d["xy"], k, n0), upsample(d["psf"], k), upsample(d["psf_gauss"], k)
+        else:
+            h_img, h_bad, h_xy, h_psf, h_gauss = d["img"], bad, d["xy"], d["psf"], d["psf_gauss"]
         for est in item["estimators"]:
             t0 = _t.perf_counter()
             if est == "ngmix":
                 e1, e2, err = ngmix_shape(d["img"], wt, d["xy"], d["psf"], item["seed"], tg)
             else:
-                e1, e2, err = hsm_shape(d["img"], bad, d["xy"], d["psf"], est)
+                e1, e2, err = hsm_shape(h_img, h_bad, h_xy, h_psf, est)
             out.update({f"{side}_{est}_e1": e1, f"{side}_{est}_e2": e2, f"{side}_{est}_err": err,
                         f"{side}_{est}_s": _t.perf_counter() - t0})
-        e1, e2, err = hsm_shape(d["img"], bad, d["xy"], d["psf_gauss"], "REGAUSS")
+        e1, e2, err = hsm_shape(h_img, h_bad, h_xy, h_gauss, "REGAUSS")
         out.update({f"{side}_REGAUSS_gauss_e1": e1, f"{side}_REGAUSS_gauss_e2": e2, f"{side}_REGAUSS_gauss_err": err})
         ps = raw_moments(d["psf"], np.zeros(d["psf"].shape, bool), ((d["psf"].shape[1] - 1) / 2,) * 2)
         out.update({f"{side}_psf_e1": ps[0], f"{side}_psf_e2": ps[1], f"{side}_psf_sigma_px": ps[2]})
@@ -460,6 +507,24 @@ def relation(x, y):
     r.update(R2=float(1 - np.sum((y - x) ** 2) / ss) if ss > 0 else np.nan, rmse=float(np.sqrt(np.mean((y - x) ** 2))),
              slope_ols=float(a), intercept_ols=float(b), slope_theil_sen=theil_sen(x, y), bias=float(np.mean(x - y)),
              rho2=float(np.corrcoef(x, y)[0, 1] ** 2))
+    return r
+
+
+def boot_relation(x, y, rng, n_boot=300):
+    # relation() plus bootstrap 95 % intervals of R^2 and of the Theil-Sen slope
+    r = relation(x, y)
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    if len(x) < 20:
+        return r
+    bs = []
+    for _ in range(int(n_boot)):
+        i = rng.integers(0, len(x), len(x))
+        b = relation(x[i], y[i])
+        bs.append((b.get("R2", np.nan), b.get("slope_theil_sen", np.nan)))
+    bs = np.asarray(bs, float)
+    r["R2_ci"] = [float(v) for v in np.nanpercentile(bs[:, 0], [2.5, 97.5])]
+    r["slope_theil_sen_ci"] = [float(v) for v in np.nanpercentile(bs[:, 1], [2.5, 97.5])]
     return r
 
 
@@ -504,6 +569,21 @@ def summarise(df, estimators):
         g[f"{side}_by_resolution_i"] = _binned(df, lambda d, side=side: rel(d, f"{side}_REGAUSS_gauss",
                                                                             f"{side}_REGAUSS"), "resolution_i", RES_EDGES)
     res["regauss_gaussian_psf_control"] = g
+    # every estimator on the same galaxies (valid for all of them, both instruments), bootstrap intervals
+    ok = np.ones(len(df), bool)
+    for est in estimators:
+        ok &= df[f"rubin_{est}_e1"].notna().to_numpy() & df[f"vis_{est}_e1"].notna().to_numpy()
+    com = df[ok]
+    rng = np.random.default_rng(0)
+    res["common"] = dict(n=int(ok.sum()), estimators={})
+    for est in estimators:
+        fb = lambda d, est=est: {q: boot_relation(d[f"rubin_{est}_{q}"].to_numpy(float),  # noqa: E731
+                                                  d[f"vis_{est}_{q}"].to_numpy(float), rng) for q in ("e1", "e2")}
+        res["common"]["estimators"][est] = dict(all=fb(com), snr_ge_50=fb(com[com["snr_i"] >= 50]),
+                                                by_snr_i=_binned(com, fb, "snr_i", SNR_EDGES))
+    if "vis_REGAUSS_native_e1" in df:
+        res["vis_upsampled_vs_native_regauss"] = rel(df, "vis_REGAUSS_native", "vis_REGAUSS")
+        res["vis_native_regauss_failure"] = float(df["vis_REGAUSS_native_e1"].isna().mean())
     # frame check: raw moments, VIS against Rubin (positive slopes expected for both components)
     res["frame_check_raw_moments"] = rel(df[df["snr_i"] >= 50], "rubin_raw", "vis_raw")
     # the true PSFs against the catalogue / assumed ones
@@ -519,7 +599,7 @@ def summarise(df, estimators):
     return res
 
 
-def bench(cfg, out=None, estimators=ESTIMATORS, workers=None, max_n=None):
+def bench(cfg, out=None, estimators=ESTIMATORS, workers=None, max_n=None, vis_upsample=2):
     import time
     import pandas as pd
     from dp2_cutouts.deblend import data, shapes
@@ -567,7 +647,7 @@ def bench(cfg, out=None, estimators=ESTIMATORS, workers=None, max_n=None):
             vis=dict(img=np.nan_to_num(ef[i]).astype(np.float64), ivar=np.nan_to_num(eiv[i]).astype(np.float64),
                      bad=v_bad, xy=((ne - 1) / 2 + float(mi["euclid_subpixel_dx"]), (ne - 1) / 2 + float(mi["euclid_subpixel_dy"])),
                      psf=V["psf"][i].astype(np.float64), psf_gauss=shapes.gaussian_psf_image(vsig_assumed, 0.0, 0.0),
-                     psf_sigma_px=vsig_assumed)))
+                     psf_sigma_px=vsig_assumed, upsample=int(vis_upsample))))
     w = int(workers or os.environ.get("SLURM_CPUS_PER_TASK") or 4)
     t0 = time.time()
     recs = _many(items, w)
@@ -584,6 +664,7 @@ def bench(cfg, out=None, estimators=ESTIMATORS, workers=None, max_n=None):
     df.to_csv(d / "bench_galaxies.csv", index=False)
     res = summarise(df, estimators)
     res.update(n_targets=int(len(t)), n_psf_ok=int(keep.sum()), rubin_frame_jacobian=J.tolist(), vis_psf_fwhm_assumed=vfwhm,
+               vis_upsample=int(vis_upsample),
                convention="distortion e = (a^2 - b^2) / (a^2 + b^2), KSB / ngmix shears converted; pixel units")
     (d / "bench.json").write_text(json.dumps(res, indent=1, default=float))
     print_bench(res)
@@ -602,6 +683,21 @@ def print_bench(res):
         for b, v in r["by_snr_i"].items():
             print(f"      S/N {b:8s} " + " | ".join(f"{q}: n {v[q]['n']} R2 {f(v[q].get('R2'))} slope "
                                                     f"{f(v[q].get('slope_theil_sen'))}" for q in ("e1", "e2")))
+    c = res.get("common")
+    if c:
+        print(f"\n===== the same {c['n']} galaxies for every estimator (bootstrap 95 % intervals) =====")
+        ci = lambda v, k: (f"{v[k]:+.3f} [{v[k + '_ci'][0]:+.3f}, {v[k + '_ci'][1]:+.3f}]"  # noqa: E731
+                           if k + "_ci" in v else f(v.get(k)))
+        for est, r in c["estimators"].items():
+            for tag in ("all", "snr_ge_50"):
+                v = r[tag]
+                print(f"  {est:8s} {tag:9s} " + " | ".join(f"{q}: n {v[q]['n']} R2 {ci(v[q], 'R2')} slope "
+                                                          f"{ci(v[q], 'slope_theil_sen')}" for q in ("e1", "e2")))
+    if "vis_upsampled_vs_native_regauss" in res:
+        u = res["vis_upsampled_vs_native_regauss"]
+        print(f"  VIS REGAUSS upsampled vs native (where native works; native failures "
+              f"{res['vis_native_regauss_failure']:.3f}): " + " | ".join(
+                  f"{q}: n {u[q]['n']} slope {f(u[q].get('slope_theil_sen'))} rmse {f(u[q].get('rmse'))}" for q in ("e1", "e2")))
     g = res["regauss_gaussian_psf_control"]
     print("\n===== REGAUSS, Gaussian PSF approximation =====")
     for k in ("rubin_true_vs_gauss", "vis_true_vs_gauss", "vis_vs_rubin_gauss"):
@@ -623,6 +719,7 @@ def main():
     ap.add_argument("--estimators", nargs="+", default=list(ESTIMATORS))
     ap.add_argument("--workers", type=int)
     ap.add_argument("--max-n", type=int)
+    ap.add_argument("--vis-upsample", type=int, default=2)
     ap.add_argument("--targets")
     ap.add_argument("--cache", default="vis_psf_tiles")
     ap.add_argument("--n", type=int, default=500)
@@ -638,7 +735,7 @@ def main():
     if a.step == "select":
         select(cfg, a.n, a.split, a.seed, a.out)
     elif a.step == "bench":
-        bench(cfg, a.out, tuple(a.estimators), a.workers, a.max_n)
+        bench(cfg, a.out, tuple(a.estimators), a.workers, a.max_n, a.vis_upsample)
 
 
 if __name__ == "__main__":
