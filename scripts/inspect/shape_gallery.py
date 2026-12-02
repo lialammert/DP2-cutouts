@@ -13,17 +13,19 @@
 #                     pixel noise (+-5 sigma: the target should vanish, the partner remain). On the residual: the
 #                     blend's detections again (black x, the same positions), and the residual's own detections that
 #                     match none of them (radius.json of unrecognized_blends, else 0.6"), checked against Euclid:
-#                       green   matched to a VIS detection (same detector on the unmasked VIS stamp, Gaussian VIS PSF;
-#                               positions moved into the Rubin frame through the target's catalogue positions in both
-#                               stamps, 0.1" / 0.2"): an unrecognized blend confirmed by Euclid;
+#                       green   a Euclid catalogue object there: the position, moved into the VIS stamp through the
+#                               target's catalogue positions in both stamps (0.1" / 0.2"), falls in the segment of a
+#                               Euclid neighbour (the MER segmentation masked in the VIS input, euclid_fill, grown by
+#                               the matching radius) or within the radius of the partner's catalogue position: an
+#                               unrecognized blend confirmed by Euclid. (2026-12-02: not a blind VIS detection, which
+#                               fired on the substructure and noise of extended galaxies and confirmed anything);
 #                       violet  not confirmed by Euclid despite a high estimated detectability: estimated VIS S/N =
 #                               kappa x its Rubin residual S/N >= 2 x --det-thresh, kappa = VIS / Rubin significance of
 #                               the TARGET (a per-stamp depth ratio). Caveat: it assumes the neighbour has the target's
 #                               colour and size; a neighbour much redder than the target can be real and missed by VIS,
 #                               so violet is not a proof of a false detection (Anna, 2026-12-02);
 #                       orange  not confirmed by Euclid, low estimated detectability (cannot be confirmed by VIS);
-#   VIS observed      neighbour masks outlined in red, the VIS detections (black x); A, B VIS: their VIS draw means
-#                     (K1's decoder).
+#   VIS observed      the Euclid neighbours' segments outlined in red; A, B VIS: their VIS draw means (K1's decoder).
 # Targets resolved in VIS only (--min-res: resolution factor R2 = 1 - sigma_PSF^2 / sigma_obs^2 of the adaptive
 # moments; compact objects give REGAUSS artefacts, small q without elongation).
 # Under every image, the target's ellipticity (e1, e2) as raw adaptive moments ("mom", PSF included) and corrected for
@@ -107,10 +109,29 @@ def detect_vis(c, g, thresh):
     return np.array([[q["x"], q["y"], q["snr"]] for q in d], float).reshape(-1, 3), smap
 
 
-def vis_to_rubin(c, g, xy):
-    # VIS stamp pixels -> Rubin stamp pixels through the target's catalogue positions in both (same orientation:
-    # x column west, y row north; 0.1" / 0.2")
-    return c["pos_t_r"][g] + (np.asarray(xy, float).reshape(-1, 2) - c["pos_t_e"][g]) * (float(c["vs"]) / ac.RS)
+def rubin_to_vis(c, g, xy):
+    # Rubin stamp pixels -> VIS stamp pixels through the target's catalogue positions in both (same orientation:
+    # x column west, y row north; 0.2" / 0.1")
+    return c["pos_t_e"][g] + (np.asarray(xy, float).reshape(-1, 2) - c["pos_t_r"][g]) * (ac.RS / float(c["vs"]))
+
+
+def euclid_lookup(c, g, radius_px):
+    # (x, y) Rubin pixels -> True where Euclid's catalogue has an object: the neighbours' MER segments (euclid_fill)
+    # grown by the matching radius, or within the radius of the partner's catalogue position
+    from scipy import ndimage
+    r_e = radius_px * ac.RS / float(c["vs"])
+    seg = c["vis_fill"][g].astype(bool) if "vis_fill" in c else np.zeros(c["vis_raw"][g].shape, bool)
+    if seg.any():
+        seg = ndimage.binary_dilation(seg, iterations=max(int(round(r_e)), 1))
+    pp = c["pos_p_e"][g] if "pos_p_e" in c else np.array([np.nan, np.nan])
+
+    def f(xy_r):
+        xe, ye = rubin_to_vis(c, g, xy_r)[0]
+        i, j = int(round(ye)), int(round(xe))
+        inside = 0 <= i < seg.shape[0] and 0 <= j < seg.shape[1] and bool(seg[i, j])
+        near_p = bool(np.all(np.isfinite(pp)) and np.hypot(xe - pp[0], ye - pp[1]) <= r_e)
+        return inside or near_p
+    return f
 
 
 def local_max(smap, xy, r=2):
@@ -122,17 +143,15 @@ def local_max(smap, xy, r=2):
     return float(np.nanmax(smap[max(y - r, 0):y + r + 1, max(x - r, 0):x + r + 1]))
 
 
-def classify(res_det, blend_det, vis_det_r, kappa, radius_px, thresh):
-    # residual detections that match no detection of the blend (new), each classified against Euclid:
-    # "euclid" (a VIS detection within the radius), "unconf_high" (none, although the estimated VIS S/N kappa x its
-    # Rubin S/N >= 2 thresh), "unconf_low" (none, low estimated detectability) -> list of (x, y, class)
+def classify(res_det, blend_det, in_euclid, kappa, radius_px, thresh):
+    # residual detections that match no detection of the blend (new), each classified against Euclid's catalogue
+    # (in_euclid: Rubin position -> bool): "euclid" (a Euclid object there), "unconf_high" (none, although the estimated
+    # VIS S/N kappa x its Rubin S/N >= 2 thresh), "unconf_low" (none, low estimated detectability) -> (x, y, class)
     known = np.zeros(len(res_det), bool)
     for a, _, _ in ac.match(res_det[:, :2], blend_det[:, :2], radius_px):
         known[a] = True
     new = res_det[~known]
-    conf = np.zeros(len(new), bool)
-    for a, _, _ in ac.match(new[:, :2], vis_det_r, radius_px):
-        conf[a] = True
+    conf = np.array([bool(in_euclid(d[:2])) for d in new], bool)
     out = []
     for k, (x, y, snr) in enumerate(new):
         if conf[k]:
@@ -217,8 +236,8 @@ def run(cache, split="val", n=8, min_snr=80.0, max_q=0.5, max_err=0.08, select="
         vsoft = max(vtop / 50, 1e-12)
         bl = measure_blend(c, g)
         det_blend, smap_r = detect(c, g, obs, det_thresh)
-        det_vis, smap_v = detect_vis(c, g, det_thresh)
-        det_vis_r = vis_to_rubin(c, g, det_vis[:, :2])
+        _, smap_v = detect_vis(c, g, det_thresh)
+        in_euclid = euclid_lookup(c, g, radius_px)
         # per-stamp depth ratio: VIS / Rubin significance of the target itself
         kappa = local_max(smap_v, c["pos_t_e"][g]) / local_max(smap_r, c["pos_t_r"][g])
         for j, (key, title) in enumerate(cols):
@@ -240,7 +259,7 @@ def run(cache, split="val", n=8, min_snr=80.0, max_q=0.5, max_err=0.08, select="
                 res = obs - c[f"rubin_{r}_mean"][g][..., ac.IB].astype(float)
                 ax.imshow(res * sig, origin="lower", cmap="RdBu_r", vmin=-5, vmax=5)
                 mark(ax, det_blend[:, :2], C_KNOWN)
-                cl = classify(detect(c, g, res, det_thresh)[0], det_blend, det_vis_r, kappa, radius_px, det_thresh)
+                cl = classify(detect(c, g, res, det_thresh)[0], det_blend, in_euclid, kappa, radius_px, det_thresh)
                 for k_, col in C_CLASS.items():
                     mark(ax, np.array([(x, y) for x, y, q in cl if q == k_]).reshape(-1, 2), col, ms=7, mew=1.4)
                 nc = {k_: sum(q == k_ for _, _, q in cl) for k_ in C_CLASS}
@@ -253,7 +272,6 @@ def run(cache, split="val", n=8, min_snr=80.0, max_q=0.5, max_err=0.08, select="
                           vmin=-0.05, vmax=1)
                 if "vis_fill" in c and c["vis_fill"][g].any():
                     ax.contour(c["vis_fill"][g].astype(float), levels=[0.5], colors="#ec4647", linewidths=0.5)
-                mark(ax, det_vis[:, :2], C_KNOWN)
                 v = vis[int(g)]
                 lab = ((c["meta_e1_vis"][g], c["meta_e2_vis"][g]), v["rg"])
             else:
@@ -278,8 +296,8 @@ def run(cache, split="val", n=8, min_snr=80.0, max_q=0.5, max_err=0.08, select="
                  f"moments (PSF included), RG = REGAUSS corrected for that image's PSF, q = axis ratio from RG; "
                  f"deblends and generated VIS: mean over the draws. Catalogue target +; VIS masks red. Detection "
                  f"({det_thresh:g}$\\sigma$, PSF-matched filter): black x = Rubin detections of the blend (also drawn on "
-                 f"the residuals) / VIS detections on the VIS stamp; new residual detections: green = confirmed by a "
-                 f"VIS detection, violet = not confirmed by Euclid despite a high estimated detectability ($\\kappa$ "
+                 f"the residuals); new residual detections: green = a Euclid catalogue object there (neighbour segment or "
+                 f"partner), violet = not confirmed by Euclid despite a high estimated detectability ($\\kappa$ "
                  f"S/N$_{{res}} \\geq$ {2 * det_thresh:g}, $\\kappa$ = VIS / Rubin S/N of the target: assumes the "
                  f"neighbour's colour), orange = not confirmed, low estimated detectability.",
                  fontsize=7, color=C_TXT, x=0.01, ha="left", wrap=True)

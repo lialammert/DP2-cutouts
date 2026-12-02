@@ -2915,7 +2915,7 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert pg is not None and pg.exists() and pg.with_suffix(".png").exists()
         assert abs(sg.axis_ratio(0.6, 0.0) - 0.5) < 1e-9
         res = np.array([[10.0, 10.0, 9.0], [30.0, 30.0, 8.0], [5.0, 40.0, 30.0], [40.0, 5.0, 6.0]])
-        cl = sg.classify(res, np.array([[10.5, 10.0, 20.0]]), np.array([[30.5, 30.0]]), 0.5, 3.0, 5.0)
+        cl = sg.classify(res, np.array([[10.5, 10.0, 20.0]]), lambda xy: abs(xy[0] - 30.5) < 3, 0.5, 3.0, 5.0)
         assert [q for _, _, q in cl] == ["euclid", "unconf_high", "unconf_low"]     # (10, 10) matches the blend: not new
     finally:
         for name in mods:
