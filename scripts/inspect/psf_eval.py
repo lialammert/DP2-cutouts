@@ -37,8 +37,10 @@
 # Rubin shape: both noiseless; and the VIS observed shape, whose noise the draws lack: a lower bound).
 # Writes <psf_bench>/eval/psf_eval.json, shapes_eval.npz (shapes only, no pixels) and figures. GPU for the decoding
 # (seconds), CPU pool for the measurements.
+# --set: config overrides (2026-12-03, B': deblend.runs.k1=dbl4_k1d deblend.runs.k2=dbl4_k2d, the draws decoded by K1' /
+# K2'); --tag: psf_eval_<tag>.json / shapes_eval_<tag>.npz next to the step-2 files (same PSF folder), not over them.
 # Usage: python scripts/inspect/psf_eval.py <ML config> --cache DIR_AB_PREDICT [--k-draws 16] [--estimators REGAUSS
-#        ngmix] [--workers N] [--max-n N] [--measure-only | --analyse-only]
+#        ngmix] [--workers N] [--max-n N] [--measure-only | --analyse-only] [--set KEY=VALUE] [--tag NAME]
 
 import argparse
 import json
@@ -387,11 +389,12 @@ def print_res(res):
 
 
 def run(cfg, cache, k_draws=16, estimators=("ngmix", "REGAUSS"), workers=None, max_n=None, measure_only=False,
-        analyse_only=False, out=None, sets=SETS):
+        analyse_only=False, out=None, sets=SETS, tag=None):
     d = pb.out_dir(cfg, out) / "eval"
     d.mkdir(parents=True, exist_ok=True)
     w = int(workers or os.environ.get("SLURM_CPUS_PER_TASK") or 4)
-    fs = d / "shapes_eval.npz"
+    sfx = f"_{tag}" if tag else ""
+    fs = d / f"shapes_eval{sfx}.npz"
     if not analyse_only:
         psfs = psf_maps(d)
         note(f"{len(psfs)} galaxies with both true PSFs")
@@ -412,9 +415,9 @@ def run(cfg, cache, k_draws=16, estimators=("ngmix", "REGAUSS"), workers=None, m
             s, n = k.split("__", 1)
             sh.setdefault(s, {})[n] = z[k]
     res = analyse(sh, est)
-    (d / "psf_eval.json").write_text(json.dumps(res, indent=1, default=float))
+    (d / f"psf_eval{sfx}.json").write_text(json.dumps(res, indent=1, default=float))
     print_res(res)
-    note(f"-> {d / 'psf_eval.json'}")
+    note(f"-> {d / f'psf_eval{sfx}.json'}")
     return res
 
 
@@ -430,9 +433,11 @@ def main():
     ap.add_argument("--measure-only", action="store_true")
     ap.add_argument("--analyse-only", action="store_true")
     ap.add_argument("--out")
+    ap.add_argument("--set", action="append", default=[], help="config override key=value")
+    ap.add_argument("--tag", help="suffix of the output files (psf_eval_<tag>.json)")
     a = ap.parse_args()
-    run(MLConfig.load(a.config), a.cache, a.k_draws, tuple(a.estimators), a.workers, a.max_n, a.measure_only,
-        a.analyse_only, a.out)
+    run(MLConfig.load(a.config, a.set), a.cache, a.k_draws, tuple(a.estimators), a.workers, a.max_n, a.measure_only,
+        a.analyse_only, a.out, tag=a.tag)
 
 
 if __name__ == "__main__":

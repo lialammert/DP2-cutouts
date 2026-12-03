@@ -13,6 +13,8 @@
 #   VIS decoder: teacher, mean and standard deviation of A and of B; the shapes (REGAUSS, Gaussian PSF) of
 #   --k-cal single draws of A and B, Rubin i and VIS, at the target position (calibration of the predicted shape
 #   distributions); positions of the target and of the partner in both stamps (ab_common.positions_d2).
+# B' (2026-12-03: deblend.B.teacher_input = scene): the D2 teacher is K1 (K1' through deblend.runs.k1) on the whole VIS
+# blend (hrdata scene, B''s training target), not on the masked central; the VIS target and its weights unchanged.
 # Writes <deblend>/diagnostics/ab_eval/cache_<d1|d2>_<split>.npz. --count: the numbers available, no model run.
 # Usage: python scripts/inspect/ab_predict.py <ML config> [--n-d2 300] [--n-d1 300] [--k 32] [--count]
 
@@ -123,6 +125,9 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
     n_r, b_r, n_e = int(cfg["rubin"]["stamp_px"]), len(cfg["rubin"]["bands"]), int(cfg["euclid"]["stamp_px"])
     # B-Oracle standing for B (deblend.runs.B overridden, 2026-12-01): its samples take the true geometry
     geo = any(getattr(camp.samplers.get(r), "needs_geometry", False) for r in students)
+    scene = str((cfg["deblend"].get("B") or {}).get("teacher_input", "central")) == "scene"
+    if scene:
+        note("teacher on D2 = K1 on the whole VIS blend (deblend.B.teacher_input scene: B')")
     res = {}
     for (dset, sp), (rows, ds_all) in plan.items():
         if not len(rows):
@@ -130,7 +135,8 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
         st = ds_all.st
         meta = st.meta
         cls = data.D2Batches if dset == "d2" else data.D1Batches
-        ds = cls(cfg, sp, int(chunk), False, indices=rows, meta_columns=columns(cfg, dset), geometry=geo)
+        ds = cls(cfg, sp, int(chunk), False, indices=rows, meta_columns=columns(cfg, dset), geometry=geo,
+                 **(dict(hr=True) if scene and dset == "d2" else {}))
         p_in, p_flux, p_w, p_psf = ("x_in", "x_flux", "x_w", "x_psf") if dset == "d2" else \
             ("r_in", "r_flux", "r_w", "r_psf")
         acc = {}

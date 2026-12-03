@@ -3430,6 +3430,22 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     xb, _ = trb[0]
     assert "d2_e_scene" in xb and "d1_e_in" in xb
     np.testing.assert_allclose(np.asarray(xb["d2_e_in"]).shape, np.asarray(xb["d2_e_flux"]).shape[:-1] + (2,))
+    # evaluation cache of B' (2026-12-03): ab_predict with teacher_input scene, B alone, the teacher from the scene
+    import sys
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    names = ("ab_common", "ab_predict")
+    try:
+        for name in names:
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            sys.modules[name] = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sys.modules[name])
+        r = sys.modules["ab_predict"].run(cb, n_d2=4, n_d1=0, d2_splits=("val",), k=2, k_cal=2, chunk=4,
+                                          students=("B",), out=tmp_path / "bp_eval")
+        cz = np.load(r["d2_val"]["path"])
+        assert cz["z_B"].shape[:2] == (len(cz["rows"]), 2) and cz["z_teacher_mu"].shape[0] == len(cz["rows"])
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
 
 
 def test_compact_scene_gives_the_same_hr_items(cfg, tmp_path):
