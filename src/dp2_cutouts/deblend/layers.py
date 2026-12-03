@@ -101,14 +101,25 @@ class ConvEmbedder(keras.Model):
         self.mc_dropout = bool(mc_dropout)
         self.drop = layers.Dropout(self.rate) if self.rate > 0 else None
 
-    def call(self, x, cond=None, training=False):
+    def trunk(self, x):
+        # the feature map of the last level (B-CLIP's interface, as FlatEmbedder.trunk)
         x = normalise_input(x)
         for b in self.blocks:
             x = b(x)
+        return x
+
+    def head_of(self, x, cond=None, training=False):
         h = self.act(self.dense(self.flat(self.sq_act(self.squeeze(x)))))
         if self.drop is not None:
             h = self.drop(h, training=bool(training) or self.mc_dropout)
         return with_cond(h, cond)
+
+    def features(self, x, cond=None, training=False):
+        f = self.trunk(x)
+        return f, self.head_of(f, cond, training)
+
+    def call(self, x, cond=None, training=False):
+        return self.head_of(self.trunk(x), cond, training)
 
 
 class FlatEmbedder(keras.Model):
@@ -141,7 +152,8 @@ class FlatEmbedder(keras.Model):
         self.mc_dropout = bool(mc_dropout)
         self.drop = layers.Dropout(self.rate) if self.rate > 0 else None
 
-    def call(self, x, cond=None, training=False, aux=None, extra=None):
+    def trunk(self, x, aux=None, extra=None):
+        # The convolutional part: the feature map before the flatten (Rubin 8 x 8 x 128, VIS 15 x 15 x 128).
         # aux (B, n, n, k): extra input channels appended after the flux normalisation (the Rubin VAE's normalised
         # inverse variances, 2026-11-29).
         # extra (B, m, m, filters[-1]) (B-Oracle, 2026-12-01): added to the output of the first convolution of the
@@ -157,6 +169,19 @@ class FlatEmbedder(keras.Model):
                 x = b(x)
         if self.dil is not None:
             x = self.dil_act(self.dil(x))
+        return x
+
+    def features(self, x, cond=None, training=False, aux=None, extra=None):
+        # (feature map, embedding) in one pass (B-CLIP, 2026-12-03: the contrastive head reads the map, the CFM the
+        # embedding); the embedding is exactly call()'s
+        f = self.trunk(x, aux, extra)
+        return f, self.head_of(f, cond, training)
+
+    def call(self, x, cond=None, training=False, aux=None, extra=None):
+        return self.head_of(self.trunk(x, aux, extra), cond, training)
+
+    def head_of(self, x, cond=None, training=False):
+        # feature map -> flatten -> compact embedding -> dropout -> PSF appended
         h = self.flat(x)
         if self.dense is not None:
             h = self.act(self.dense(h))

@@ -659,6 +659,159 @@ class RunB2Model(Tracked):
         return t
 
 
+class ClipHeads(keras.Model):
+    # B-CLIP (2026-12-03, Anna): projections of the Rubin backbone's feature map (8 x 8 x 128, before its flatten and
+    # compact embedding: the encoder probes showed the morphology fading in the last layers) and of the frozen K1'
+    # trunk's VIS feature map (15 x 15 x 128, before K1''s embedding, which learnt to drop the neighbours) onto a
+    # common unit sphere, and the learnt temperature (CLIP: log of the inverse temperature, initialised at 1 / 0.07,
+    # capped at 100).
+    #   Rubin  Conv 3x3 128 -> 32, PReLU, flatten 2 048, Dense 256, PReLU, Dense proj
+    #   VIS    Conv 3x3 stride 2 128 -> 64, PReLU (8 x 8), Conv 3x3 64 -> 32, PReLU, flatten 2 048, Dense 256, PReLU,
+    #          Dense proj
+    def __init__(self, proj=128, temperature=0.07, **kw):
+        super().__init__(**kw)
+        L = keras.layers
+        self.r = [L.Conv2D(32, 3, padding="same"), L.PReLU(shared_axes=[1, 2]), L.Flatten(), L.Dense(256), L.PReLU(),
+                  L.Dense(int(proj))]
+        self.e = [L.Conv2D(64, 3, strides=2, padding="same"), L.PReLU(shared_axes=[1, 2]),
+                  L.Conv2D(32, 3, padding="same"), L.PReLU(shared_axes=[1, 2]), L.Flatten(), L.Dense(256), L.PReLU(),
+                  L.Dense(int(proj))]
+        self.log_scale = self.add_weight(shape=(), initializer=keras.initializers.Constant(np.log(1.0 / temperature)),
+                                         name="log_scale")
+
+    @staticmethod
+    def _run(layers_, x):
+        for lay in layers_:
+            x = lay(x)
+        return x / ops.sqrt(ops.sum(x * x, axis=-1, keepdims=True) + 1e-12)
+
+    def rubin(self, f):
+        return self._run(self.r, f)
+
+    def vis(self, f):
+        return self._run(self.e, f)
+
+    def scale(self):
+        return ops.exp(ops.minimum(self.log_scale, np.log(100.0)))
+
+    def call(self, f_r, f_e):
+        return self.rubin(f_r), self.vis(f_e)
+
+
+def clip_valid_pairs(grp, xy, radius_px):
+    # (B, B) mask of the pairs kept as negatives: every off-diagonal pair except the false negatives, cutouts of the
+    # same (tract, patch) closer than radius_px (their stamps overlap: the same sources); the diagonal is the positive
+    if grp is None:
+        return None
+    g = ops.cast(grp, "int32")
+    same = ops.equal(g[:, None], g[None, :])
+    d2 = ops.sum((xy[:, None, :] - xy[None, :, :]) ** 2, axis=-1)
+    close = same & (d2 < float(radius_px) ** 2)
+    eye = ops.eye(ops.shape(g)[0], dtype="bool")
+    return ops.logical_or(ops.logical_not(close), eye)
+
+
+def clip_loss(z_r, z_e, scale, valid=None):
+    # symmetric InfoNCE over the batch (Rubin -> VIS and VIS -> Rubin), the false negatives out of the softmax;
+    # returns (loss, top-1 accuracy Rubin -> VIS)
+    logits = scale * ops.matmul(z_r, ops.transpose(z_e))
+    if valid is not None:
+        logits = ops.where(valid, logits, -1e9)
+    n = ops.shape(logits)[0]
+    lab = ops.arange(n)
+    ce = lambda lg: -ops.mean(ops.take_along_axis(ops.log_softmax(lg, axis=-1), lab[:, None], axis=-1))  # noqa: E731
+    loss = 0.5 * (ce(logits) + ce(ops.transpose(logits)))
+    acc = ops.mean(ops.cast(ops.equal(ops.argmax(logits, axis=-1), lab), "float32"))
+    return loss, acc
+
+
+class RunBClipModel(Tracked):
+    # B-CLIP (2026-12-03, Anna): Run B fine-tuned with an auxiliary contrastive objective between the whole Rubin blend
+    # and the whole VIS scene of the same D2 target. The CFM student (backbone + field, from B's best checkpoint)
+    # keeps B's objective and targets exactly (the frozen K1 on the masked central, D2, and the D1 replay); one pass
+    # of the Rubin backbone (FlatEmbedder.features) gives its feature map to the CLIP head and its PSF-conditioned
+    # embedding to the CFM field. The VIS side is the frozen K1' trunk (on the fly: no cache, the D4 augmentation
+    # synchronised by the loader) and a trainable head. D2 only:
+    #   L = CFM_D2 + lambda_replay CFM_D1 + lambda_clip CLIP_D2
+    # lambda_clip = 0: B-FT, the control (same data, updates and heads, no contrastive gradient). At inference nothing
+    # changes: Rubin blend -> backbone -> CFM -> 32-D latent -> K2. Validation also reports the retrieval accuracy
+    # with the VIS view reduced to the central only (neighbours masked) and to the companion only (central masked):
+    # which of the two the contrastive match relies on.
+    main_term = "cfm"
+    aux_terms = ("clip",)
+
+    def __init__(self, k1_encoder, student, k1d_embed, heads, stats, lambda_replay=1.0, lambda_clip=0.0,
+                 fn_radius_px=30.0, seed=0, **kw):
+        super().__init__(**kw)
+        self.teacher = k1_encoder
+        self.teacher.trainable = False
+        self.vis_trunk = k1d_embed
+        self.vis_trunk.trainable = False
+        self.student, self.heads = student, heads
+        self.lambda_replay, self.lambda_clip = float(lambda_replay), float(lambda_clip)
+        self.fn_radius_px = float(fn_radius_px)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "clip", "clip_acc", "clip_scale", "clip_acc_central",
+                             "clip_acc_companion"])
+
+    @property
+    def lambdas(self):
+        return dict(clip=self.lambda_clip)
+
+    def set_lambdas(self, lam):
+        self.lambda_clip = float(lam["clip"])
+
+    def grad_groups(self):
+        return dict(backbone=self.student.context.trainable_variables,
+                    field=self.student.field.trainable_variables, clip=self.heads.trainable_variables)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            # B's teacher input: the masked central (e_in_c when the loader also gives the scene as e_in)
+            t_in = x.get(p + "e_in_c", x[p + "e_in"])
+            mu, lv = self.teacher(t_in, training=False)
+            mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+            f, h = self.student.context.features(x[p + side + "_in"], cond=x.get(p + side + "_psf"),
+                                                 training=training)
+            out[f"h_{name}"] = h
+            _cfm_targets(out, name, x, p, training, self.student.stats, self.seed_gen, mu, lv)
+            if name == "d2" and p + "e_in_c" in x:
+                out["z_r"], out["z_e"] = self.heads(f, ops.stop_gradient(self.vis_trunk.trunk(x[p + "e_in"])))
+                for v, key in (("central", "e_in_conly"), ("companion", "e_in_ronly")):
+                    if p + key in x:
+                        out[f"z_e_{v}"] = self.heads.vis(ops.stop_gradient(self.vis_trunk.trunk(x[p + key])))
+        return out
+
+    def _valid(self, x, p):
+        g = x.get(p + "clip_grp")
+        return None if g is None else clip_valid_pairs(g, ops.cast(x[p + "clip_xy"], "float32"), self.fn_radius_px)
+
+    def terms(self, x, out):
+        t = {}
+        p2 = ""
+        for name, p, side in halves(x):
+            t[f"cfm_{name}"] = _cfm_loss(self.student.field, out, name, self.seed_gen)
+            if name == "d2":
+                p2 = p
+        clip = 0.0
+        if "z_r" in out:
+            valid = self._valid(x, p2)
+            clip, t["clip_acc"] = clip_loss(out["z_r"], out["z_e"], self.heads.scale(), valid)
+            t["clip"] = clip
+            t["clip_scale"] = self.heads.scale()
+            for v in ("central", "companion"):
+                if f"z_e_{v}" in out:
+                    t[f"clip_acc_{v}"] = clip_loss(out["z_r"], out[f"z_e_{v}"], self.heads.scale(), valid)[1]
+        g = dict(cfm=t["cfm_d2"] + self.lambda_replay * t.get("cfm_d1", 0.0), clip=clip)
+        return t, g
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out)
+        t["total_loss"] = g["cfm"] + self.lambda_clip * g["clip"]
+        return t
+
+
 class ShapeHead(keras.Model):
     # B3's frozen parameter decoder MLP1: K1 latent (raw units) + PSF features -> (e1, e2); MLP 256 -> 128 -> 2 (SiLU)
     # on inputs standardised with its own training statistics (xm, xs), outputs in units of (ym, ys): the statistics

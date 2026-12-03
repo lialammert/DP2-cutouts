@@ -3446,6 +3446,56 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     finally:
         for name in names:
             sys.modules.pop(name, None)
+    # B-CLIP (2026-12-03): B (here the toy B') fine-tuned with the contrastive head; lambda calibrated, then B-FT
+    raw["deblend"]["runs"].update(B="t_bd", bclip="t_bclip")
+    raw["deblend"]["bclip"] = dict(lambda_clip=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
+                                   grad_monitor_batches=1, proj_dim=16, mask_foreign=False,
+                                   train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
+    cc = MLConfig(raw=raw, path=cfg.path)
+    rc = train.train(cc, "bclip", max_steps=2)
+    assert (rc / "DONE").exists() and (rc / "clip_heads_best.weights.h5").exists()
+    cal = json.loads((rc / "aux_calibration.json").read_text())
+    assert cal["lambdas"]["clip"] > 0 and "g_clip" in cal["median_norms"]
+    assert (rc / "ema_start_check.json").exists()
+    hist = (rc / "history.csv").read_text().splitlines()[0].split(",")
+    assert {"clip", "clip_acc", "val_clip_acc", "val_clip_acc_central", "val_clip_acc_companion", "val_cfm_d2"} <= set(hist)
+    sc = train.settings(cc, "bclip")
+    sc["_run_dir"] = str(tmp_path / "c")
+    (tmp_path / "c").mkdir()
+    mc, (trc, vac), _, _ = train.build(cc, "bclip", sc, 0, {k: train.dep_dir(cc, k) for k in ("k1", "B", "k1d")})
+    xc, _ = trc[0]
+    assert {"d2_e_in", "d2_e_in_c", "d1_e_in"} <= set(xc)
+    xv, _ = vac[0]
+    assert {"d2_e_in_conly", "d2_e_in_ronly"} <= set(xv)
+    # B-FT: the same stage with lambda_clip 0, no calibration
+    raw["deblend"]["runs"]["bclip"] = "t_bft"
+    raw["deblend"]["bclip"]["lambda_clip"] = 0.0
+    rf = train.train(MLConfig(raw=raw, path=cfg.path), "bclip", max_steps=2)
+    assert (rf / "DONE").exists() and not (rf / "aux_calibration.json").exists()
+
+
+def test_flat_embedder_features_equal_call_and_clip_pairs():
+    # B-CLIP (2026-12-03): FlatEmbedder.features gives the call's embedding and the map before the flatten; the
+    # contrastive negatives exclude the overlapping cutouts of the same (tract, patch), never the positive
+    from keras import ops
+
+    from dp2_cutouts.deblend import layers as L
+    from dp2_cutouts.deblend.models import clip_loss, clip_valid_pairs
+    emb = L.FlatEmbedder(proj=16, name="e")
+    x = np.random.default_rng(0).normal(size=(3, 59, 59, 6)).astype(np.float32)
+    c = np.ones((3, 4), np.float32)
+    f, h = emb.features(x, cond=c)
+    assert tuple(f.shape) == (3, 8, 8, 128)
+    np.testing.assert_allclose(np.asarray(h), np.asarray(emb(x, cond=c)), rtol=1e-6, atol=1e-6)
+    grp = np.array([0, 0, 1, 0], np.int32)
+    xy = np.array([[0, 0], [10, 0], [0, 0], [100, 0]], np.float32)
+    v = np.asarray(clip_valid_pairs(grp, xy, 30.0))
+    assert v[0, 0] and not v[0, 1] and not v[1, 0] and v[0, 2] and v[0, 3] and v[1, 1]
+    z = np.eye(4, dtype=np.float32)
+    loss, acc = clip_loss(z, z, 10.0, v)
+    assert float(acc) == 1.0 and float(loss) < 0.1
+    loss2, _ = clip_loss(z, z[::-1], 10.0, None)
+    assert float(loss2) > float(loss) + 1.0
 
 
 def test_compact_scene_gives_the_same_hr_items(cfg, tmp_path):

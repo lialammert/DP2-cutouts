@@ -58,7 +58,7 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
                      RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel,
-                     k1d_grad_split)
+                     k1d_grad_split, ClipHeads, RunBClipModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
@@ -66,7 +66,7 @@ from .tracking import WandbLogger, images_enabled
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
                boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss",
-               k1d="val_total_loss")
+               k1d="val_total_loss", bclip="val_cfm_d2")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -530,7 +530,7 @@ def val_noise(stage, s):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, 2)))
         return dict(d2=sp, d1=sp)
-    if stage in ("B", "c3", "b2", "b3", "boracle"):
+    if stage in ("B", "c3", "b2", "b3", "boracle", "bclip"):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_eps=("normal", (M, d)), cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, d)))
         return dict(d2=sp, d1=sp)
@@ -558,7 +558,12 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     geo = bool(s["model"].get("geometry"))
     # the whole D2 VIS scene (hrdata.d2_items: e_in = central + companion, foreign sources sky-filled): HR-VAE, K1'
     # (its D2 input) and B' (teacher_input scene: its D2 teacher targets K1'(whole blend))
-    hr = s["stage"] in ("hr1a", "k1d") or str(s["model"].get("teacher_input", "central")) == "scene"
+    hr = s["stage"] in ("hr1a", "k1d", "bclip") or str(s["model"].get("teacher_input", "central")) == "scene"
+    # B-CLIP (2026-12-03): the D2 loaders also give B's masked-central teacher input, the contrastive groups and the
+    # validation views; the VIS scene with or without the foreign sources (deblend.bclip.mask_foreign, default false:
+    # the whole scene, as the Rubin blend sees it)
+    clip = s["stage"] == "bclip"
+    ckw = dict(clip=True, mask_foreign=bool(s["model"].get("mask_foreign", False))) if clip else {}
     from . import geometry as geo_
     if which == "d1":
         cols = tuple(data.train_columns(cfg, "d1")) + (data.SHAPE_COLUMNS if shp else ()) + \
@@ -594,7 +599,7 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
                                val_noise=noise.get("d1"), shape_targets=shp, geometry=geo, hr=hr, **vkw))
     if which == "d2":
         cols = tuple(data.train_columns(cfg, "d2")) + (data.SHAPE_COLUMNS if shp else ()) + \
-            (geo_.D2_COLUMNS if geo or hr else ()) + (("euclid_subpixel_dx", "euclid_subpixel_dy") if hr else ())
+            (geo_.D2_COLUMNS if geo or hr else ()) + (("euclid_subpixel_dx", "euclid_subpixel_dy") if hr else ()) +             (("tract", "patch", "x_tract", "y_tract") if clip else ())
         cols = tuple(dict.fromkeys(cols))
         f2 = tuple(s.get("d2_fields", ("blend", "euclid")))
         st = data.Store(cfg.dataset_dir("d2"), cols, shared=True)
@@ -607,10 +612,10 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         rows = _trim(rows, g)
         ps = s.get("pseudo") or {}
         return (data.D2Batches(cfg, "train", bs, True, seed, fields=f2, meta_columns=cols, shape_targets=shp,
-                               geometry=geo, pseudo=ps.get("train"), hr=hr, **kw),
+                               geometry=geo, pseudo=ps.get("train"), hr=hr, **ckw, **kw),
                 data.D2Batches(cfg, "val", bs, False, seed, indices=rows, fields=f2, meta_columns=cols,
                                val_noise=noise.get("d2"), shape_targets=shp, geometry=geo, pseudo=ps.get("val"),
-                               hr=hr, **vkw))
+                               hr=hr, **ckw, **vkw))
     if which == "mixed":
         # Balanced D2 / D1 batches (deblend.<stage>.d1_batch_size, default = batch_size): an epoch is one pass
         # over D2; the D1 batch of step i is batch i of D1's own order, reshuffled at every epoch.
@@ -638,7 +643,7 @@ def build(cfg, stage, s, seed, deps):
     sr, se = stats["rubin"]["scale"], stats["euclid"]["scale"]
     d, m = s["d"], s["model"]
     frozen, subs = {}, {}
-    if stage in ("b2", "b3", "boracle", "norecon"):
+    if stage in ("b2", "b3", "boracle", "norecon", "bclip"):
         # B2 / B3 (and B-Oracle, NoRecon-CFM: 2026-12-01) take B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
         # draws are set: the same fixed triplets as B, so that its start validates exactly as B's best checkpoint)
         s_b = json.loads((deps["B"] / "run.json").read_text())["settings"]
@@ -765,6 +770,28 @@ def build(cfg, stage, s, seed, deps):
         model = RunB2Model(enc, student, aux, dec_e, dec_r, se, sr, stats_b, float(m.get("lambda_replay", 1.0)),
                            seed=seed, name="run_b2")
         frozen, subs = dict(k1_encoder=enc, dec_e=dec_e, dec_r=dec_r), dict(student=student, aux=aux)
+        s["latent_stats"] = stats_b
+        s["init_from_run"] = str(deps["B"])
+    elif stage == "bclip":
+        # B-CLIP / B-FT (2026-12-03, Anna): B's student (backbone + CFM field) from B's best checkpoint, trainable,
+        # B's architecture, standardisation, data, replay and targets (the frozen K1 on the masked central); the
+        # contrastive heads on the backbone's feature map and on the frozen K1' trunk's VIS feature map
+        # (models.RunBClipModel). lambda_clip: a number fixes it (0: B-FT, the control), null calibrates it once from
+        # the backbone gradient norms (lambda_target_ratio x |g_cfm| / |g_clip|, aux_init).
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        k1d = load_k1_encoder(cfg, deps["k1d"], d)
+        stats_b = json.loads((deps["B"] / "latent_stats.json").read_text())
+        student = _cfm_student(m, d, stats_b)
+        student(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        student.load_weights(str(deps["B"] / "student_best.weights.h5"))
+        student.trainable = True
+        heads = ClipHeads(int(m.get("proj_dim", 128)), float(m.get("temperature", 0.07)), name="clip_heads")
+        loaders = _loaders(cfg, s, replay, seed, noise=noise)
+        lam = m.get("lambda_clip")
+        model = RunBClipModel(enc, student, k1d.embed, heads, stats_b, float(m.get("lambda_replay", 1.0)),
+                              0.0 if lam is None else float(lam), float(m.get("fn_radius_px", 30.0)), seed=seed,
+                              name="run_bclip")
+        frozen, subs = dict(k1_encoder=enc, k1d_encoder=k1d), dict(student=student, clip_heads=heads)
         s["latent_stats"] = stats_b
         s["init_from_run"] = str(deps["B"])
     elif stage == "b3":
@@ -990,8 +1017,8 @@ def build(cfg, stage, s, seed, deps):
         raise ValueError(f"unknown deblend stage {stage!r}; known: {STAGES}")
     x0, _ = loaders[1][0]
     model({k: v[:2] for k, v in x0.items()})
-    if stage in ("b2", "b3", "a2"):
-        s["aux_init"] = aux_init(model, loaders[0], m, s.get("_run_dir"), ridge=stage != "a2")
+    if stage in ("b2", "b3", "a2") or (stage == "bclip" and m.get("lambda_clip") is None):
+        s["aux_init"] = aux_init(model, loaders[0], m, s.get("_run_dir"), ridge=stage not in ("a2", "bclip"))
     src = init_dir(cfg, stage, s) if stage in ("rubin_vae", "k1", "c1") else None
     if src is not None:
         s["warm_start_check"] = {}
@@ -1544,7 +1571,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         # Best checkpoint and early stopping count only once lambda_D1 is fixed.
         start_epoch = min(int(np.ceil((p["warm"] + p["measure"] + p["ramp"]) / spe)), max(epochs - 1, 0))
         extra.append(LambdaD1Protocol(tr, rd, p))
-    if stage in ("b2", "b3", "a2"):
+    if stage in ("b2", "b3", "a2", "bclip"):
         extra.append(AuxGradMonitor(tr, rd, int(m.get("grad_monitor_every", 200)),
                                    int(m.get("grad_monitor_batches", 1))))
     ema = float(m["ema"]) if m.get("ema") else None
@@ -1580,7 +1607,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
           + (f", EMA {ema}" if ema else "") + "; parameters: "
           + ", ".join(f"{k} {int(v.count_params()):,}" for k, v in subs.items()), flush=True)
     model.compile(optimizer=opt)
-    if ema and stage in ("b2", "b3", "boracle", "norecon") and not (rd / "ema_start_check.json").exists():
+    if ema and stage in ("b2", "b3", "boracle", "norecon", "bclip") and not (rd / "ema_start_check.json").exists():
         write_json(rd / "ema_start_check.json", ema_start_check(cfg, model, opt, deps["B"], s["d"], va,
                                                                  outputs=stage != "norecon"))
     if stage == "dvreal" and not (rd / "destandardisation_check.json").exists():

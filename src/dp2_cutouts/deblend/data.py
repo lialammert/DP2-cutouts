@@ -640,9 +640,13 @@ class D2Batches(Batches):
     # D2 examples: Rubin blend X (input) and the masked Euclid central E_c (teacher input / likelihood target).
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("blend", "euclid"),
                  meta_columns=None, val_noise=None, shape_targets=False, geometry=False, pseudo=None, hr=False,
-                 **kw):
+                 clip=False, mask_foreign=None, **kw):
         self.st = Store(cfg.dataset_dir("d2"), meta_columns, shared=True)
         self.hr = bool(hr)                    # HR-VAE Stage 1A: the unmasked scene and its targets (hrdata.d2_items)
+        # B-CLIP (2026-12-03): with hr, the masked central input kept as e_in_c (B's teacher input; e_in is the
+        # scene), the (tract, patch) group and Rubin tract position of every row (false negatives of the contrastive
+        # loss) and, for validation, the central-only and companion-only VIS views (e_in_conly, e_in_ronly)
+        self.clip = bool(clip) and self.hr
         self.comp_xy = None
         # DebVAder-Real (2026-12-01): pseudo.PseudoCache of this split (x["pseudo"], x["pseudo_w"])
         self.pseudo = pseudo
@@ -662,7 +666,18 @@ class D2Batches(Batches):
         self.psf, self.psf_stats = None, None
         if psf_enabled(cfg) and "blend" in self.fields:
             self.psf, self.psf_stats = psf_raw(self.st.meta, cfg), load_psf_stats(cfg)
-        if self.hr and bool((cfg["deblend"].get("hr1a") or {}).get("mask_foreign", True)):
+        mf = (cfg["deblend"].get("hr1a") or {}).get("mask_foreign", True) if mask_foreign is None else mask_foreign
+        self.clip_grp, self.clip_xy = None, None
+        if self.clip:
+            m_ = self.st.meta
+            if {"tract", "patch", "x_tract", "y_tract"} <= set(m_.columns):
+                key = m_["tract"].astype(str) + "/" + m_["patch"].astype(str)
+                self.clip_grp = pd.factorize(key)[0].astype(np.int32)
+                self.clip_xy = np.stack([m_["x_tract"].to_numpy(float), m_["y_tract"].to_numpy(float)], 1)
+                self.clip_xy = np.nan_to_num(self.clip_xy, nan=-1e9).astype(np.float32)
+            else:
+                print("D2 CLIP: no tract / patch / x_tract / y_tract columns: no false-negative masking", flush=True)
+        if self.hr and bool(mf):
             # the companion's VIS position of every row: the sources foreign to the blend are masked (hrdata)
             from . import geometry as geo_
             from . import hrdata
@@ -715,8 +730,18 @@ class D2Batches(Batches):
             x["geo"] = geo_.augment(self.geo[rows], ks, fl)
         if self.hr:
             from . import hrdata
+            e_in_c = x.get("e_in")
             x.update(hrdata.d2_items(self.st, rows, self.prep.vis, ks, fl, rng, self.prep, _apply_aug,
                                      None if self.comp_xy is None else self.comp_xy[rows], scene=self.scene))
+            if self.clip:
+                if e_in_c is not None:
+                    x["e_in_c"] = e_in_c
+                if self.clip_grp is not None:
+                    x["clip_grp"] = self.clip_grp[rows]
+                    x["clip_xy"] = self.clip_xy[rows]
+                if not self.train:
+                    x["e_in_conly"] = self.prep.euclid_w(x["e_c"], x["e_c_w"], rng, filled=False)[0]
+                    x["e_in_ronly"] = self.prep.euclid_w(x["e_r"], x["e_r_w"], rng, filled=False)[0]
         if self.pseudo is not None:
             # the pseudo-target (K2 frame) with the batch's D4 element; the blend's weights moved into the K2 frame by
             # +rc_offset (Rubin-centred input; the displacement turned with the same element)
