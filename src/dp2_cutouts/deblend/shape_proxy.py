@@ -176,3 +176,59 @@ def unit_disk(e):
     # (e1, e2) brought back into the unit disk (|e| <= 1): e / max(1, |e|)
     r = jnp.sqrt(jnp.sum(e * e, -1, keepdims=True) + 1e-12)
     return e / jnp.maximum(1.0, r)
+
+
+# ----------------------------------------------------------------------------- PSF-corrected VIS moments (K1'-Shape-PSF)
+# K1'-Shape-PSF (2026-12-03, Anna): the raw masked moments above, unweighted ((Q_w^-1 - W^-1)^-1, exact for a
+# Gaussian) and corrected for a PSF covariance P measured on a real VIS PSF image (psf_cov_from_image), the neighbours'
+# pixels still out of the weight. Every inverse is guarded (a noisy observation can give a weighted covariance that is
+# not positive definite, or one too close to the weight to unweight): `ok` marks the valid ones, whose values and
+# gradients are the formulas', the others get finite placeholders (no NaN reaches a gradient).
+MIN_TRACE_VIS = 0.05   # VIS px^2: floor of the PSF-corrected trace
+
+
+def psf_corrected_masked(img, mask, psf_cov, sigma_w=SIGMA_W_VIS):
+    # img, mask (B, n, n), psf_cov (2, 2) or (B, 2, 2) -> e (B, 2), PSF-corrected trace (B,), resolution
+    # R = 1 - T_psf / T_obs (B,), ok (B,)
+    _, qw, f = masked_moments(img, mask, sigma_w)
+    a, b, d = qw[..., 0, 0], qw[..., 0, 1], qw[..., 1, 1]
+    det = a * d - b * b
+    ok1 = (a > 1e-6) & (d > 1e-6) & (det > 1e-12) & (f > 0)
+    a_, b_, d_ = jnp.where(ok1, a, 1.0), jnp.where(ok1, b, 0.0), jnp.where(ok1, d, 1.0)
+    det_ = jnp.where(ok1, det, 1.0)
+    w2 = 1.0 / float(sigma_w) ** 2
+    A, B, D = d_ / det_ - w2, -b_ / det_, a_ / det_ - w2          # Q_w^-1 - W^-1
+    detA = A * D - B * B
+    ok = ok1 & (A > 1e-9) & (D > 1e-9) & (detA > 1e-12)
+    A_, B_, D_ = jnp.where(ok, A, 1.0), jnp.where(ok, B, 0.0), jnp.where(ok, D, 1.0)
+    detA_ = jnp.where(ok, detA, 1.0)
+    qxx, qxy, qyy = D_ / detA_, -B_ / detA_, A_ / detA_            # unweighted-equivalent covariance
+    P = jnp.asarray(psf_cov, jnp.float32)
+    gxx, gxy, gyy = qxx - P[..., 0, 0], qxy - P[..., 0, 1], qyy - P[..., 1, 1]
+    t = gxx + gyy
+    ts = jnp.maximum(t, MIN_TRACE_VIS)
+    e = jnp.stack([(gxx - gyy) / ts, 2.0 * gxy / ts], -1)
+    r = 1.0 - (P[..., 0, 0] + P[..., 1, 1]) / jnp.maximum(qxx + qyy, 1e-6)
+    return e, t, r, ok
+
+
+def mean_psf(psfs, ok=None):
+    # the pixel-wise median of unit-sum PSF images (N, m, m) (the valid, finite ones) -> (unit-sum (m, m), N used)
+    p = np.asarray(psfs, np.float64)
+    if ok is not None:
+        p = p[np.asarray(ok, bool)]
+    p = p[np.all(np.isfinite(p), axis=(1, 2)) & (p.sum((1, 2)) > 0)]
+    if not len(p):
+        raise ValueError("no valid PSF image")
+    p = p / p.sum((1, 2), keepdims=True)
+    m = np.median(p, 0)
+    return (m / m.sum()).astype(np.float32), int(len(p))
+
+
+def vis_mean_psf(path, sigma_w=SIGMA_W_VIS):
+    # the mean real VIS PSF of a psf_bench file (vis_psf_eval.npz: psf (N, m, m), ok (N,)) and its unweighted-
+    # equivalent covariance -> (psf (m, m), cov (2, 2) numpy, number of PSFs)
+    V = np.load(path)
+    m, n = mean_psf(V["psf"], V["ok"] if "ok" in V.files else None)
+    cov = np.asarray(psf_cov_from_image(jnp.asarray(m[None]), sigma_w))[0]
+    return m, cov.astype(np.float32), n

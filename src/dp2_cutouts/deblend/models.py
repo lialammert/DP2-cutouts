@@ -313,7 +313,7 @@ class K1DModel(Tracked):
         return t
 
 
-def raw_morph(pred, obs, w, sigma_w, kind="shape", min_snr=20.0, max_masked=0.5):
+def raw_morph(pred, obs, w, sigma_w, kind="shape", min_snr=20.0, max_masked=0.5, psf_cov=None, min_res=0.0):
     # The morphological term of a reconstruction against the observed image (B, n, n), raw masked weighted moments
     # (shape_proxy.masked_moments: Gaussian weight sigma_w px, centroid iterated, the observation's valid pixels
     # w > 0 for both, no PSF correction: the same convention on both sides). The observation's moments are constants.
@@ -321,9 +321,28 @@ def raw_morph(pred, obs, w, sigma_w, kind="shape", min_snr=20.0, max_masked=0.5)
     #   moments  squared difference of (Qxx, Qyy, Qxy) over the observation's trace (flux-normalised moments).
     # References kept: aperture S/N of the observation >= min_snr (shape_proxy.aperture_snr), at most max_masked of
     # the centred Gaussian weight on excluded pixels, positive weighted flux and trace, |e_obs| < 1, all finite.
+    # psf_cov (2, 2) given (K1'-Shape-PSF, 2026-12-03): PSF-corrected distortions instead (shape_proxy.
+    # psf_corrected_masked: unweighted moments minus the PSF covariance, same mask), references also kept only when
+    # their resolution R = 1 - T_psf / T_obs >= min_res and both sides' corrections are valid (kind shape only).
     # -> (per-example term (B,), keep (B,) in {0, 1}, e_pred, e_obs, log trace pred, log trace obs)
     from . import shape_proxy as sp
     mask = ops.cast(w > 0, "float32")
+    if psf_cov is not None:
+        if kind != "shape":
+            raise ValueError("the PSF-corrected morphological term supports kind shape only")
+        ep, tp, _, okp = sp.psf_corrected_masked(pred, mask, psf_cov, sigma_w)
+        eo, to, ro, oko = sp.psf_corrected_masked(ops.stop_gradient(obs), mask, psf_cov, sigma_w)
+        eo, to, ro = ops.stop_gradient(eo), ops.stop_gradient(to), ops.stop_gradient(ro)
+        _, _, fo = sp.masked_moments(obs, mask, sigma_w)
+        snr = sp.aperture_snr(obs, w, sigma_w)
+        frac = sp.masked_weight_fraction(mask, sigma_w)
+        fin = ops.all(ops.isfinite(eo), -1) & ops.isfinite(snr) & ops.all(ops.isfinite(ep), -1)
+        keep = (snr >= min_snr) & (frac <= max_masked) & oko & okp & (to > sp.MIN_TRACE_VIS) & (ro >= min_res) & \
+            (ops.sum(eo * eo, -1) < 1.0) & (ops.stop_gradient(fo) > 0) & fin
+        keep = ops.stop_gradient(ops.cast(keep, "float32"))
+        per = ops.where(keep > 0, ops.sum((ep - eo) ** 2, -1), 0.0)
+        return (per, keep, ep, eo, ops.log(ops.maximum(tp, sp.MIN_TRACE_VIS)),
+                ops.log(ops.maximum(to, sp.MIN_TRACE_VIS)))
     _, qp, _ = sp.masked_moments(pred, mask, sigma_w)
     _, qo, fo = sp.masked_moments(obs, mask, sigma_w)
     qo, fo = ops.stop_gradient(qo), ops.stop_gradient(fo)
@@ -361,9 +380,19 @@ class K1DShapeModel(K1DModel):
     main_term = "elbo"
     aux_terms = ("morph",)
 
+    # K1'-Shape-PSF (2026-12-03, Anna): psf_cov (2, 2) = the PSF covariance of the mean real VIS PSF (the term on
+    # PSF-corrected distortions, references with resolution >= min_res); per_half: one loss weight per half
+    # (aux_terms morph_d2, morph_d1, each calibrated against the ELBO gradient: lambda_target_morph_d2 / _d1), so that
+    # D2 gets its own share instead of following D1's larger gradients.
     def __init__(self, encoder, decoder, scale, d=32, beta=1.0, seed=0, weight_d2=0.5, kind="shape", sigma_w=6.0,
-                 min_snr=20.0, max_masked=0.5, lambda_morph=0.0, **kw):
+                 min_snr=20.0, max_masked=0.5, lambda_morph=0.0, psf_cov=None, min_res=0.0, per_half=False,
+                 lambda_d2=0.0, lambda_d1=0.0, **kw):
         Tracked.__init__(self, **kw)
+        self.psf_cov = None if psf_cov is None else np.asarray(psf_cov, np.float32)
+        self.min_res, self.per_half = float(min_res), bool(per_half)
+        self.lambda_d2, self.lambda_d1 = float(lambda_d2), float(lambda_d1)
+        if self.per_half:
+            self.aux_terms = ("morph_d2", "morph_d1")
         if kind not in ("shape", "moments"):
             raise ValueError(f"morphological term {kind!r}: shape or moments")
         self.encoder, self.decoder = encoder, decoder
@@ -381,10 +410,21 @@ class K1DShapeModel(K1DModel):
 
     @property
     def lambdas(self):
+        if self.per_half:
+            return dict(morph_d2=self.lambda_d2, morph_d1=self.lambda_d1)
         return dict(morph=self.lambda_morph)
 
     def set_lambdas(self, lam):
-        self.lambda_morph = float(lam["morph"])
+        if self.per_half:
+            self.lambda_d2, self.lambda_d1 = float(lam["morph_d2"]), float(lam["morph_d1"])
+        else:
+            self.lambda_morph = float(lam["morph"])
+
+    def lambda_of(self, half):
+        # the weight applied to one half's (unweighted) morphological term
+        if self.per_half:
+            return self.lambda_d2 if half == "d2" else self.lambda_d1
+        return self.lambda_morph * (self.weight_d2 if half == "d2" else 1.0 - self.weight_d2)
 
     def backbone(self):
         return self.encoder
@@ -396,7 +436,7 @@ class K1DShapeModel(K1DModel):
         p = name + "_"
         per, keep, ep, eo, ltp, lto = raw_morph(out[f"mean_{name}"][..., 0], x[p + "e_flux"][..., 0],
                                                 x[p + "e_w"][..., 0], self.sigma_w, self.kind, self.min_snr,
-                                                self.max_masked)
+                                                self.max_masked, self.psf_cov, self.min_res)
         nk = ops.maximum(ops.sum(keep), 1.0)
         de = ops.where(keep > 0, ops.sum((ep - eo) ** 2, -1), 0.0)
         ds = ops.where(keep > 0, (ltp - lto) ** 2, 0.0)
@@ -414,11 +454,19 @@ class K1DShapeModel(K1DModel):
             elbo = elbo + w * t[f"elbo_{name}"]
             morph = morph + w * t[f"morph_{name}"]
         t["elbo"], t["morph"] = elbo, morph
-        return t, dict(elbo=elbo, morph=morph)
+        g = dict(elbo=elbo, morph=morph)
+        for name in ("d2", "d1"):
+            if f"morph_{name}" in t:
+                g[f"morph_{name}"] = t[f"morph_{name}"]
+        return t, g
 
     def loss_terms(self, x, out, training=False):
         t, g = self.terms(x, out, training=training)
-        t["total_loss"] = g["elbo"] + self.lambda_morph * g["morph"]
+        if self.per_half:
+            t["total_loss"] = g["elbo"] + self.lambda_d2 * g.get("morph_d2", 0.0) + \
+                self.lambda_d1 * g.get("morph_d1", 0.0)
+        else:
+            t["total_loss"] = g["elbo"] + self.lambda_morph * g["morph"]
         return t
 
 
@@ -2206,7 +2254,10 @@ def k1s_grad_split(model, x):
         for k in names:
             res[f"{gn}_g_{k}"] = nrm[k]
         for h in ("d2", "d1"):
-            res[f"{gn}_ratio_{h}"] = model.lambda_morph * nrm[f"morph_{h}"] / max(nrm[f"elbo_{h}"], 1e-30)
+            # the applied weight of the half's morphological term (models.K1DShapeModel.lambda_of) against the
+            # half's ELBO weighted the same way (its loss weight)
+            wh = model.weight_d2 if h == "d2" else 1.0 - model.weight_d2
+            res[f"{gn}_ratio_{h}"] = model.lambda_of(h) * nrm[f"morph_{h}"] / max(wh * nrm[f"elbo_{h}"], 1e-30)
             res[f"{gn}_cos_elbo_morph_{h}"] = cos(f"elbo_{h}", f"morph_{h}")
         res[f"{gn}_cos_morph_d2_d1"] = cos("morph_d2", "morph_d1")
         res[f"{gn}_cos_elbo_d2_d1"] = cos("elbo_d2", "elbo_d1")

@@ -570,6 +570,11 @@ deblend:
   # lambda_morph null: 0.5 x the ELBO gradient norm on the encoder; 0: the K1'-FT control. K1''s per-GPU load on one
   # V100 (32 D2 + 96 D1 per update, K1' 128 + 384 on 4), 300 updates in 3 epochs of 100, no EMA, lr 3e-5 cosine to
   # 10 %, K1''s clipnorm. Start checks (train.k1s_start_check) stop the job on failure.
+  # K1'-Shape-PSF (2026-12-03, Anna; the same stage with --set): estimator psf = PSF-corrected distortions (unweighted
+  # masked moments minus the covariance of the mean real VIS PSF, the median of psf_bench/eval/vis_psf_eval.npz, or
+  # vis_psf_file), references with resolution >= morph_min_res; per_half: one weight per half, calibrated at
+  # lambda_target_morph_d2 / _d1 x the ELBO gradient norm on the encoder (D2 given its own share). Checked first
+  # against ngmix with each galaxy's own PSF (scripts/inspect/vis_psf_proxy_check.py).
   k1s: {kind: shape, lambda_morph: null, lambda_target_ratio: 0.5, calib_batches: 8, grad_monitor_every: 50,
         grad_monitor_batches: 1, ema: null, morph_min_snr: 20.0, morph_max_masked: 0.5, sigma_w: 6.0,
         kl_warmup_frac: 0.0, d1_batch_size: 96,

@@ -19,6 +19,12 @@
 #              shapes of both inputs against each other and against the observed central;
 #   ngmix      the true PSFs of psf_bench/eval (when there): decodings of mu (D1, D2 scene, D2 masked) and the
 #              observed targets;
+#   Rubin access (2026-12-03, Anna: a latent richer in morphology is not necessarily easier to predict from Rubin):
+#              features of the frozen Rubin VAE encoder (runs.rubin_vae: flat8 map flattened + PSF scalars) of the
+#              Rubin image of the same galaxies (D1 isolated, D2 blend), PCA to 256 on the D1 probe half; ridge from
+#              them to each encoder's standardised mu (D1 isolated, D2 whole-blend input = B''s teacher) and to the
+#              raw (e1, e2, log trace) of its own VIS decoding: held-out R^2 (mean and variance-weighted over the
+#              latent dimensions). A linear, frozen-feature proxy of what B can learn, not B itself;
 #   paired bootstrap (2000) of R^2 and RMSE differences against the first encoder listed, same galaxies.
 # Writes <deblend>/diagnostics/k1s_eval/<tag>.json (and per-galaxy <tag>.npz).
 # Usage: python scripts/inspect/k1s_eval.py <ML config> --encoders "K1'=dbl4_k1d,K1'-FT=dbl4_k1ft,K1'-Shape=dbl4_k1shape"
@@ -177,8 +183,43 @@ def _fit(images, weights, rows, key, workers, kr):
     return out
 
 
+def rubin_features(cfg, rows1, rows2, k=256, train_mask=None, chunk=64):
+    # frozen Rubin VAE encoder features (flatten + PSF) of the D1 isolated and D2 blend Rubin images of the rows,
+    # PCA to k components fitted on the D1 rows of train_mask -> (F1, F2) or None without a Rubin VAE
+    from dp2_cutouts.deblend import data, train
+    from dp2_cutouts.deblend.campaign import run_dir
+    rr = run_dir(cfg, "rubin_vae")
+    if not (rr / "encoder_best.weights.h5").exists():
+        note(f"no Rubin VAE at {rr}: Rubin access skipped")
+        return None
+    enc = train.load_rubin_encoder(cfg, rr, int(cfg["deblend"]["latent_dim"]))
+    out = []
+    for ds, key in ((data.D1Batches(cfg, SPLIT1[0], chunk, False, indices=rows1, fields=("rubin",)), "r"),
+                    (data.D2Batches(cfg, "val", chunk, False, indices=rows2, fields=("blend",)), "x")):
+        hs, rs = [], []
+        for i in range(len(ds)):
+            x, _ = ds[i]
+            h = enc.embed(np.asarray(x[f"{key}_in"], np.float32), cond=x.get(f"{key}_psf"), training=False)
+            hs.append(_n(h).reshape(len(_n(h)), -1))
+            rs.append(np.asarray(ds.rows(i), np.int64))
+        out.append((np.concatenate(hs).astype(np.float64), np.concatenate(rs)))
+    (H1, r1), (H2, r2) = out
+    assert np.array_equal(r1, rows1) and np.array_equal(r2, rows2)
+    tm = np.ones(len(H1), bool) if train_mask is None else train_mask
+    mu = H1[tm].mean(0)
+    sd = H1[tm].std(0) + 1e-6
+    Z1, Z2 = (H1 - mu) / sd, (H2 - mu) / sd
+    _, sv, vt = np.linalg.svd(Z1[tm], full_matrices=False)
+    k = min(int(k), vt.shape[0])
+    P = vt[:k].T
+    F1, F2 = Z1 @ P, Z2 @ P
+    s_ = F1[tm].std(0).mean()
+    note(f"Rubin features: {H1.shape[1]} -> PCA {k} (retained variance {np.sum(sv[:k] ** 2) / np.sum(sv ** 2):.3f})")
+    return F1 / s_, F2 / s_
+
+
 def run(cfg, encoders, cache=None, n=3000, min_snr=20.0, sigma_w=6.0, tag="k1s_eval", out=None, ngmix=True,
-        probes=True, seed=0):
+        probes=True, seed=0, rubin_access=True):
     from dp2_cutouts.deblend import data, infer, train
     import encoder_probes as ep
     import k1d_robustness as kr
@@ -295,6 +336,36 @@ def run(cfg, encoders, cache=None, n=3000, min_snr=20.0, sigma_w=6.0, tag="k1s_e
              f"{r['d2_scene']['decoded']['e1'].get('R2')}; latent R2 scene vs masked "
              f"{st['r2_median_over_dims']:.3f}"
              + (f"; ridge probe e1 R2 D2 scene {r['probes']['ridge']['d2_scene']['e1'].get('R2')}" if probes else ""))
+    # Rubin access: frozen Rubin features -> each encoder's latent and decoded shapes
+    feats = rubin_features(cfg, v["d1"]["rows"], v["d2"]["rows"], train_mask=tr1) if rubin_access else None
+    if feats is not None:
+        import encoder_probes as ep
+        F1, F2 = feats
+        res["rubin_access"] = {}
+        for name in res["encoders"]:
+            ra = {}
+            for vn, F, s_te in (("d1", F1, te1), ("d2_scene", F2, sel["d2"])):
+                mu = per[f"{name}|{vn}|mu"]
+                mu1 = per[f"{name}|d1|mu"]
+                m0, s0 = mu1[tr1].mean(0), mu1[tr1].std(0) + 1e-6
+                Y1 = (mu1 - m0) / s0
+                P = ep.ridge(F1[tr1], Y1[tr1], F[s_te])
+                Y = ((mu - m0) / s0)[s_te]
+                ss = np.sum((Y - Y.mean(0)) ** 2, 0)
+                r2 = 1 - np.sum((Y - P) ** 2, 0) / np.maximum(ss, 1e-30)
+                per[f"{name}|rubin_access|{vn}|latent"] = P
+                D1d = per[f"{name}|d1|dec"][:, :3]
+                Pd = ep.ridge(F1[tr1], D1d[tr1], F[s_te])
+                Dd = per[f"{name}|{vn}|dec"][:, :3][s_te]
+                per[f"{name}|rubin_access|{vn}|decoded"] = Pd
+                ra[vn] = dict(latent_R2_mean=float(np.mean(r2)),
+                              latent_R2_var_weighted=float(1 - np.sum((Y - P) ** 2) / np.sum(ss)),
+                              latent_R2_per_dim=[float(x) for x in r2],
+                              decoded={t: rel(Pd[:, j], Dd[:, j]) for j, t in enumerate(TARGETS[:3])})
+            res["rubin_access"][name] = ra
+            note(f"{name}: Rubin access latent R2 (var-weighted) D1 {ra['d1']['latent_R2_var_weighted']:.3f}, D2 "
+                 f"{ra['d2_scene']['latent_R2_var_weighted']:.3f}; decoded e1 from Rubin D2 "
+                 f"{ra['d2_scene']['decoded']['e1'].get('R2')}")
     # paired bootstrap against the first encoder
     names = list(res["encoders"])
     if len(names) > 1:
@@ -313,6 +384,19 @@ def run(cfg, encoders, cache=None, n=3000, min_snr=20.0, sigma_w=6.0, tag="k1s_e
                     for j, q in enumerate(("e1", "e2")):
                         pr[f"ngmix|{vn}|{q}"] = paired(per[f"{nm}|{vn}|ngmix"][s, j], per[f"{ref}|{vn}|ngmix"][s, j],
                                                        per[f"ngmix_obs_{h}"][s, j], rng)
+            if feats is not None:
+                # Rubin access of each encoder's own decoded shapes (its decoding as the reference)
+                for k in ("d1", "d2_scene"):
+                    s = te1 if k == "d1" else sel["d2"]
+                    for j, t in enumerate(TARGETS[:3]):
+                        ya = per[f"{nm}|{k}|dec"][s, j]
+                        yb = per[f"{ref}|{k}|dec"][s, j]
+                        pa = per[f"{nm}|rubin_access|{k}|decoded"][:, j]
+                        pb_ = per[f"{ref}|rubin_access|{k}|decoded"][:, j]
+                        ok_ = np.isfinite(ya) & np.isfinite(yb) & np.isfinite(pa) & np.isfinite(pb_)
+                        r2a = 1 - np.sum((ya[ok_] - pa[ok_]) ** 2) / np.sum((ya[ok_] - ya[ok_].mean()) ** 2)
+                        r2b = 1 - np.sum((yb[ok_] - pb_[ok_]) ** 2) / np.sum((yb[ok_] - yb[ok_].mean()) ** 2)
+                        pr[f"rubin_access|{k}|decoded_{t}"] = dict(dR2=[float(r2a - r2b)])
             if probes:
                 for kind in ("ridge", "mlp"):
                     for k in ("d1", "d2_scene", "d2_masked"):
@@ -342,11 +426,12 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--no-ngmix", action="store_true")
     ap.add_argument("--no-probes", action="store_true")
+    ap.add_argument("--no-rubin-access", action="store_true")
     ap.add_argument("--set", action="append", default=[])
     a = ap.parse_args()
     enc = dict(p.split("=", 1) for p in a.encoders.split(","))
     run(MLConfig.load(a.config, a.set), enc, a.cache, a.n, a.min_snr, a.sigma_w, a.tag, a.out, not a.no_ngmix,
-        not a.no_probes)
+        not a.no_probes, rubin_access=not a.no_rubin_access)
 
 
 if __name__ == "__main__":

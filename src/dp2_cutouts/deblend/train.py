@@ -733,10 +733,29 @@ def build(cfg, stage, s, seed, deps):
         enc = load_k1_encoder(cfg, deps["k1d"], d)
         dec = load_decoder(deps["k1d"] / "decoder_best.weights.h5", n_e, 1, d)
         lam = m.get("lambda_morph")
+        # K1'-Shape-PSF (2026-12-03): estimator psf = PSF-corrected distortions with the mean real VIS PSF (the
+        # median of the true VIS PSFs of psf_bench/eval/vis_psf_eval.npz, or deblend.k1s.vis_psf_file), written to
+        # <run>/vis_mean_psf.npz; per_half: one calibrated weight per half
+        psf_cov = None
+        if str(m.get("estimator", "raw")) == "psf":
+            from . import shape_proxy as sp_
+            pf = Path(m.get("vis_psf_file") or Path(data.deblend_dir(cfg)) / "diagnostics" / "psf_bench" / "eval" /
+                      "vis_psf_eval.npz")
+            mpsf, psf_cov, n_psf = sp_.vis_mean_psf(pf, float(m.get("sigma_w", 6.0)))
+            s["vis_mean_psf"] = dict(file=str(pf), n=n_psf, cov=psf_cov.tolist())
+            if s.get("_run_dir"):
+                np.savez(Path(s["_run_dir"]) / "vis_mean_psf.npz", psf=mpsf, cov=psf_cov, n=n_psf)
+            print(f"deblend k1s: PSF-corrected term, mean real VIS PSF of {n_psf} PSFs ({pf}), covariance "
+                  f"{np.round(psf_cov, 4).tolist()} px^2", flush=True)
+        elif str(m.get("estimator", "raw")) != "raw":
+            raise ValueError("deblend.k1s.estimator must be raw or psf")
+        lh = m.get("lambda_morph_halves") or {}
         model = K1DShapeModel(enc, dec, se, d, float(m.get("beta", 1.0)), seed, float(m.get("weight_d2", 0.5)),
                               str(m.get("kind", "shape")), float(m.get("sigma_w", 6.0)),
                               float(m.get("morph_min_snr", 20.0)), float(m.get("morph_max_masked", 0.5)),
-                              0.0 if lam is None else float(lam), name="k1s")
+                              0.0 if lam is None else float(lam), psf_cov=psf_cov,
+                              min_res=float(m.get("morph_min_res", 0.0)), per_half=bool(m.get("per_half", False)),
+                              lambda_d2=float(lh.get("d2", 0.0)), lambda_d1=float(lh.get("d1", 0.0)), name="k1s")
         subs = dict(encoder=enc, decoder=dec)
         loaders = _loaders(cfg, s, "mixed", seed, noise=noise)
         s["init_from_run"] = str(deps["k1d"])
@@ -1276,19 +1295,22 @@ def aux_init(model, ds, m, run_dir=None, ridge=True):
         print(f"deblend aux: loss weights from {p}: {model.lambdas}", flush=True)
         return dict(ridge=ridge, calibration={k: v for k, v in c.items() if k != "records"})
     target = float(m.get("lambda_target_ratio", 0.5))
+    # one target per auxiliary term when deblend.<stage>.lambda_target_<term> is set (K1'-Shape-PSF: morph_d2 /
+    # morph_d1), the common lambda_target_ratio otherwise
+    targets = {k: float(m.get(f"lambda_target_{k}", target)) for k in model.aux_terms}
     recs = []
     nb = int(m.get("calib_batches", 8))
     for j in range(nb):
         x, _ = ds[(j * 7919) % len(ds)]
         recs.append(term_grad_stats(model, x))
-    lam = {k: target * float(np.median([r[g0] / max(r[f"g_{k}"], 1e-30) for r in recs])) for k in model.aux_terms}
+    lam = {k: targets[k] * float(np.median([r[g0] / max(r[f"g_{k}"], 1e-30) for r in recs])) for k in model.aux_terms}
     model.set_lambdas(lam)
     names = (g0,) + tuple(f"g_{k}" for k in model.aux_terms)
-    c = dict(lambdas=lam, target_ratio=target, batches=nb,
+    c = dict(lambdas=lam, target_ratio=target, targets=targets, batches=nb,
              median_norms={k: float(np.median([r[k] for r in recs])) for k in names},
              median_cosines={k: float(np.median([r[k] for r in recs])) for k in recs[0] if k.startswith("cos_")},
              records=recs)
-    print(f"deblend aux: loss weights for {target:g} x the {g0[2:]} gradient norm on the backbone: {lam}; median norms "
+    print(f"deblend aux: loss weights for {targets} x the {g0[2:]} gradient norm on the backbone: {lam}; median norms "
           f"{c['median_norms']}; median cosines {c['median_cosines']}", flush=True)
     if p is not None:
         write_json(p, c)
@@ -1777,6 +1799,18 @@ def k1s_start_check(model, va, n_batches=4, strict=True):
     _, q, _ = sp.masked_moments(jnp.asarray(g[None]), jnp.ones((1, n, n)), sw)
     res["gaussian_abs_err"] = float(np.max(np.abs(np.asarray(q)[0] - Cw)))
     ok["gaussian"] = res["gaussian_abs_err"] < 2e-3 * float(np.trace(Cw))
+    P = model.psf_cov
+    if P is not None:
+        # K1'-Shape-PSF: a Gaussian galaxy C seen through a Gaussian PSF (the observed image is the Gaussian of
+        # C + Pg) gives back C's distortions exactly (masked weighted moments, unweighting, PSF subtraction)
+        Pg = np.array([[0.6, 0.05], [0.05, 0.5]])
+        T = C + Pg
+        go = np.exp(-0.5 * np.einsum("...i,ij,...j->...", r_, np.linalg.inv(T), r_)).astype(np.float32)
+        e_, _, rr, okk = sp.psf_corrected_masked(jnp.asarray(go[None]), jnp.ones((1, n, n)), jnp.asarray(Pg), sw)
+        e_true = np.array([(C[0, 0] - C[1, 1]) / np.trace(C), 2 * C[0, 1] / np.trace(C)])
+        res["psf_gaussian_abs_err"] = float(np.max(np.abs(np.asarray(e_)[0] - e_true)))
+        res["psf_cov"] = np.asarray(P).tolist()
+        ok["psf_gaussian"] = bool(np.asarray(okk)[0]) and res["psf_gaussian_abs_err"] < 2e-3
     x, _ = va[0]
     out = model(x, training=False)
     for h in ("d2", "d1"):
@@ -1797,7 +1831,10 @@ def k1s_start_check(model, va, n_batches=4, strict=True):
 
         def f(z):
             img = (model.decoder(z) * model.scale)[..., 0]
-            e, tr = sp.raw_ellipticity(img, mask, sw)
+            if P is None:
+                e, tr = sp.raw_ellipticity(img, mask, sw)
+            else:
+                e, tr, _, _ = sp.psf_corrected_masked(img, mask, P, sw)
             return jnp.concatenate([e, jnp.log(jnp.maximum(tr, 1e-6))[:, None]], -1)
         v = np.random.default_rng(0).normal(size=mu.shape).astype(np.float32)
         v = jnp.asarray(v / np.linalg.norm(v, axis=-1, keepdims=True))
@@ -1817,7 +1854,7 @@ def k1s_start_check(model, va, n_batches=4, strict=True):
 
         def per_image(img):
             return jnp.sum(raw_morph(img, jnp.asarray(obs), jnp.asarray(w), sw, model.kind, model.min_snr,
-                                     model.max_masked)[0])
+                                     model.max_masked, P, model.min_res)[0])
         gi = np.asarray(jax.grad(per_image)(pred))
         gn = np.linalg.norm(gi.reshape(len(gi), -1), axis=-1)
         gn = gn[gn > 0]

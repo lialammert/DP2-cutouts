@@ -333,15 +333,16 @@ def term_grad_stats(model, x):
                     return model.terms(x_, out)[1][which]
             gs = {k: jax.grad(lambda p, k=k: term(p, k))(tv_) for k in names}
             n = {k: sum(jax.numpy.sum(gs[k][i] ** 2) for i in sel) for k in names}
-            dots = {f"{a}_{b}": sum(jax.numpy.sum(gs[a][i] * gs[b][i]) for i in sel) for a, b in pairs}
+            # "|" between the names: term names may contain "_" (K1'-Shape-PSF: morph_d2, morph_d1)
+            dots = {f"{a}|{b}": sum(jax.numpy.sum(gs[a][i] * gs[b][i]) for i in sel) for a, b in pairs}
             return n, dots
         model._term_grad_fn = jax.jit(fn)
     n, dots = model._term_grad_fn(tv, ntv, {k: jax.numpy.asarray(v) for k, v in x.items()})
     norm = {k: float(np.sqrt(float(v))) for k, v in n.items()}
     out = {f"g_{k}": v for k, v in norm.items()}
     for k, v in dots.items():
-        a, b = k.split("_")
-        out[f"cos_{k}"] = float(v) / max(norm[a] * norm[b], 1e-30)
+        a, b = k.split("|")
+        out[f"cos_{a}_{b}"] = float(v) / max(norm[a] * norm[b], 1e-30)
     return out
 
 

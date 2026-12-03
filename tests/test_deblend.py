@@ -2919,6 +2919,19 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert {"sign_agreement", "ratio_median", "corr", "ngmix_stability_median", "jax_jvp_vs_fd_median",
                 "deriv_norm_p99", "jax_nonfinite"} <= set(chk["bins"]["all"])
         assert (tmp_path / "chk.json").exists() and chk["n_galaxies"] > 0
+        # vis_psf_proxy_check (2026-12-03, K1'-Shape-PSF): the PSF-corrected VIS ellipticity with the mean PSF
+        # against ngmix with the own PSF, values and derivatives through the K1 decoder (mechanics only, toy K1)
+        spec = importlib.util.spec_from_file_location("vis_psf_proxy_check", d_ / "vis_psf_proxy_check.py")
+        mods["vis_psf_proxy_check"] = importlib.util.module_from_spec(spec)
+        sys.modules["vis_psf_proxy_check"] = mods["vis_psf_proxy_check"]
+        spec.loader.exec_module(mods["vis_psf_proxy_check"])
+        vchk = mods["vis_psf_proxy_check"].run(c2, tmp_path / "b", tmp_path / "vchk.json", n_values=6, n=3, n_dirs=2,
+                                               min_res=-9.0, min_snr=-1e30, psf_dir=ev, workers=1,
+                                               sets=(("d2", "val"), ("d1", "val")), dec_stage="k1")
+        assert {"passed", "checks", "sets", "mean_psf"} <= set(vchk) and vchk["mean_psf"]["n"] > 0
+        assert {"values_d2", "values_d1", "deriv_d2", "deriv_d1"} <= set(vchk["checks"])
+        v2 = vchk["sets"]["d2_val"]
+        assert "JAX mean PSF vs ngmix own PSF" in v2["values"]["all"] and "sign_agreement" in v2["derivatives"]["all"]
         # vis_raw_eval (2026-12-03, B-ES): raw VIS moments of the K1 decodings of the cached draws, paired noise
         spec = importlib.util.spec_from_file_location("vis_raw_eval", d_ / "vis_raw_eval.py")
         mods["vis_raw_eval"] = importlib.util.module_from_spec(spec)
@@ -3789,6 +3802,33 @@ def test_raw_morph_excludes_masked_pixels():
     assert np.all(np.isfinite(np.asarray(g))) and float(np.abs(np.asarray(g)).max()) == 0.0
 
 
+def test_psf_corrected_masked():
+    # K1'-Shape-PSF (2026-12-03): a Gaussian galaxy through a Gaussian PSF gives back the galaxy's distortions with
+    # the PSF covariance (masked weighted moments, unweighting, subtraction); invalid moments (a negative image) are
+    # flagged and give finite values and gradients; the mean of unit-sum PSFs
+    import jax
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend import shape_proxy as sp
+    n = 59
+    yy, xx = np.mgrid[:n, :n] - (n - 1) / 2.0
+    r_ = np.stack([xx, yy], -1)
+    C = np.array([[4.0, 1.0], [1.0, 2.5]])
+    P = np.array([[0.7, 0.05], [0.05, 0.6]])
+    g = lambda M: np.exp(-0.5 * np.einsum("...i,ij,...j->...", r_, np.linalg.inv(M), r_)).astype(np.float32)  # noqa
+    img = np.stack([g(C + P), -g(C + P)])
+    e, t, R, ok = sp.psf_corrected_masked(jnp.asarray(img), jnp.ones((2, n, n)), jnp.asarray(P), 6.0)
+    e, ok = np.asarray(e), np.asarray(ok)
+    np.testing.assert_allclose(e[0], [(C[0, 0] - C[1, 1]) / np.trace(C), 2 * C[0, 1] / np.trace(C)], atol=1e-3)
+    assert ok[0] and not ok[1] and np.isfinite(e).all()
+    assert abs(float(np.asarray(R)[0]) - (1 - np.trace(P) / np.trace(C + P))) < 1e-3
+    gr = jax.grad(lambda x: jnp.sum(sp.psf_corrected_masked(x, jnp.ones((2, n, n)), jnp.asarray(P), 6.0)[0]))(
+        jnp.asarray(img))
+    assert np.isfinite(np.asarray(gr)).all()
+    m, k = sp.mean_psf(np.stack([g(P)[20:39, 20:39] * 3.0, g(P)[20:39, 20:39]]), np.array([True, True]))
+    assert k == 2 and abs(float(m.sum()) - 1.0) < 1e-5
+
+
 def test_k1s_pilot(cfg, tmp_path):
     # K1'-Shape (2026-12-03): K1' fine-tuned (encoder and decoder) on its two tasks plus the raw VIS morphological
     # term against the observed VIS of each half; start checks, lambda calibrated on the encoder, the K1'-FT control
@@ -3836,6 +3876,26 @@ def test_k1s_pilot(cfg, tmp_path):
         # the encoder of the run reloads as a K1 encoder (K2' / B' read it that way)
         st = json.loads((rd / "run.json").read_text())["settings"]["model"]
         assert st["weight_d2"] == 0.5 and st["d1_batch_size"] == 4
+    # K1'-Shape-PSF (2026-12-03): PSF-corrected term with the mean real VIS PSF of a psf_bench file, one weight per
+    # half (D2 / D1 targets), resolution cut
+    from dp2_cutouts.deblend import shapes as shp_
+    pf = tmp_path / "vis_psf_eval.npz"
+    np.savez(pf, dataset=np.array(["d2_val"] * 3), row=np.arange(3), ok=np.ones(3, bool),
+             psf=np.stack([shp_.gaussian_psf_image(0.9, 0, 0, n=21)] * 3))
+    raw["deblend"]["runs"]["k1s"] = "t_k1psf"
+    raw["deblend"]["k1s"].update(lambda_morph=None, estimator="psf", vis_psf_file=str(pf), per_half=True,
+                                 lambda_target_morph_d2=0.5, lambda_target_morph_d1=0.25, morph_min_res=-9.0)
+    c = MLConfig(raw=raw, path=cfg.path)
+    rd = train.train(c, "k1s")
+    assert (rd / "DONE").exists() and (rd / "vis_mean_psf.npz").exists()
+    chk = json.loads((rd / "morph_check.json").read_text())
+    assert chk["checks"]["psf_gaussian"] and "psf_cov" in chk
+    cal = json.loads((rd / "aux_calibration.json").read_text())
+    assert set(cal["lambdas"]) == {"morph_d2", "morph_d1"} and cal["targets"] == {"morph_d2": 0.5, "morph_d1": 0.25}
+    gs = json.loads((rd / "grad_split_end.json").read_text())["mean"]
+    assert gs["encoder_ratio_d2"] >= 0 and gs["encoder_ratio_d1"] >= 0
+    gt = json.loads((rd / "grad_terms.json").read_text())
+    assert {"ratio_morph_d2", "ratio_morph_d1"} <= set(gt["records"][0])
     # evaluation: K1' (reference), the control, K1'-Shape on the same galaxies
     from pathlib import Path
     import importlib.util
@@ -3843,9 +3903,17 @@ def test_k1s_pilot(cfg, tmp_path):
         "k1s_eval", Path(__file__).parents[1] / "scripts" / "inspect" / "k1s_eval.py")
     ke = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ke)
-    res = ke.run(MLConfig(raw=raw, path=cfg.path), {"K1'": "t_k1d_s", "K1'-FT": "t_k1ft", "K1'-Shape": "t_k1shape"},
+    cr = MLConfig(raw=raw, path=cfg.path)
+    if not (train.run_dir(cr, "rubin_vae") / "DONE").exists():
+        train.train(cr, "rubin_vae", max_steps=2)        # the frozen Rubin features of the Rubin-access probe
+    res = ke.run(MLConfig(raw=raw, path=cfg.path), {"K1'": "t_k1d_s", "K1'-FT": "t_k1ft", "K1'-Shape": "t_k1shape",
+                                                    "K1'-Shape-PSF": "t_k1psf"},
                  None, n=12, min_snr=-1e30, out=tmp_path / "ev", ngmix=False)
-    assert set(res["encoders"]) == {"K1'", "K1'-FT", "K1'-Shape"}
+    assert set(res["encoders"]) == {"K1'", "K1'-FT", "K1'-Shape", "K1'-Shape-PSF"}
+    assert "rubin_access" in res
+    if "rubin_access" in res:
+        ra = res["rubin_access"]["K1'-Shape-PSF"]
+        assert {"d1", "d2_scene"} <= set(ra) and len(ra["d2_scene"]["latent_R2_per_dim"]) ==             raw["deblend"]["latent_dim"]
     r = res["encoders"]["K1'-Shape"]
     assert {"d1", "d2_scene", "d2_masked", "probes", "robustness"} <= set(r)
     assert set(r["probes"]) == {"ridge", "mlp"} and "e1" in r["probes"]["ridge"]["d2_scene"]
