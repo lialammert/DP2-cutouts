@@ -2117,8 +2117,14 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
     if getattr(model, "lambda_auto", False):
         p = model.protocol
         stats_from = max(warm, int(p["warm"] + p["measure"] + p["ramp"]))
+    lr_mult = None
+    if stage == "battn" and float(m.get("new_lr_mult", 1.0)) != 1.0:
+        # B-Attention (2026-12-03): the parts that start from scratch (attention, contrastive heads) learn new_lr_mult
+        # times faster than B's fine-tuned weights
+        lr_mult = dict(new=(model.student.attn.trainable_variables + model.heads.trainable_variables,
+                            float(m["new_lr_mult"])))
     opt = DeblendAdam(sched, t.get("global_clipnorm"), ema=ema, ema_start=warm, stats_from=stats_from,
-                      groups=model.grad_groups() if hasattr(model, "grad_groups") else None)
+                      groups=model.grad_groups() if hasattr(model, "grad_groups") else None, lr_mult=lr_mult)
     monitor = m.get("monitor") or MONITOR.get(stage, "val_total_loss")
     s["schedule"] = dict(epochs=epochs, updates_per_epoch=spe, total_updates=total, warmup_updates=warm,
                          peak_lr=float(t["learning_rate"]), final_lr=float(t["learning_rate"]) *

@@ -74,7 +74,11 @@ class DeblendAdam(keras.optimizers.Adam):
     # protocol), from which the clipping threshold is read.
     # groups (2026-11-30, K12): {name: variables}: the norm of the gradient of each group is also recorded (mean and
     # max per epoch, grad_norm_<name>_mean / _max), e.g. K1's encoder and K2's decoder fine-tuned together.
-    def __init__(self, learning_rate, global_clipnorm=None, ema=None, ema_start=0, stats_from=0, groups=None, **kw):
+    # lr_mult (2026-12-03, B-Attention: the attention and the contrastive heads start from scratch inside a model
+    # fine-tuned at 3e-5; at that rate their 300 first updates left the attention uniform, entropy 0.998): {name:
+    # (variables, multiplier)}, the learning rate of those variables multiplied (the schedule's shape kept).
+    def __init__(self, learning_rate, global_clipnorm=None, ema=None, ema_start=0, stats_from=0, groups=None,
+                 lr_mult=None, **kw):
         kw.setdefault("beta_1", 0.9)
         kw.setdefault("beta_2", 0.999)
         kw.setdefault("epsilon", 1e-8)
@@ -85,6 +89,13 @@ class DeblendAdam(keras.optimizers.Adam):
         self.groups = {k: {id(v) for v in vs} for k, vs in (groups or {}).items()}
         self.ema_start = int(ema_start)
         self.stats_from = int(stats_from)
+        self._lr_mult = {id(v): float(mu) for vs, mu in (lr_mult or {}).values() for v in vs}
+
+    def update_step(self, gradient, variable, learning_rate):
+        mu = self._lr_mult.get(id(variable))
+        if mu is not None and mu != 1.0:
+            learning_rate = ops.cast(learning_rate, variable.dtype) * mu
+        return super().update_step(gradient, variable, learning_rate)
 
     def build(self, var_list):
         if self.built:

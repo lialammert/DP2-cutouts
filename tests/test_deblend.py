@@ -3533,7 +3533,7 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     raw["deblend"]["runs"]["battn"] = "t_battnc"
     raw["deblend"]["battn"] = dict(lambda_cclip=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
                                    grad_monitor_batches=1, key_dim=16, proj_dim=16, view_half=15, raw_val_batches=1,
-                                   raw_val_steps=[1],
+                                   raw_val_steps=[1], new_lr_mult=30.0,
                                    train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
     ca = MLConfig(raw=raw, path=cfg.path)
     ra = train.train(ca, "battn", max_steps=2)
@@ -3980,3 +3980,36 @@ def test_k1s_pilot(cfg, tmp_path):
     assert set(r["probes"]) == {"ridge", "mlp"} and "e1" in r["probes"]["ridge"]["d2_scene"]
     assert "K1'-Shape" in res["paired_vs_K1'"]
     assert (tmp_path / "ev" / "k1s_eval.json").exists() and (tmp_path / "ev" / "k1s_eval.npz").exists()
+
+
+def test_deblend_adam_lr_mult():
+    # B-Attention (2026-12-03): DeblendAdam's per-variable learning-rate multiplier (the parts trained from scratch)
+    import keras
+
+    from dp2_cutouts.deblend.optim import DeblendAdam
+    a = keras.Variable(np.zeros(3, np.float32), name="a")
+    b = keras.Variable(np.zeros(3, np.float32), name="b")
+    opt = DeblendAdam(1e-3, lr_mult=dict(new=([a], 10.0)))
+    opt.build([a, b])
+    g = np.ones(3, np.float32)
+    opt.apply_gradients([(keras.ops.convert_to_tensor(g), a), (keras.ops.convert_to_tensor(g), b)])
+    da, db = np.abs(np.asarray(a.value)), np.abs(np.asarray(b.value))
+    np.testing.assert_allclose(da, 10 * db, rtol=1e-4)
+
+
+def test_deblend_adam_lr_mult_in_fit():
+    # the multiplier also applies inside model.fit (the stateless JAX path of the trainings)
+    import keras
+
+    from dp2_cutouts.deblend.optim import DeblendAdam
+    keras.utils.set_random_seed(0)
+    inp = keras.Input((4,))
+    l1, l2 = keras.layers.Dense(1, use_bias=False, name="l1"), keras.layers.Dense(1, use_bias=False, name="l2")
+    m = keras.Model(inp, l1(inp) + l2(inp))
+    w1, w2 = np.asarray(l1.kernel.value).copy(), np.asarray(l2.kernel.value).copy()
+    m.compile(optimizer=DeblendAdam(1e-3, lr_mult=dict(new=([l1.kernel], 10.0))), loss="mse")
+    x = np.ones((8, 4), np.float32)
+    m.fit(x, np.full((8, 1), 100.0, np.float32), epochs=1, batch_size=8, verbose=0)
+    d1 = np.abs(np.asarray(l1.kernel.value) - w1)
+    d2 = np.abs(np.asarray(l2.kernel.value) - w2)
+    np.testing.assert_allclose(d1, 10 * d2, rtol=1e-3)
