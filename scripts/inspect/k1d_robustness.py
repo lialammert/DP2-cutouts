@@ -148,6 +148,28 @@ def run(cfg, cache=None, n=1000, k1d="dbl4_k1d", k2d="dbl4_k2d", out=None, seed=
     return clean
 
 
+def _ngmix_job(job):
+    # one ngmix fit (worker process): (key, i, image, weight, centre, PSF, seed) -> (key, i, e1, e2)
+    import psf_benchmark as pb
+    k, i, img, ww, xy, psf, seed = job
+    e1, e2, _ = pb.ngmix_shape(img, ww, xy, psf, seed)
+    return k, i, e1, e2
+
+
+def _map(jobs, workers):
+    # the fits over a process pool (spawn: no JAX state forked), serially for a few
+    if workers <= 1 or len(jobs) < 16:
+        return [_ngmix_job(j) for j in jobs]
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    try:
+        with ProcessPoolExecutor(int(workers), mp_context=mp.get_context("spawn")) as ex:
+            return list(ex.map(_ngmix_job, jobs, chunksize=16))
+    except Exception as err:  # noqa: BLE001 - e.g. the module loaded by path (tests): not importable in a worker
+        note(f"process pool failed ({type(err).__name__}: {err}): serial fits")
+        return [_ngmix_job(j) for j in jobs]
+
+
 def shapes(cfg, res, rows):
     # ngmix with the true PSFs of the evaluation files, when there: decodings of both inputs and the observed central
     import psf_benchmark as pb
@@ -169,6 +191,7 @@ def shapes(cfg, res, rows):
                                                             "vis_obs")}
         n_e, n_r = v_s.shape[1], r_s.shape[1]
         ce, cr = ((n_e - 1) / 2,) * 2, ((n_r - 1) / 2,) * 2
+        jobs = []
         for i in np.flatnonzero(ok):
             kr, kv = psfs[keys[i]]
             wv = np.where(e["w"][i] > 0, e["w"][i], 0.0)
@@ -176,8 +199,11 @@ def shapes(cfg, res, rows):
                                         ("rubin_scene", r_s[i], kr, cr, np.ones_like(r_s[i])),
                                         ("rubin_masked", r_m[i], kr, cr, np.ones_like(r_m[i])),
                                         ("vis_obs", e["target"][i], kv, ce, wv)):
-                e1, e2, _ = pb.ngmix_shape(img, ww if k != "vis_obs" else wv, xy, psf, int(rows[i]))
-                out[k][i] = (e1, e2)
+                jobs.append((k, int(i), img, ww, xy, psf, int(rows[i])))
+        workers = int(os.environ.get("SLURM_CPUS_PER_TASK") or 4)
+        note(f"{name}: {len(jobs)} ngmix fits on {workers} processes")
+        for k, i, e1, e2 in _map(jobs, workers):
+            out[k][i] = (e1, e2)
         rel = lambda a, b: {q: pb.relation(out[a][:, j], out[b][:, j]) for j, q in enumerate(("e1", "e2"))}  # noqa: E731
         r["shapes_ngmix"] = {"vis scene vs vis masked": rel("vis_masked", "vis_scene"),
                              "rubin scene vs rubin masked": rel("rubin_masked", "rubin_scene"),
