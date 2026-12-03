@@ -3760,3 +3760,94 @@ def test_k2f_pilots(cfg, tmp_path):
         assert cal["lambdas"]["morph"] > 0
         lines = (rd / "history.csv").read_text().splitlines()
         assert len(lines) == 3 and {"nll", "morph", "val_morph", "val_nll", "val_de_rms"} <= set(lines[0].split(","))
+
+
+def test_raw_morph_excludes_masked_pixels():
+    # K1'-Shape (2026-12-03): the observation's raw moments ignore the excluded pixels (w = 0: neighbours), a
+    # discarded reference contributes neither a value nor a gradient
+    import jax
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend.models import raw_morph
+    n = 41
+    yy, xx = np.mgrid[:n, :n] - (n - 1) / 2.0
+    gal = np.exp(-0.5 * (xx ** 2 / 9.0 + yy ** 2 / 4.0)).astype(np.float32) * 100.0
+    w = np.ones((2, n, n), np.float32) * 50.0
+    w[:, :, 30:] = 0.0                                   # a "neighbour" on the right, out of the measurement
+    obs = np.stack([gal, gal]).copy()
+    obs2 = obs.copy()
+    obs2[:, :, 30:] = 1e4                                # anything there
+    pred = jnp.asarray(np.stack([gal, np.roll(gal, 1, 0)]))
+    a = raw_morph(pred, jnp.asarray(obs), jnp.asarray(w), 6.0)
+    b = raw_morph(pred, jnp.asarray(obs2), jnp.asarray(w), 6.0)
+    np.testing.assert_allclose(np.asarray(a[3]), np.asarray(b[3]), atol=1e-6)
+    assert np.all(np.asarray(a[1]) == 1.0) and float(np.asarray(a[0])[0]) < 1e-10
+    # a faint reference (aperture S/N below the cut) is dropped and gives a zero gradient
+    lo = raw_morph(pred, jnp.asarray(obs * 1e-4), jnp.asarray(w), 6.0, min_snr=20.0)
+    assert np.all(np.asarray(lo[1]) == 0.0)
+    g = jax.grad(lambda p: jnp.sum(raw_morph(p, jnp.asarray(obs * 1e-4), jnp.asarray(w), 6.0)[0]))(pred)
+    assert np.all(np.isfinite(np.asarray(g))) and float(np.abs(np.asarray(g)).max()) == 0.0
+
+
+def test_k1s_pilot(cfg, tmp_path):
+    # K1'-Shape (2026-12-03): K1' fine-tuned (encoder and decoder) on its two tasks plus the raw VIS morphological
+    # term against the observed VIS of each half; start checks, lambda calibrated on the encoder, the K1'-FT control
+    # (lambda 0), gradients per half; then the evaluation (decoded shapes, latent probes, robustness)
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    _partner_table(cfg)
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"].update(k1d="t_k1d_s", k1="t_k1d_s")
+    raw["deblend"]["k1d"] = dict(embed_proj=16, weight_d2=0.5, d1_batch_size=4, kl_warmup_frac=0.1,
+                                 train=dict(batch_size=4, epochs=1))
+    c = MLConfig(raw=raw, path=cfg.path)
+    if not (train.run_dir(c, "k1d") / "DONE").exists():
+        train.train(c, "k1d", max_steps=2)
+    for run, lam in (("t_k1shape", None), ("t_k1ft", 0.0)):
+        raw["deblend"]["runs"]["k1s"] = run
+        raw["deblend"]["k1s"] = dict(kind="shape", lambda_morph=lam, lambda_target_ratio=0.5, calib_batches=2,
+                                     grad_monitor_every=1, grad_monitor_batches=1, ema=None, morph_min_snr=-1e30,
+                                     morph_max_masked=1.0, sigma_w=6.0, kl_warmup_frac=0.0, d1_batch_size=4,
+                                     morph_check_strict=False,
+                                     train=dict(batch_size=4, learning_rate=3e-5, warmup_frac=0.0, train_steps=4,
+                                                updates_per_epoch=2))
+        c = MLConfig(raw=raw, path=cfg.path)
+        rd = train.train(c, "k1s")
+        assert (rd / "DONE").exists() and (rd / "encoder_best.weights.h5").exists()
+        assert (rd / "decoder_best.weights.h5").exists() and (rd / "start_val.json").exists()
+        chk = json.loads((rd / "morph_check.json").read_text())
+        assert {"gaussian_abs_err", "jvp_vs_fd_median_d2", "jvp_vs_fd_median_d1", "exclusion_max_abs_de_d2",
+                "share_supervised_d2", "share_supervised_d1", "grad_norm_p99_d1"} <= set(chk)
+        assert chk["checks"]["gaussian"] and chk["checks"]["exclusion_d2"] and chk["checks"]["exclusion_d1"]
+        if lam is None:
+            cal = json.loads((rd / "aux_calibration.json").read_text())
+            assert cal["lambdas"]["morph"] > 0
+        else:
+            assert not (rd / "aux_calibration.json").exists()
+        hdr = (rd / "history.csv").read_text().splitlines()
+        assert len(hdr) == 3
+        cols = set(hdr[0].split(","))
+        assert {"elbo", "morph", "val_elbo", "val_morph_d2", "val_morph_d1", "val_de_rms_d2", "val_dlogsize_rms_d1",
+                "val_nll_d2", "val_kl_d1", "val_active_dims_d2"} <= cols
+        for when in ("start", "end"):
+            gs = json.loads((rd / f"grad_split_{when}.json").read_text())["mean"]
+            assert gs["encoder_g_elbo_d2"] > 0 and gs["decoder_g_morph_d1"] >= 0
+            assert -1 <= gs["encoder_cos_elbo_morph_d2"] <= 1
+        # the encoder of the run reloads as a K1 encoder (K2' / B' read it that way)
+        st = json.loads((rd / "run.json").read_text())["settings"]["model"]
+        assert st["weight_d2"] == 0.5 and st["d1_batch_size"] == 4
+    # evaluation: K1' (reference), the control, K1'-Shape on the same galaxies
+    from pathlib import Path
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "k1s_eval", Path(__file__).parents[1] / "scripts" / "inspect" / "k1s_eval.py")
+    ke = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ke)
+    res = ke.run(MLConfig(raw=raw, path=cfg.path), {"K1'": "t_k1d_s", "K1'-FT": "t_k1ft", "K1'-Shape": "t_k1shape"},
+                 None, n=12, min_snr=-1e30, out=tmp_path / "ev", ngmix=False)
+    assert set(res["encoders"]) == {"K1'", "K1'-FT", "K1'-Shape"}
+    r = res["encoders"]["K1'-Shape"]
+    assert {"d1", "d2_scene", "d2_masked", "probes", "robustness"} <= set(r)
+    assert set(r["probes"]) == {"ridge", "mlp"} and "e1" in r["probes"]["ridge"]["d2_scene"]
+    assert "K1'-Shape" in res["paired_vs_K1'"]
+    assert (tmp_path / "ev" / "k1s_eval.json").exists() and (tmp_path / "ev" / "k1s_eval.npz").exists()

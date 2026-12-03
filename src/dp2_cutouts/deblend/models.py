@@ -313,6 +313,115 @@ class K1DModel(Tracked):
         return t
 
 
+def raw_morph(pred, obs, w, sigma_w, kind="shape", min_snr=20.0, max_masked=0.5):
+    # The morphological term of a reconstruction against the observed image (B, n, n), raw masked weighted moments
+    # (shape_proxy.masked_moments: Gaussian weight sigma_w px, centroid iterated, the observation's valid pixels
+    # w > 0 for both, no PSF correction: the same convention on both sides). The observation's moments are constants.
+    #   shape    squared difference of the raw distortions (e1, e2);
+    #   moments  squared difference of (Qxx, Qyy, Qxy) over the observation's trace (flux-normalised moments).
+    # References kept: aperture S/N of the observation >= min_snr (shape_proxy.aperture_snr), at most max_masked of
+    # the centred Gaussian weight on excluded pixels, positive weighted flux and trace, |e_obs| < 1, all finite.
+    # -> (per-example term (B,), keep (B,) in {0, 1}, e_pred, e_obs, log trace pred, log trace obs)
+    from . import shape_proxy as sp
+    mask = ops.cast(w > 0, "float32")
+    _, qp, _ = sp.masked_moments(pred, mask, sigma_w)
+    _, qo, fo = sp.masked_moments(obs, mask, sigma_w)
+    qo, fo = ops.stop_gradient(qo), ops.stop_gradient(fo)
+    tp = qp[..., 0, 0] + qp[..., 1, 1]
+    to = qo[..., 0, 0] + qo[..., 1, 1]
+    to_s = ops.where(to > 1e-3, to, 1e-3)
+    tp_s = ops.where(tp > 1e-3, tp, 1e-3)
+    ep = ops.stack([(qp[..., 0, 0] - qp[..., 1, 1]) / tp_s, 2.0 * qp[..., 0, 1] / tp_s], -1)
+    eo = ops.stack([(qo[..., 0, 0] - qo[..., 1, 1]) / to_s, 2.0 * qo[..., 0, 1] / to_s], -1)
+    snr = sp.aperture_snr(obs, w, sigma_w)
+    frac = sp.masked_weight_fraction(mask, sigma_w)
+    e_ok = ops.sum(eo * eo, -1) < 1.0
+    fin = ops.all(ops.isfinite(eo), -1) & ops.isfinite(snr)
+    keep = (snr >= min_snr) & (frac <= max_masked) & (to > 1e-3) & (fo > 0) & e_ok & fin
+    keep = ops.stop_gradient(ops.cast(keep, "float32"))
+    if kind == "shape":
+        per = ops.sum((ep - eo) ** 2, -1)
+    else:
+        d = ops.stack([qp[..., 0, 0] - qo[..., 0, 0], qp[..., 1, 1] - qo[..., 1, 1], qp[..., 0, 1] - qo[..., 0, 1]],
+                      -1) / to_s[:, None]
+        per = ops.sum(d ** 2, -1)
+    per = ops.where(keep > 0, per, 0.0)                 # no NaN of a discarded reference reaches the gradient
+    return per, keep, ep, eo, ops.log(tp_s), ops.log(to_s)
+
+
+class K1DShapeModel(K1DModel):
+    # K1'-Shape (2026-12-03, Anna): K1' (models.K1DModel) fine-tuned from its best checkpoint, encoder AND decoder
+    # trained, on its own two tasks, batches and loss weights (D2 whole VIS blend -> masked central, D1 isolated ->
+    # isolated; ELBO 0.5 / 0.5 per half), plus a morphological term against the TRUE observed VIS image of each half
+    # (the target the ELBO already reads: the masked central on D2, the isolated stamp on D1), never a teacher's
+    # reconstruction: raw masked weighted moments (raw_morph, sigma_w VIS px), the neighbours out of the measurement
+    # by their zero weight (e_w = 0 there, as in the likelihood), not given to the encoder (its D2 input is the whole
+    # blend). L = ELBO + lambda_morph (weight_d2 M_D2 + (1 - weight_d2) M_D1), M the mean over the kept references.
+    # lambda from the encoder gradient norms (aux_init: lambda_target_ratio x |g_elbo| / |g_morph|).
+    main_term = "elbo"
+    aux_terms = ("morph",)
+
+    def __init__(self, encoder, decoder, scale, d=32, beta=1.0, seed=0, weight_d2=0.5, kind="shape", sigma_w=6.0,
+                 min_snr=20.0, max_masked=0.5, lambda_morph=0.0, **kw):
+        Tracked.__init__(self, **kw)
+        if kind not in ("shape", "moments"):
+            raise ValueError(f"morphological term {kind!r}: shape or moments")
+        self.encoder, self.decoder = encoder, decoder
+        self.encoder.trainable, self.decoder.trainable = True, True
+        self.scale = _t(scale)
+        self.beta, self.weight_d2, self.kl_warmup = float(beta), float(weight_d2), 0
+        self.kind, self.sigma_w, self.min_snr, self.max_masked = kind, float(sigma_w), float(min_snr), float(max_masked)
+        self.lambda_morph = float(lambda_morph)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        names = ["total_loss", "elbo", "morph", "beta_eff", "active_dims"]
+        for h in ("d2", "d1"):
+            names += [f"{k}_{h}" for k in ("elbo", "nll", "kl", "chi2", "npix", "active_dims", "morph", "morph_kept",
+                                           "de_rms", "dlogsize_rms")]
+        self.setup_trackers(names)
+
+    @property
+    def lambdas(self):
+        return dict(morph=self.lambda_morph)
+
+    def set_lambdas(self, lam):
+        self.lambda_morph = float(lam["morph"])
+
+    def backbone(self):
+        return self.encoder
+
+    def grad_groups(self):
+        return dict(encoder=self.encoder.trainable_variables, decoder=self.decoder.trainable_variables)
+
+    def half_terms(self, x, out, name):
+        p = name + "_"
+        per, keep, ep, eo, ltp, lto = raw_morph(out[f"mean_{name}"][..., 0], x[p + "e_flux"][..., 0],
+                                                x[p + "e_w"][..., 0], self.sigma_w, self.kind, self.min_snr,
+                                                self.max_masked)
+        nk = ops.maximum(ops.sum(keep), 1.0)
+        de = ops.where(keep > 0, ops.sum((ep - eo) ** 2, -1), 0.0)
+        ds = ops.where(keep > 0, (ltp - lto) ** 2, 0.0)
+        return {f"morph_{name}": ops.sum(per) / nk, f"morph_kept_{name}": ops.mean(keep),
+                f"de_rms_{name}": ops.sqrt(ops.sum(de) / nk), f"dlogsize_rms_{name}": ops.sqrt(ops.sum(ds) / nk)}
+
+    def terms(self, x, out, training=False):
+        t = K1DModel.loss_terms(self, x, out, training=training)
+        elbo, morph = 0.0, 0.0
+        for name, w in (("d2", self.weight_d2), ("d1", 1.0 - self.weight_d2)):
+            if f"mean_{name}" not in out:
+                continue
+            t[f"elbo_{name}"] = t[f"nll_{name}"] + t["beta_eff"] * t[f"kl_{name}"]
+            t.update(self.half_terms(x, out, name))
+            elbo = elbo + w * t[f"elbo_{name}"]
+            morph = morph + w * t[f"morph_{name}"]
+        t["elbo"], t["morph"] = elbo, morph
+        return t, dict(elbo=elbo, morph=morph)
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out, training=training)
+        t["total_loss"] = g["elbo"] + self.lambda_morph * g["morph"]
+        return t
+
+
 # ----------------------------------------------------------------------------- factorised amplitude / morphology
 class AmpHead(keras.Model):
     # Shared encoder features -> (mu_a, log var_a) of the per-band log-amplitudes; one Dense (2 bands).
@@ -2070,6 +2179,38 @@ def k1d_grad_split(model, x):
     return dict(g_d2=n2, g_d1=n1, g_d2_weighted=w2 * n2, g_d1_weighted=w1 * n1,
                 share_d2_weighted=w2 * n2 / max(w2 * n2 + w1 * n1, 1e-30),
                 cos_d2_d1=float(np.dot(g["d2"], g["d1"]) / max(n2 * n1, 1e-30)))
+
+
+def k1s_grad_split(model, x):
+    # K1'-Shape (2026-12-03, Anna): the gradients of each half's ELBO and morphological terms (unweighted: neither the
+    # half weight nor lambda) with respect to the encoder and to the decoder, on one batch (one latent draw); norms,
+    # lambda-weighted morph / ELBO ratios and the cosines ELBO vs morph per half and group, and D2 vs D1 per term. JAX.
+    import jax
+    tv = [v.value for v in model.trainable_variables]
+    ntv = [v.value for v in model.non_trainable_variables]
+    groups = {g: [i for i, v in enumerate(model.trainable_variables) if id(v) in {id(u) for u in vs}]
+              for g, vs in model.grad_groups().items()}
+    xx = {k: jax.numpy.asarray(v) for k, v in x.items()}
+    names = ("elbo_d2", "elbo_d1", "morph_d2", "morph_d1")
+
+    def term(p, which):
+        mapping = list(zip(model.trainable_variables, p)) + list(zip(model.non_trainable_variables, ntv))
+        with keras.StatelessScope(state_mapping=mapping):
+            return model.terms(xx, model(xx, training=True))[0][which]
+    g = {k: jax.grad(lambda p, k=k: term(p, k))(tv) for k in names}
+    res = {}
+    for gn, ii in groups.items():
+        vec = {k: np.concatenate([np.asarray(g[k][i]).ravel() for i in ii]) for k in names}
+        nrm = {k: float(np.linalg.norm(v)) for k, v in vec.items()}
+        cos = lambda a, b: float(np.dot(vec[a], vec[b]) / max(nrm[a] * nrm[b], 1e-30))  # noqa: E731
+        for k in names:
+            res[f"{gn}_g_{k}"] = nrm[k]
+        for h in ("d2", "d1"):
+            res[f"{gn}_ratio_{h}"] = model.lambda_morph * nrm[f"morph_{h}"] / max(nrm[f"elbo_{h}"], 1e-30)
+            res[f"{gn}_cos_elbo_morph_{h}"] = cos(f"elbo_{h}", f"morph_{h}")
+        res[f"{gn}_cos_morph_d2_d1"] = cos("morph_d2", "morph_d1")
+        res[f"{gn}_cos_elbo_d2_d1"] = cos("elbo_d2", "elbo_d1")
+    return res
 
 
 def hr_grad_audit(model, x, groups=None):

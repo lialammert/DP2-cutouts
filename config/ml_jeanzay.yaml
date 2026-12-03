@@ -358,7 +358,7 @@ deblend:
          c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12, b2: dbl3_b2, b3: dbl3_b3,
          a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon, dvreal: dbl3_dvreal, hr1a: hr_1a,
          k1d: dbl4_k1d, bclip: dbl4_bclip, bjac: dbl4_bjac, bherm: dbl4_bherm,
-         bes: dbl4_bes, k2f: dbl4_k2shape}
+         bes: dbl4_bes, k2f: dbl4_k2shape, k1s: dbl4_k1shape}
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
     max_queued: 32                 # jobs of the user in the GPU QoS before the campaign waits (the dev QoS refused
@@ -561,6 +561,21 @@ deblend:
         grad_monitor_batches: 1, ema: null, morph_min_snr: 50.0, sigma_w: 3.0,
         train: {gpus: 1, learning_rate: 3.0e-5, warmup_frac: 0.0, final_lr_frac: 0.1, train_steps: 300,
                 updates_per_epoch: 100, early_stopping_patience: 5, global_clipnorm: 2.985e+5}}
+  # K1'-Shape (2026-12-03, Anna; pilot, by hand: dp2-ml <cfg> deblend-train k1s with deblend.runs.k1d = dbl4_k1d,
+  # deblend.runs.k1s = the pilot): K1' from its best checkpoint, encoder and decoder trained, its ELBO on both halves
+  # (D2 whole VIS blend -> masked central, D1 isolated -> isolated, 0.5 / 0.5; beta and the K1' settings read from
+  # dbl4_k1d's run.json) plus lambda_morph x the raw VIS morphological term against the observed VIS of each half
+  # (kind shape: MSE of the raw distortions; the neighbours out by their zero weight, never given to the encoder),
+  # references with aperture S/N >= morph_min_snr and at most morph_max_masked of the Gaussian weight masked;
+  # lambda_morph null: 0.5 x the ELBO gradient norm on the encoder; 0: the K1'-FT control. K1''s per-GPU load on one
+  # V100 (32 D2 + 96 D1 per update, K1' 128 + 384 on 4), 300 updates in 3 epochs of 100, no EMA, lr 3e-5 cosine to
+  # 10 %, K1''s clipnorm. Start checks (train.k1s_start_check) stop the job on failure.
+  k1s: {kind: shape, lambda_morph: null, lambda_target_ratio: 0.5, calib_batches: 8, grad_monitor_every: 50,
+        grad_monitor_batches: 1, ema: null, morph_min_snr: 20.0, morph_max_masked: 0.5, sigma_w: 6.0,
+        kl_warmup_frac: 0.0, d1_batch_size: 96,
+        train: {gpus: 1, batch_size: 32, lr_scaling: none, learning_rate: 3.0e-5, warmup_frac: 0.0,
+                final_lr_frac: 0.1, train_steps: 300, updates_per_epoch: 100, early_stopping_patience: 5,
+                global_clipnorm: 5.96e+4}}
   # A2 (2026-12-01, by hand: dp2-ml <cfg> deblend-train a2): Run A resumed from its best checkpoint (flat8 CNN, Dense
   # 128, PSF, MC dropout 0.1, Dense 32; all trainable; A's architecture, draws, standardisation, replay 50 / 50, D4 and
   # fixed validation masks read from dbl3_runA's run.json), its own 8 dropout draws de-standardised and decoded by the
