@@ -3498,6 +3498,7 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     raw["deblend"]["runs"].update(B="t_bd", bclip="t_bclip")
     raw["deblend"]["bclip"] = dict(lambda_clip=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
                                    grad_monitor_batches=1, proj_dim=16, mask_foreign=False, raw_val_batches=1,
+                                   raw_val_steps=[1],
                                    train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
     cc = MLConfig(raw=raw, path=cfg.path)
     rc = train.train(cc, "bclip", max_steps=2)
@@ -3510,6 +3511,10 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     # the current (non-EMA) weights validated on a subsample and saved at every epoch (2026-12-03)
     assert {"raw_val_cfm_d2", "raw_val_clip_acc", "raw_val_clip_acc_companion"} <= set(hist)
     assert (rc / "student_raw_last.weights.h5").exists() and (rc / "clip_heads_raw_last.weights.h5").exists()
+    # and at the given updates (raw_val_steps, 2026-12-03: the 300-update check inside the 5-epoch runs)
+    rs = json.loads((rc / "raw_val_steps.json").read_text())
+    assert rs[0]["step"] == 1 and "cfm_d2" in rs[0] and "clip_acc_companion" in rs[0]
+    assert (rc / "student_raw_step1.weights.h5").exists()
     sc = train.settings(cc, "bclip")
     sc["_run_dir"] = str(tmp_path / "c")
     (tmp_path / "c").mkdir()

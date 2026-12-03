@@ -1899,10 +1899,30 @@ class RawValidation(keras.callbacks.Callback):
     # At every epoch end, after the EMA validation (the current weights are back in place), the current weights are
     # also evaluated on the first n validation batches (raw_val_<metric> in the epoch logs: history.csv, W&B) and
     # saved as <submodel>_raw_last.weights.h5.
-    def __init__(self, va, n_batches, subs, run_dir):
+    # steps (2026-12-03, Anna: B-CLIP / B-FT on 5 epochs with an intermediate check of the trained weights): also
+    # at these training updates (counted from this fit's start), the current weights on the same batches, written to
+    # <run>/raw_val_steps.json and printed (not in the epoch logs).
+    def __init__(self, va, n_batches, subs, run_dir, steps=()):
         super().__init__()
         self.va = _FirstBatches(va, n_batches)
         self.subs, self.run_dir = subs, Path(run_dir)
+        self.steps, self._step = {int(x) for x in (steps or ())}, 0
+
+    def on_train_batch_end(self, batch, logs=None):
+        self._step += 1
+        if self._step not in self.steps:
+            return
+        from .optim import _sync
+        _sync(self.model)
+        v = self.model.evaluate(self.va, verbose=0, return_dict=True)
+        p = self.run_dir / "raw_val_steps.json"
+        rec = json.loads(p.read_text()) if p.exists() else []
+        rec.append(dict(step=self._step, **{k: float(x) for k, x in v.items()}))
+        p.write_text(json.dumps(rec, indent=1))
+        for name, sm in self.subs.items():
+            sm.save_weights(str(self.run_dir / f"{name}_raw_step{self._step}.weights.h5"))
+        print(f"current (non-EMA) weights at update {self._step}, {len(self.va)} validation batches: "
+              + ", ".join(f"{k} {float(x):.5g}" for k, x in v.items()), flush=True)
 
     def on_epoch_end(self, epoch, logs=None):
         if logs is None:
@@ -2112,7 +2132,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
                      dict(stage=stage, seed=seed_v, **{k: v for k, v in record.items() if k in ("train", "model",
                                                                                                 "schedule", "d")}),
                      preview=({k: v[:4] for k, v in va[0][0].items()} if images_enabled() else None))
-    raw = [RawValidation(va, int(m.get("raw_val_batches", 40)), subs, rd)] if ema and stage == "bclip" else []
+    raw = [RawValidation(va, int(m.get("raw_val_batches", 40)), subs, rd, m.get("raw_val_steps") or ())]         if ema and stage == "bclip" else []
     first = [GradNormLogger(rd)] + raw + [wb] + ([EMAValidation()] if ema else []) + extra
     cbs = callbacks(rd, subs, t["early_stopping_patience"], resumable, t.get("backup_every_steps"),
                     monitor=monitor, start_epoch=start_epoch, ema=(lambda: EMAWeights(opt)) if ema else None,
