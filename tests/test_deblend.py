@@ -2919,6 +2919,16 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert {"sign_agreement", "ratio_median", "corr", "ngmix_stability_median", "jax_jvp_vs_fd_median",
                 "deriv_norm_p99", "jax_nonfinite"} <= set(chk["bins"]["all"])
         assert (tmp_path / "chk.json").exists() and chk["n_galaxies"] > 0
+        # vis_raw_eval (2026-12-03, B-ES): raw VIS moments of the K1 decodings of the cached draws, paired noise
+        spec = importlib.util.spec_from_file_location("vis_raw_eval", d_ / "vis_raw_eval.py")
+        mods["vis_raw_eval"] = importlib.util.module_from_spec(spec)
+        sys.modules["vis_raw_eval"] = mods["vis_raw_eval"]
+        spec.loader.exec_module(mods["vis_raw_eval"])
+        fv = mods["vis_raw_eval"].run(c2, tmp_path / "b", "T", k=2, out=tmp_path / "vr",
+                                      sets=(("d2", "val"), ("d1", "val")))
+        zv = np.load(fv)
+        assert zv["d2_val__e_draws"].shape[1:] == (2, 2) and zv["d2_val__e_obs"].shape[1:] == (2,)
+        assert zv["d1_val__e_draws_noisy"].shape == zv["d1_val__e_draws"].shape
         # shape_thresholds (2026-12-02): cumulative S/N_i cuts on the same caches; at threshold 0 it is shape_compare
         spec = importlib.util.spec_from_file_location("shape_thresholds", d_ / "shape_thresholds.py")
         mods["shape_thresholds"] = importlib.util.module_from_spec(spec)
@@ -3646,3 +3656,57 @@ def test_bjac_bherm_pilots(cfg, tmp_path):
         hist = (rd / "history.csv").read_text().splitlines()[0].split(",")
         assert {"cfm_d2", "shape_d2", "shape_d1", "val_cfm_d2", "val_shape_d2"} <= set(hist)
         assert (rd / "start_val.json").exists()
+
+
+def test_energy_score_and_raw_moments():
+    # B-ES (2026-12-03): unbiased energy score (0 spread for identical draws: |x - y|; a perfectly calibrated spread
+    # beats an overconfident one in expectation), raw masked moments of a Gaussian
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend import shape_proxy as sp
+    y = jnp.zeros((1, 2))
+    x = jnp.ones((1, 4, 2)) * jnp.asarray([0.3, 0.4])
+    np.testing.assert_allclose(np.asarray(sp.energy_score(x, y)), [0.5], atol=1e-5)
+    rng = np.random.default_rng(0)
+    obs = rng.normal(size=(4000, 2)).astype(np.float32)
+    good = rng.normal(size=(4000, 8, 2)).astype(np.float32)
+    narrow = 0.2 * rng.normal(size=(4000, 8, 2)).astype(np.float32)
+    assert float(np.mean(sp.energy_score(jnp.asarray(good), jnp.asarray(obs)))) < \
+        float(np.mean(sp.energy_score(jnp.asarray(narrow), jnp.asarray(obs))))
+    n, sw = 119, 6.0
+    yy, xx = np.mgrid[:n, :n] - (n - 1) / 2.0
+    C = np.array([[9.0, 2.0], [2.0, 5.0]])
+    r = np.stack([xx, yy], -1)
+    g = np.exp(-0.5 * np.einsum("...i,ij,...j->...", r, np.linalg.inv(C), r)).astype(np.float32)
+    Cw = np.linalg.inv(np.linalg.inv(C) + np.eye(2) / sw ** 2)
+    e, tr = sp.raw_ellipticity(jnp.asarray(g[None]), jnp.ones((1, n, n)), sw)
+    np.testing.assert_allclose(np.asarray(e)[0], [(Cw[0, 0] - Cw[1, 1]) / np.trace(Cw), 2 * Cw[0, 1] / np.trace(Cw)],
+                               atol=1e-3)
+    m = np.ones((1, n, n), np.float32)
+    m[:, :, :40] = 0
+    assert 0 < float(sp.masked_weight_fraction(jnp.asarray(m), sw)[0]) < 0.01
+
+
+def test_bes_pilot(cfg, tmp_path):
+    # B-ES (2026-12-03): start checks, lambda calibrated, 2 updates with the energy score through the flow and K1
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    raw["deblend"]["runs"]["bes"] = "t_bes"
+    raw["deblend"]["bes"] = dict(lambda_es=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
+                                 grad_monitor_batches=1, ema=None, n_draws=3, es_steps=2, es_method="heun", es_blends=4,
+                                 es_add_noise=True, es_max_masked=0.9, sigma_w=6.0, es_check_strict=False,
+                                 train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
+    c = MLConfig(raw=raw, path=cfg.path)
+    for dep in ("k1", "B"):
+        if not (train.run_dir(c, dep) / "DONE").exists():
+            train.train(c, dep, max_steps=2)
+    # the toy networks are untrained: the checks are recorded, not enforced (es_check_strict false)
+    rd = train.train(c, "bes", max_steps=2)
+    chk = json.loads((rd / "es_check.json").read_text())
+    assert {"gaussian_abs_err", "solver_latent_rel_rms", "jvp_vs_fd_median", "grad_norm_p99", "references"} <= set(chk)
+    assert (rd / "DONE").exists()
+    cal = json.loads((rd / "aux_calibration.json").read_text())
+    assert cal["lambdas"]["es"] > 0
+    hist = (rd / "history.csv").read_text().splitlines()[0].split(",")
+    assert {"cfm_d2", "es", "es_kept", "val_es", "val_cfm_d2"} <= set(hist)

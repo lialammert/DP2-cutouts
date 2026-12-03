@@ -58,7 +58,7 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
                      RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel,
-                     k1d_grad_split, ClipHeads, RunBClipModel, RunBShapeModel)
+                     k1d_grad_split, ClipHeads, RunBClipModel, RunBShapeModel, RunBESModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
@@ -66,7 +66,7 @@ from .tracking import WandbLogger, images_enabled
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
                boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss",
-               k1d="val_total_loss", bclip="val_cfm_d2", bjac="val_cfm_d2", bherm="val_cfm_d2")
+               k1d="val_total_loss", bclip="val_cfm_d2", bjac="val_cfm_d2", bherm="val_cfm_d2", bes="val_cfm_d2")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -530,7 +530,7 @@ def val_noise(stage, s):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, 2)))
         return dict(d2=sp, d1=sp)
-    if stage in ("B", "c3", "b2", "b3", "boracle", "bclip", "bjac", "bherm"):
+    if stage in ("B", "c3", "b2", "b3", "boracle", "bclip", "bjac", "bherm", "bes"):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_eps=("normal", (M, d)), cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, d)))
         return dict(d2=sp, d1=sp)
@@ -643,7 +643,7 @@ def build(cfg, stage, s, seed, deps):
     sr, se = stats["rubin"]["scale"], stats["euclid"]["scale"]
     d, m = s["d"], s["model"]
     frozen, subs = {}, {}
-    if stage in ("b2", "b3", "boracle", "norecon", "bclip", "bjac", "bherm"):
+    if stage in ("b2", "b3", "boracle", "norecon", "bclip", "bjac", "bherm", "bes"):
         # B2 / B3 (and B-Oracle, NoRecon-CFM: 2026-12-01) take B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
         # draws are set: the same fixed triplets as B, so that its start validates exactly as B's best checkpoint)
         s_b = json.loads((deps["B"] / "run.json").read_text())["settings"]
@@ -821,6 +821,28 @@ def build(cfg, stage, s, seed, deps):
                                min_resolution=float(m.get("min_resolution", 0.0)), name=f"run_{stage}")
         frozen = dict(k1_encoder=enc, dec_r=dec_r, **({"b_frozen": frozen_b} if frozen_b is not None else {}))
         subs = dict(student=student)
+        s["latent_stats"] = stats_b
+        s["init_from_run"] = str(deps["B"])
+    elif stage == "bes":
+        # B-ES (2026-12-03, Anna): B's student from B's best checkpoint, trainable, B's settings, data, replay and CFM
+        # targets, plus the morphological energy score of real flow samples decoded by the frozen K1 VIS decoder
+        # against the observed VIS shape (models.RunBESModel). lambda_es: a number fixes it, null calibrates it once
+        # (lambda_target_ratio x |g_cfm| / |g_es| on the backbone, aux_init).
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        dec_e = load_decoder(deps["k1"] / "decoder_best.weights.h5", n_e, 1, d)
+        stats_b = json.loads((deps["B"] / "latent_stats.json").read_text())
+        student = _cfm_student(m, d, stats_b)
+        student(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        student.load_weights(str(deps["B"] / "student_best.weights.h5"))
+        student.trainable = True
+        loaders = _loaders(cfg, s, replay, seed, noise=noise)
+        lam = m.get("lambda_es")
+        model = RunBESModel(enc, student, dec_e, se, stats_b, int(m.get("n_draws", 4)), int(m.get("es_steps", 4)),
+                            str(m.get("es_method", "heun")), int(m.get("es_blends", 128)),
+                            bool(m.get("es_add_noise", True)), float(m.get("es_max_masked", 0.5)),
+                            float(m.get("sigma_w", 6.0)), float(m.get("lambda_replay", 1.0)),
+                            0.0 if lam is None else float(lam), seed=seed, name="run_bes")
+        frozen, subs = dict(k1_encoder=enc, dec_e=dec_e), dict(student=student)
         s["latent_stats"] = stats_b
         s["init_from_run"] = str(deps["B"])
     elif stage == "b3":
@@ -1046,9 +1068,17 @@ def build(cfg, stage, s, seed, deps):
         raise ValueError(f"unknown deblend stage {stage!r}; known: {STAGES}")
     x0, _ = loaders[1][0]
     model({k: v[:2] for k, v in x0.items()})
-    if stage in ("b2", "b3", "a2") or (stage == "bclip" and m.get("lambda_clip") is None) or             (stage in ("bjac", "bherm") and m.get("lambda_shape") is None):
+    if stage == "bes" and s.get("_run_dir") and not (Path(s["_run_dir"]) / "es_check.json").exists():
+        # the B-ES start checks before the loss weight and the training (they stop the job when they fail, unless
+        # deblend.bes.es_check_strict is false: the toy tests' untrained networks)
+        write_json(Path(s["_run_dir"]) / "es_check.json",
+                   bes_start_check(model, loaders[1], m, strict=bool(m.get("es_check_strict", True))))
+    aux_auto = stage in ("b2", "b3", "a2") or (stage == "bclip" and m.get("lambda_clip") is None) or \
+        (stage in ("bjac", "bherm") and m.get("lambda_shape") is None) or \
+        (stage == "bes" and m.get("lambda_es") is None)
+    if aux_auto:
         s["aux_init"] = aux_init(model, loaders[0], m, s.get("_run_dir"),
-                                 ridge=stage not in ("a2", "bclip", "bjac", "bherm"))
+                                 ridge=stage not in ("a2", "bclip", "bjac", "bherm", "bes"))
     src = init_dir(cfg, stage, s) if stage in ("rubin_vae", "k1", "c1") else None
     if src is not None:
         s["warm_start_check"] = {}
@@ -1476,6 +1506,104 @@ class TimeBudget(keras.callbacks.Callback):
             self.backup._save_model()
 
 
+def bes_start_check(model, va, m, n_check=32, n_batches_ref=8, strict=True):
+    # B-ES start checks (2026-12-03, Anna), on validation batches, before the loss weight and the training:
+    #   moments    the raw masked weighted moments of a Gaussian (exact: weighted covariance (C^-1 + W^-1)^-1), and the
+    #              jvp of e(K1 decoding) along random latent directions against central finite differences;
+    #   solver     the short differentiable solver (es_steps, es_method) against the evaluation one (Heun, NFE 40) on
+    #              the same noise: latent rms difference / rms, and |delta e| of the noiseless decodings;
+    #   gradients  d ES / d draws per blend: finite, p99 / median of the norms;
+    #   references the observed VIS targets of n_batches_ref batches: finite moments, masked Gaussian-weight fraction,
+    #              share above es_max_masked, share of poorly resolved centrals (trace < 2 x the VIS PSF's).
+    # Raises (the job stops before training) when a check fails.
+    import jax
+    import jax.numpy as jnp
+
+    from . import shape_proxy as sp
+    sw = float(model.sigma_w)
+    res, ok = {}, {}
+    n = 119
+    yy, xx = np.mgrid[:n, :n] - (n - 1) / 2.0
+    C = np.array([[9.0, 2.0], [2.0, 5.0]])
+    r_ = np.stack([xx, yy], -1)
+    g = np.exp(-0.5 * np.einsum("...i,ij,...j->...", r_, np.linalg.inv(C), r_)).astype(np.float32)
+    Cw = np.linalg.inv(np.linalg.inv(C) + np.eye(2) / sw ** 2)
+    e_true = np.array([(Cw[0, 0] - Cw[1, 1]) / np.trace(Cw), 2 * Cw[0, 1] / np.trace(Cw)])
+    e_g, _ = sp.raw_ellipticity(jnp.asarray(g[None]), jnp.ones((1, n, n)), sw)
+    res["gaussian_abs_err"] = float(np.max(np.abs(np.asarray(e_g)[0] - e_true)))
+    ok["gaussian"] = res["gaussian_abs_err"] < 2e-3
+    x, _ = va[0]
+    p = "d2_" if "d2_x_in" in x else ""
+    K = min(int(n_check), int(model.es_blends), int(np.asarray(x[p + "x_in"]).shape[0]))
+    h = model.student(np.asarray(x[p + "x_in"])[:K], cond=None if x.get(p + "x_psf") is None
+                      else np.asarray(x[p + "x_psf"])[:K])
+    flux, w = np.asarray(x[p + "e_flux"])[:K, ..., 0], np.asarray(x[p + "e_w"])[:K, ..., 0]
+    mask = (w > 0).astype(np.float32)
+    nd, d = model.n_draws, model.student.field.d
+    z0 = jnp.asarray(np.random.default_rng(0).normal(size=(K * nd, d)).astype(np.float32))
+    zs = model.flow_draws(h, nd, model.es_steps, model.es_method, z0)
+    zr = model.flow_draws(h, nd, 20, "heun", z0)
+    zs, zr = np.asarray(zs).reshape(K * nd, d), np.asarray(zr).reshape(K * nd, d)
+    res["solver_latent_rel_rms"] = float(np.sqrt(np.mean((zs - zr) ** 2)) / np.sqrt(np.mean(zr ** 2)))
+    mrep = jnp.asarray(np.repeat(mask, nd, 0))
+    e_s = np.asarray(sp.raw_ellipticity(model.vis_images(jnp.asarray(zs)), mrep, sw)[0])
+    e_r = np.asarray(sp.raw_ellipticity(model.vis_images(jnp.asarray(zr)), mrep, sw)[0])
+    de = np.linalg.norm(e_s - e_r, axis=-1)
+    res["solver_delta_e_median"], res["solver_delta_e_p90"] = float(np.median(de)), float(np.percentile(de, 90))
+    ok["solver"] = res["solver_latent_rel_rms"] < 0.15 and res["solver_delta_e_median"] < 0.02
+    # jvp of the raw VIS ellipticity against finite differences
+    v = jnp.asarray(np.random.default_rng(1).normal(size=(K * nd, d)).astype(np.float32))
+
+    def fe(z):
+        return sp.raw_ellipticity(model.vis_images(z), mrep, sw)[0]
+    _, tj = jax.jvp(fe, (jnp.asarray(zr),), (v,))
+    hh = 0.05
+    fd = (np.asarray(fe(jnp.asarray(zr) + hh * v)) - np.asarray(fe(jnp.asarray(zr) - hh * v))) / (2 * hh)
+    tj = np.asarray(tj)
+    nz = np.linalg.norm(tj, axis=-1) > 1e-6
+    rel = np.linalg.norm(tj - fd, axis=-1)[nz] / np.linalg.norm(tj, axis=-1)[nz]
+    res["jvp_vs_fd_median"] = float(np.median(rel)) if nz.any() else None
+    ok["moments_jvp"] = res["jvp_vs_fd_median"] is not None and res["jvp_vs_fd_median"] < 0.1
+    # gradients of the energy score with respect to the draws (noise off: deterministic)
+    e_obs, tr_obs = sp.raw_ellipticity(jnp.asarray(flux), jnp.asarray(mask), sw)
+
+    def es_of(z):
+        e = sp.raw_ellipticity(model.vis_images(z), mrep, sw)[0].reshape(K, nd, 2)
+        return jnp.sum(sp.energy_score(e, jnp.where(jnp.isfinite(e_obs), e_obs, 0.0)))
+    gz = np.asarray(jax.grad(es_of)(jnp.asarray(zr))).reshape(K, nd * d)
+    gn = np.linalg.norm(gz, axis=-1)
+    res["grad_finite"] = bool(np.isfinite(gz).all())
+    res["grad_norm_median"], res["grad_norm_p99"] = float(np.median(gn)), float(np.percentile(gn, 99))
+    ok["gradients"] = res["grad_finite"] and res["grad_norm_p99"] <= 50.0 * max(res["grad_norm_median"], 1e-12)
+    # the VIS references
+    fr, fin, poor, n_ = [], [], [], 0
+    t_psf = 2.0 * ((0.17 / 2.3548 / 0.1) ** 2 * sw ** 2 / ((0.17 / 2.3548 / 0.1) ** 2 + sw ** 2))
+    for i in range(min(int(n_batches_ref), len(va))):
+        xb, _ = va[i]
+        fb, wb = np.asarray(xb[p + "e_flux"])[..., 0], np.asarray(xb[p + "e_w"])[..., 0]
+        mb = (wb > 0).astype(np.float32)
+        eb, tb = sp.raw_ellipticity(jnp.asarray(fb), jnp.asarray(mb), sw)
+        eb, tb = np.asarray(eb), np.asarray(tb)
+        fr.append(np.asarray(sp.masked_weight_fraction(jnp.asarray(mb), sw)))
+        fin.append(np.isfinite(eb).all(-1) & (tb > 0))
+        poor.append(tb < 2.0 * t_psf)
+        n_ += len(fb)
+    fr, fin, poor = np.concatenate(fr), np.concatenate(fin), np.concatenate(poor)
+    mx = float(model.es_max_masked)
+    res["references"] = dict(n=int(n_), finite_share=float(fin.mean()), masked_frac_median=float(np.median(fr)),
+                             masked_frac_p90=float(np.percentile(fr, 90)), share_above_max_masked=float((fr > mx).mean()),
+                             share_poorly_resolved=float(poor.mean()),
+                             share_kept=float((fin & (fr <= mx)).mean()))
+    ok["references"] = res["references"]["share_kept"] >= 0.8
+    res["checks"] = ok
+    res["passed"] = bool(all(ok.values()))
+    print("B-ES start checks: " + json.dumps({k: v for k, v in res.items() if k != "references"})
+          + " | references " + json.dumps(res["references"]), flush=True)
+    if not res["passed"] and strict:
+        raise RuntimeError(f"B-ES start checks failed: {ok}")
+    return res
+
+
 class _FirstBatches(keras.utils.PyDataset):
     # the first n batches of a validation dataset (the same rows and fixed draws as the full validation)
     def __init__(self, ds, n):
@@ -1636,7 +1764,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         # Best checkpoint and early stopping count only once lambda_D1 is fixed.
         start_epoch = min(int(np.ceil((p["warm"] + p["measure"] + p["ramp"]) / spe)), max(epochs - 1, 0))
         extra.append(LambdaD1Protocol(tr, rd, p))
-    if stage in ("b2", "b3", "a2", "bclip", "bjac", "bherm"):
+    if stage in ("b2", "b3", "a2", "bclip", "bjac", "bherm", "bes"):
         extra.append(AuxGradMonitor(tr, rd, int(m.get("grad_monitor_every", 200)),
                                    int(m.get("grad_monitor_batches", 1))))
     ema = float(m["ema"]) if m.get("ema") else None
@@ -1727,6 +1855,16 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
               verbose=2)
     if stage == "k1d" and not (budget is not None and budget.hit):
         _k1d_grad_split(model, tr, rd, "end")
+    try:
+        import jax
+        ms = jax.devices()[0].memory_stats() or {}
+        if ms.get("peak_bytes_in_use"):
+            write_json(rd / "gpu_memory.json", dict(peak_bytes_in_use=int(ms["peak_bytes_in_use"]),
+                                                    bytes_limit=int(ms.get("bytes_limit", 0))))
+            print(f"GPU memory: peak {ms['peak_bytes_in_use'] / 1e9:.2f} GB of {ms.get('bytes_limit', 0) / 1e9:.1f} GB",
+                  flush=True)
+    except Exception:  # noqa: BLE001 - CPU backends have no memory stats
+        pass
     if budget is not None and budget.hit:
         print(f"deblend {stage}: stopped on the time budget, not finished (no DONE); the same command resumes")
         return rd

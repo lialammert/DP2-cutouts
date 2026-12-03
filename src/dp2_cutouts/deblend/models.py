@@ -945,6 +945,126 @@ class RunBShapeModel(Tracked):
         return t
 
 
+class RunBESModel(Tracked):
+    # B-ES (2026-12-03, Anna): Run B fine-tuned from its best checkpoint with B's CFM loss, targets and D1 replay
+    # unchanged, plus a morphological energy score of real flow samples against the observed VIS shape:
+    #   for the first es_blends D2 blends of the batch, n_draws samples z ~ the CFM flow from noise (cfm.integrate,
+    #   es_steps fixed steps of es_method, differentiable: the gradient goes through the solver into the field and the
+    #   Rubin backbone, h computed once per blend), de-standardised, decoded by the frozen K1 VIS decoder; when
+    #   es_add_noise, the VIS noise of the observed target (1 / sqrt(its ivar), reparameterised) is added, so that
+    #   the draws and the observation are the same kind of measurement (the ES does not then ask the draws to spread
+    #   to cover the VIS measurement noise); raw (no PSF correction) masked weighted moments of both
+    #   (shape_proxy.raw_ellipticity, the observed target's validity mask for both, the neighbours out);
+    #   ES = unbiased multivariate energy score of the (e1, e2) draws for the observed (e1, e2).
+    # Blends whose central is mostly masked (masked Gaussian-weight fraction > es_max_masked) or whose observed
+    # moments are not finite / not positive are left out of the ES.
+    # L = CFM_D2 + lambda_replay CFM_D1 + lambda_es ES_D2. K1 / K2 frozen.
+    main_term = "cfm"
+    aux_terms = ("es",)
+
+    def __init__(self, k1_encoder, student, dec_e, scale_e, stats, n_draws=4, es_steps=4, es_method="heun",
+                 es_blends=128, es_add_noise=True, es_max_masked=0.5, sigma_w=6.0, lambda_replay=1.0, lambda_es=0.0,
+                 seed=0, **kw):
+        super().__init__(**kw)
+        self.teacher = k1_encoder
+        self.teacher.trainable = False
+        self.student = student
+        self.dec_e = dec_e
+        self.dec_e.trainable = False
+        self.scale_e = _t(scale_e)
+        self.stats = stats
+        self.z_mean, self.z_std = _t(stats["mean"]), _t(stats["std"])
+        self.n_draws, self.es_steps, self.es_method = int(n_draws), int(es_steps), str(es_method)
+        self.es_blends, self.es_add_noise = int(es_blends), bool(es_add_noise)
+        self.es_max_masked, self.sigma_w = float(es_max_masked), float(sigma_w)
+        self.lambda_replay, self.lambda_es = float(lambda_replay), float(lambda_es)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "es", "es_kept", "es_spread", "es_dist_obs"])
+
+    @property
+    def lambdas(self):
+        return dict(es=self.lambda_es)
+
+    def set_lambdas(self, lam):
+        self.lambda_es = float(lam["es"])
+
+    def grad_groups(self):
+        return dict(backbone=self.student.context.trainable_variables,
+                    field=self.student.field.trainable_variables)
+
+    def flow_draws(self, h, n_draws, n_steps, method, z0=None):
+        # (B, c) -> standardised samples (B, n, d) of the flow from noise, differentiable
+        B = ops.shape(h)[0]
+        d = self.student.field.d
+        if z0 is None:
+            z0 = keras.random.normal((B * n_draws, d), seed=self.seed_gen)
+        hh = ops.reshape(ops.repeat(h[:, None, :], n_draws, axis=1), (B * n_draws, ops.shape(h)[-1]))
+        z = cfm.integrate(self.student.field, z0, hh, n_steps, method)
+        return ops.reshape(z, (B, n_draws, d))
+
+    def vis_images(self, z_std):
+        # standardised latents (N, d) -> K1 VIS decodings (N, n, n), physical units
+        return (self.dec_e(z_std * self.z_std + self.z_mean) * self.scale_e)[..., 0]
+
+    def es_inputs(self, x, p):
+        # observed target, its weights and the mask of the first es_blends D2 examples
+        k = self.es_blends
+        flux, w = x[p + "e_flux"][:k, ..., 0], x[p + "e_w"][:k, ..., 0]
+        return flux, w, ops.cast(w > 0, "float32")
+
+    def es_term(self, h, flux, w, mask):
+        from . import shape_proxy as sp
+        B, m = ops.shape(h)[0], self.n_draws
+        z = self.flow_draws(h, m, self.es_steps, self.es_method)                     # (B, m, d)
+        img = self.vis_images(ops.reshape(z, (B * m, -1)))
+        n = img.shape[-1]
+        img = ops.reshape(img, (B, m, n, n))
+        if self.es_add_noise:
+            sig = ops.where(w > 0, 1.0 / ops.sqrt(ops.maximum(w, 1e-30)), 0.0)
+            img = img + keras.random.normal(ops.shape(img), seed=self.seed_gen) * sig[:, None]
+        mrep = ops.reshape(ops.repeat(mask[:, None], m, axis=1), (B * m, n, n))
+        e_pred, _ = sp.raw_ellipticity(ops.reshape(img, (B * m, n, n)), mrep, self.sigma_w)
+        e_pred = ops.reshape(e_pred, (B, m, 2))
+        e_obs, tr_obs = sp.raw_ellipticity(flux, mask, self.sigma_w)
+        e_obs = ops.stop_gradient(e_obs)
+        frac = sp.masked_weight_fraction(mask, self.sigma_w)
+        keep = ops.stop_gradient(ops.cast((frac <= self.es_max_masked) & (tr_obs > 0)
+                                          & ops.all(ops.isfinite(e_obs), axis=-1), "float32"))
+        e_obs = ops.where(ops.isfinite(e_obs), e_obs, 0.0)
+        es = sp.energy_score(e_pred, e_obs)
+        dist = ops.mean(ops.sqrt(ops.sum((e_pred - e_obs[:, None]) ** 2, -1) + 1e-12), 1)
+        nk = ops.maximum(ops.sum(keep), 1.0)
+        return dict(es=ops.sum(keep * es) / nk, es_kept=ops.mean(keep), es_dist_obs=ops.sum(keep * dist) / nk,
+                    es_spread=ops.sum(keep * (dist - es)) / nk)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            mu, lv = self.teacher(x[p + "e_in"], training=False)
+            mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+            h = self.student(x[p + side + "_in"], cond=x.get(p + side + "_psf"), training=training)
+            out[f"h_{name}"] = h
+            _cfm_targets(out, name, x, p, training, self.student.stats, self.seed_gen, mu, lv)
+            if name == "d2":
+                flux, w, mask = self.es_inputs(x, p)
+                out.update(self.es_term(h[:self.es_blends], flux, w, mask))
+        return out
+
+    def terms(self, x, out):
+        t = {}
+        for name, p, side in halves(x):
+            t[f"cfm_{name}"] = _cfm_loss(self.student.field, out, name, self.seed_gen)
+        for k in ("es", "es_kept", "es_spread", "es_dist_obs"):
+            t[k] = out[k]
+        g = dict(cfm=t["cfm_d2"] + self.lambda_replay * t.get("cfm_d1", 0.0), es=t["es"])
+        return t, g
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out)
+        t["total_loss"] = g["cfm"] + self.lambda_es * g["es"]
+        return t
+
+
 class ShapeHead(keras.Model):
     # B3's frozen parameter decoder MLP1: K1 latent (raw units) + PSF features -> (e1, e2); MLP 256 -> 128 -> 2 (SiLU)
     # on inputs standardised with its own training statistics (xm, xs), outputs in units of (ym, ys): the statistics

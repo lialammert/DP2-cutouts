@@ -102,3 +102,59 @@ def floored(img, psf_cov, sigma_w=SIGMA_W):
     # True where the PSF-corrected trace hits MIN_TRACE (the ellipticity is then a ratio over the floor)
     g = unweight(weighted_moments(img, sigma_w)[1], sigma_w) - psf_cov
     return (g[..., 0, 0] + g[..., 1, 1]) < MIN_TRACE
+
+
+# ----------------------------------------------------------------------------- raw VIS moments (B-ES, 2026-12-03)
+# Raw (no PSF correction) Gaussian-weighted second moments of VIS images with the neighbours' pixels excluded: the
+# weight is the Gaussian times the validity mask of the observed target (its likelihood weights > 0), the SAME mask for
+# the observed central and for the decoded draws, centred on the weighted centroid (iterations from the stamp centre).
+SIGMA_W_VIS = 6.0      # VIS px (0.6")
+
+
+def masked_moments(img, mask, sigma_w=SIGMA_W_VIS, iters=2):
+    # img, mask (B, n, n) -> centroid (B, 2), weighted covariance (B, 2, 2), weighted flux (B,)
+    n = img.shape[-1]
+    yy, xx = jnp.mgrid[:n, :n].astype(jnp.float32)
+    m = mask.astype(jnp.float32)
+    c = jnp.full(img.shape[:-2] + (2,), (n - 1) / 2.0, jnp.float32)
+    for _ in range(iters):
+        dx, dy = xx - c[..., 0, None, None], yy - c[..., 1, None, None]
+        w = jnp.exp(-0.5 * (dx * dx + dy * dy) / sigma_w ** 2) * m * img
+        f = jnp.sum(w, axis=(-2, -1))
+        f = jnp.where(jnp.abs(f) > 1e-30, f, 1e-30)
+        step = jnp.stack([jnp.sum(w * dx, (-2, -1)), jnp.sum(w * dy, (-2, -1))], -1) / f[..., None]
+        c = c + jnp.clip(step, -3.0, 3.0)            # no runaway centroid on a noisy or empty image
+    dx, dy = xx - c[..., 0, None, None], yy - c[..., 1, None, None]
+    w = jnp.exp(-0.5 * (dx * dx + dy * dy) / sigma_w ** 2) * m * img
+    f = jnp.sum(w, axis=(-2, -1))
+    fs = jnp.where(jnp.abs(f) > 1e-30, f, 1e-30)
+    qxx = jnp.sum(w * dx * dx, (-2, -1)) / fs
+    qyy = jnp.sum(w * dy * dy, (-2, -1)) / fs
+    qxy = jnp.sum(w * dx * dy, (-2, -1)) / fs
+    return c, jnp.stack([jnp.stack([qxx, qxy], -1), jnp.stack([qxy, qyy], -1)], -2), f
+
+
+def raw_ellipticity(img, mask, sigma_w=SIGMA_W_VIS):
+    # raw distortions (B, 2) and trace (B,) of the masked weighted moments
+    _, q, _ = masked_moments(img, mask, sigma_w)
+    tr = q[..., 0, 0] + q[..., 1, 1]
+    trs = jnp.where(tr > 1e-6, tr, 1e-6)
+    return jnp.stack([(q[..., 0, 0] - q[..., 1, 1]) / trs, 2.0 * q[..., 0, 1] / trs], -1), tr
+
+
+def masked_weight_fraction(mask, sigma_w=SIGMA_W_VIS):
+    # fraction of the centred Gaussian weight that falls on excluded pixels (B,): 0 unmasked, 1 fully masked
+    n = mask.shape[-1]
+    yy, xx = jnp.mgrid[:n, :n].astype(jnp.float32)
+    g = jnp.exp(-0.5 * ((xx - (n - 1) / 2.0) ** 2 + (yy - (n - 1) / 2.0) ** 2) / sigma_w ** 2)
+    return 1.0 - jnp.sum(g * mask.astype(jnp.float32), (-2, -1)) / jnp.sum(g)
+
+
+def energy_score(x, y, eps=1e-12):
+    # multivariate energy score (beta = 1) of m draws x (B, m, k) for the observation y (B, k), unbiased form:
+    # ES = mean_i |x_i - y| - 1 / (2 m (m - 1)) sum_{i != j} |x_i - x_j|  -> (B,)
+    m = x.shape[1]
+    d_obs = jnp.sqrt(jnp.sum((x - y[:, None, :]) ** 2, -1) + eps)
+    dd = jnp.sqrt(jnp.sum((x[:, :, None, :] - x[:, None, :, :]) ** 2, -1) + eps)
+    off = (1.0 - jnp.eye(m))[None]
+    return jnp.mean(d_obs, 1) - jnp.sum(dd * off, (1, 2)) / (2.0 * m * (m - 1))
