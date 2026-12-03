@@ -140,7 +140,7 @@ def _pool_map(jobs, workers):
     return list(_POOL.map(measure, jobs, chunksize=16))
 
 
-def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=None, chunk=32):
+def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=None, chunk=32, redecode=False):
     # shapes of every image of one evaluation set -> dict of arrays (n, 2) / (n, K, 2) per image kind and estimator
     from dp2_cutouts.deblend import data
     from dp2_cutouts.deblend.evaluate import Campaign
@@ -193,6 +193,16 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
                 imr = ac.to_rc_frame(imr, c["meta_rc_offset_x_px"][gi], c["meta_rc_offset_y_px"][gi], axes=(-2, -1))
             imv = camp.decode(k1d, z.reshape(-1, z.shape[-1]), camp.se).reshape(len(br), K, n_e, n_e)
             dec[r] = (imr, imv)
+        # redecode (2026-12-03, K2'-Shape / -Moments): the teacher decoded again from the cached z_teacher_mu by the
+        # configured K2 / K1 decoders (deblend.runs.k2 / k1), not the images the cache stored
+        tdec = None
+        if redecode:
+            zt = c["z_teacher_mu"][gi].astype(np.float32)
+            tr_ = np.asarray(camp.decode(k2d, zt, camp.sr, cond))[..., ac.IB]
+            if dset == "d2" and "meta_rc_offset_x_px" in c:
+                tr_ = ac.to_rc_frame(tr_[:, None], c["meta_rc_offset_x_px"][gi], c["meta_rc_offset_y_px"][gi],
+                                     axes=(-2, -1))[:, 0]
+            tdec = (tr_, np.asarray(camp.decode(k1d, zt, camp.se))[..., 0])
         for j, g in enumerate(gi):
             kr, kv = psfs[(tag, int(rows[g]))]
             rw = c["rubin_w"][g][..., ac.IB].astype(np.float64)
@@ -203,8 +213,10 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
             nob = np.zeros_like(rbad)
             add("rubin_obs", j, None, np.nan_to_num(c["rubin_obs"][g][..., ac.IB]), rw, rbad, tr, kr, 1)
             add("vis_obs", j, None, np.nan_to_num(c["vis_raw"][g]), viv, vbad, te, kv, 2)
-            add("rubin_teacher", j, None, c["rubin_teacher"][g][..., ac.IB], rw, nob, tr, kr, 1)
-            add("vis_teacher", j, None, c["vis_teacher"][g], viv, np.zeros_like(vbad), te, kv, 2)
+            add("rubin_teacher", j, None, (tdec[0][j] if redecode else c["rubin_teacher"][g][..., ac.IB]), rw, nob, tr,
+                kr, 1)
+            add("vis_teacher", j, None, (tdec[1][j] if redecode else c["vis_teacher"][g]), viv, np.zeros_like(vbad),
+                te, kv, 2)
             for r in runs:
                 for kk in range(K):
                     add(f"rubin_{r}", j, kk, dec[r][0][j, kk], rw, nob, tr, kr, 1)
@@ -389,7 +401,7 @@ def print_res(res):
 
 
 def run(cfg, cache, k_draws=16, estimators=("ngmix", "REGAUSS"), workers=None, max_n=None, measure_only=False,
-        analyse_only=False, out=None, sets=SETS, tag=None):
+        analyse_only=False, out=None, sets=SETS, tag=None, redecode=False):
     d = pb.out_dir(cfg, out) / "eval"
     d.mkdir(parents=True, exist_ok=True)
     w = int(workers or os.environ.get("SLURM_CPUS_PER_TASK") or 4)
@@ -401,7 +413,8 @@ def run(cfg, cache, k_draws=16, estimators=("ngmix", "REGAUSS"), workers=None, m
         flat = {}
         for dset, sp in sets:
             if ac.cache_path(cache, dset, sp).exists():
-                for k, v in measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, w, max_n).items():
+                for k, v in measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, w, max_n,
+                                        redecode=redecode).items():
                     flat[f"{dset}_{sp}__{k}"] = v
         np.savez_compressed(fs, **flat, estimators=np.asarray(estimators))
         note(f"shapes -> {fs}")
@@ -435,9 +448,11 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--set", action="append", default=[], help="config override key=value")
     ap.add_argument("--tag", help="suffix of the output files (psf_eval_<tag>.json)")
+    ap.add_argument("--redecode-teacher", action="store_true",
+                    help="decode the teacher again from z_teacher_mu with deblend.runs.k2 / k1 (another decoder)")
     a = ap.parse_args()
     run(MLConfig.load(a.config, a.set), a.cache, a.k_draws, tuple(a.estimators), a.workers, a.max_n, a.measure_only,
-        a.analyse_only, a.out, tag=a.tag)
+        a.analyse_only, a.out, tag=a.tag, redecode=a.redecode_teacher)
 
 
 if __name__ == "__main__":

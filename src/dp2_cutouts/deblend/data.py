@@ -524,9 +524,12 @@ class D1Batches(Batches):
     # meta_columns: metadata columns to load (None: all), shared between the loaders of one process.
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("rubin", "euclid"),
                  mask_pool=None, mask_prob=0.0, meta_columns=None, val_noise=None, shape_targets=False,
-                 geometry=False, hr=False, **kw):
+                 geometry=False, hr=False, extra_meta=(), **kw):
         self.st = Store(cfg.dataset_dir("d1"), meta_columns, shared=True)
         self.hr = bool(hr)                    # HR-VAE Stage 1A (hrdata.d1_items)
+        # catalogue scalars given with every batch (K2'-Shape / -Moments, 2026-12-03: snr_i), NaN when absent
+        self.extra = {c: (self.st.meta[c].to_numpy(np.float32) if c in self.st.meta else
+                          np.full(len(self.st.meta), np.nan, np.float32)) for c in extra_meta}
         self.shapes = shape_targets_of(self.st.meta) if shape_targets else None
         self.keep, self.selection = d1_keep(cfg, self.st.meta)
         rows = np.flatnonzero((self.st.meta["split"] == split).to_numpy() & self.keep) if indices is None else indices
@@ -610,6 +613,8 @@ class D1Batches(Batches):
         if self.hr:
             from . import hrdata
             hrdata.d1_items(x)
+        for c, v in self.extra.items():
+            x[c] = v[rows]
         if not self.train and self.val_noise:
             x.update(fixed_draws(rows, self.val_noise, salt=1))
         return x, np.zeros((len(rows),), np.float32)

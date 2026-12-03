@@ -426,6 +426,95 @@ class K2Model(Tracked):
         return dict(total_loss=nll, nll=nll, chi2=ops.mean(chi2_per_pixel(x["r_flux"], out["mean"], x["r_w"])))
 
 
+class K2FTModel(Tracked):
+    # K2'-Shape / K2'-Moments (2026-12-03, Anna): the K2 Rubin decoder fine-tuned from its best checkpoint with its
+    # usual likelihood (NLL on the whole D1 batch, the frozen K1 posterior draw as input, Rubin PSF conditioning) plus
+    # a morphological term on the i band against the true isolated Rubin galaxy of D1, for the galaxies with catalogue
+    # S/N_i >= morph_min_snr only:
+    #   shape    MSE of the raw distortions (e1, e2);
+    #   moments  squared difference of the raw weighted quadrupole moments (Qxx, Qyy, Qxy), each divided by the
+    #            target's trace Qxx + Qyy (and the moments are flux-normalised): neither the larger nor the brighter
+    #            galaxies dominate, shape, orientation and size all enter.
+    # Raw moments (shape_proxy.masked_moments: Gaussian weight sigma_w Rubin px, centroid iterated, the target's valid
+    # pixels r_w > 0 for both the reconstruction and the observation, no PSF correction: the same convention on both).
+    # L = NLL + lambda_morph M. The K1 encoder (K1' here) is frozen.
+    main_term = "rec"
+    aux_terms = ("morph",)
+
+    def __init__(self, k1_encoder, decoder, scale_r, kind="shape", band_index=3, sigma_w=3.0, min_snr=50.0,
+                 lambda_morph=0.0, seed=0, **kw):
+        super().__init__(**kw)
+        if kind not in ("shape", "moments"):
+            raise ValueError(f"morphological term {kind!r}: shape or moments")
+        self.k1_encoder = k1_encoder
+        self.k1_encoder.trainable = False
+        self.decoder = decoder
+        self.scale = _t(scale_r)
+        self.kind, self.band, self.sigma_w, self.min_snr = kind, int(band_index), float(sigma_w), float(min_snr)
+        self.lambda_morph = float(lambda_morph)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "nll", "chi2", "morph", "morph_kept", "de_rms", "dlogsize_rms"])
+
+    @property
+    def lambdas(self):
+        return dict(morph=self.lambda_morph)
+
+    def set_lambdas(self, lam):
+        self.lambda_morph = float(lam["morph"])
+
+    def backbone(self):
+        return self.decoder
+
+    def grad_groups(self):
+        return dict(decoder=self.decoder.trainable_variables)
+
+    def call(self, x, training=False):
+        mu, lv = self.k1_encoder(x["e_in"], training=False)
+        mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+        eps = x.get("eps_z")
+        z = draw_diag(mu, lv, eps, self.seed_gen, training) if (training or eps is not None) else mu
+        return dict(mean=self.decoder(z, cond=x.get("r_psf")) * self.scale)
+
+    def morph_terms(self, x, out):
+        from . import shape_proxy as sp
+        pred = out["mean"][..., self.band]
+        obs = x["r_flux"][..., self.band]
+        mask = ops.cast(x["r_w"][..., self.band] > 0, "float32")
+        _, qp, _ = sp.masked_moments(pred, mask, self.sigma_w)
+        _, qo, fo = sp.masked_moments(obs, mask, self.sigma_w)
+        qo = ops.stop_gradient(qo)
+        tp = qp[..., 0, 0] + qp[..., 1, 1]
+        to = qo[..., 0, 0] + qo[..., 1, 1]
+        to_s = ops.where(to > 1e-3, to, 1e-3)
+        tp_s = ops.where(tp > 1e-3, tp, 1e-3)
+        ep = ops.stack([(qp[..., 0, 0] - qp[..., 1, 1]) / tp_s, 2.0 * qp[..., 0, 1] / tp_s], -1)
+        eo = ops.stack([(qo[..., 0, 0] - qo[..., 1, 1]) / to_s, 2.0 * qo[..., 0, 1] / to_s], -1)
+        snr = x.get("snr_i")
+        keep = ops.ones_like(to) if snr is None else ops.cast(ops.nan_to_num(snr, nan=-1.0) >= self.min_snr, "float32")
+        keep = ops.stop_gradient(keep * ops.cast((to > 1e-3) & (fo > 0), "float32"))
+        if self.kind == "shape":
+            per = ops.sum((ep - eo) ** 2, -1)
+        else:
+            d = ops.stack([qp[..., 0, 0] - qo[..., 0, 0], qp[..., 1, 1] - qo[..., 1, 1], qp[..., 0, 1] - qo[..., 0, 1]],
+                          -1) / to_s[:, None]
+            per = ops.sum(d ** 2, -1)
+        nk = ops.maximum(ops.sum(keep), 1.0)
+        return dict(morph=ops.sum(keep * per) / nk, morph_kept=ops.mean(keep),
+                    de_rms=ops.sqrt(ops.sum(keep * ops.sum((ep - eo) ** 2, -1)) / nk),
+                    dlogsize_rms=ops.sqrt(ops.sum(keep * (ops.log(tp_s) - ops.log(to_s)) ** 2) / nk))
+
+    def terms(self, x, out):
+        nll = ops.mean(gaussian_nll(x["r_flux"], out["mean"], x["r_w"]))
+        t = dict(nll=nll, chi2=ops.mean(chi2_per_pixel(x["r_flux"], out["mean"], x["r_w"])))
+        t.update(self.morph_terms(x, out))
+        return t, dict(rec=nll, morph=t["morph"])
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out)
+        t["total_loss"] = g["rec"] + self.lambda_morph * g["morph"]
+        return t
+
+
 class RubinBlendRegressor(keras.Model):
     # Run A student: CNN embedding h(X) computed once per blend; each draw applies its own dropout mask to it (rate
     # `dropout`, inverted scaling), appends the PSF and maps linearly to the (standardised K1) latent. The masks come

@@ -2929,6 +2929,18 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         zv = np.load(fv)
         assert zv["d2_val__e_draws"].shape[1:] == (2, 2) and zv["d2_val__e_obs"].shape[1:] == (2,)
         assert zv["d1_val__e_draws_noisy"].shape == zv["d1_val__e_draws"].shape
+        # psf_eval --redecode-teacher and k2_recon_eval (2026-12-03, K2'-Shape / -Moments): the teacher decoded again
+        res_r = mods["psf_eval"].run(c2, tmp_path / "b", k_draws=2, estimators=("ngmix",), workers=1,
+                                     out=tmp_path / "psf_bench", sets=(("d2", "val"), ("d1", "val")), tag="R",
+                                     redecode=True)
+        assert "D1 teacher Rubin vs Rubin obs" in res_r["ngmix"] and (ev / "psf_eval_R.json").exists()
+        spec = importlib.util.spec_from_file_location("k2_recon_eval", d_ / "k2_recon_eval.py")
+        mods["k2_recon_eval"] = importlib.util.module_from_spec(spec)
+        sys.modules["k2_recon_eval"] = mods["k2_recon_eval"]
+        spec.loader.exec_module(mods["k2_recon_eval"])
+        rr = mods["k2_recon_eval"].run(c2, tmp_path / "b", "R", k=2, out=tmp_path / "rec",
+                                       sets=(("d1", "val"), ("d2", "val")))
+        assert {"chi2_all", "flux_ratio", "size_ratio"} <= set(rr["d1_val"]) and "b_flux_ratio" in rr["d2_val"]
         # shape_thresholds (2026-12-02): cumulative S/N_i cuts on the same caches; at threshold 0 it is shape_compare
         spec = importlib.util.spec_from_file_location("shape_thresholds", d_ / "shape_thresholds.py")
         mods["shape_thresholds"] = importlib.util.module_from_spec(spec)
@@ -3710,3 +3722,32 @@ def test_bes_pilot(cfg, tmp_path):
     assert cal["lambdas"]["es"] > 0
     hist = (rd / "history.csv").read_text().splitlines()[0].split(",")
     assert {"cfm_d2", "es", "es_kept", "val_es", "val_cfm_d2"} <= set(hist)
+
+
+
+def test_k2f_pilots(cfg, tmp_path):
+    # K2'-Shape / K2'-Moments (2026-12-03): the K2 decoder fine-tuned with the raw i-band morphological term, start
+    # checks recorded, lambda calibrated, a validation every 2 updates (updates_per_epoch)
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    for kind in ("shape", "moments"):
+        raw["deblend"]["runs"]["k2f"] = f"t_k2{kind}"
+        raw["deblend"]["k2f"] = dict(kind=kind, lambda_morph=None, lambda_target_ratio=0.5, calib_batches=2,
+                                     grad_monitor_every=1, grad_monitor_batches=1, ema=None, morph_min_snr=-10.0,
+                                     sigma_w=3.0, morph_check_strict=False,
+                                     train=dict(batch_size=4, learning_rate=3e-5, warmup_frac=0.0, train_steps=4,
+                                                updates_per_epoch=2))
+        c = MLConfig(raw=raw, path=cfg.path)
+        for dep in ("k1", "k2"):
+            if not (train.run_dir(c, dep) / "DONE").exists():
+                train.train(c, dep, max_steps=2)
+        rd = train.train(c, "k2f")
+        assert (rd / "DONE").exists() and (rd / "decoder_best.weights.h5").exists()
+        chk = json.loads((rd / "morph_check.json").read_text())
+        assert {"gaussian_abs_err", "jvp_vs_fd_median", "grad_norm_p99", "share_supervised"} <= set(chk)
+        assert chk["checks"]["gaussian"]
+        cal = json.loads((rd / "aux_calibration.json").read_text())
+        assert cal["lambdas"]["morph"] > 0
+        lines = (rd / "history.csv").read_text().splitlines()
+        assert len(lines) == 3 and {"nll", "morph", "val_morph", "val_nll", "val_de_rms"} <= set(lines[0].split(","))

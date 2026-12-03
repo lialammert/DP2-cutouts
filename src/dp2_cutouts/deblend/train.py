@@ -58,7 +58,7 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
                      RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel,
-                     k1d_grad_split, ClipHeads, RunBClipModel, RunBShapeModel, RunBESModel)
+                     k1d_grad_split, ClipHeads, RunBClipModel, RunBShapeModel, RunBESModel, K2FTModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
@@ -66,7 +66,8 @@ from .tracking import WandbLogger, images_enabled
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
                boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss",
-               k1d="val_total_loss", bclip="val_cfm_d2", bjac="val_cfm_d2", bherm="val_cfm_d2", bes="val_cfm_d2")
+               k1d="val_total_loss", bclip="val_cfm_d2", bjac="val_cfm_d2", bherm="val_cfm_d2", bes="val_cfm_d2",
+               k2f="val_nll")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -516,7 +517,7 @@ def val_noise(stage, s):
     d, m = s["d"], s["model"]
     if stage == "rubin_vae" and m.get("factorized"):
         return dict(d1=dict(eps_z=("normal", (d,)), eps_a=("normal", (int(m.get("amp_bands", 6)),))))
-    if stage in ("rubin_vae", "k1", "k2", "c1", "k12"):
+    if stage in ("rubin_vae", "k1", "k2", "c1", "k12", "k2f"):
         return dict(d1=dict(eps_z=("normal", (d,))))
     if stage == "k1d":
         return dict(d2=dict(eps_z=("normal", (d,))), d1=dict(eps_z=("normal", (d,))))
@@ -563,11 +564,13 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     # validation views; the VIS scene with or without the foreign sources (deblend.bclip.mask_foreign, default false:
     # the whole scene, as the Rubin blend sees it)
     clip = s["stage"] == "bclip"
+    # K2'-Shape / -Moments (2026-12-03): the catalogue S/N_i of every D1 example (the morphological term's selection)
+    d1kw = dict(extra_meta=("snr_i",)) if s["stage"] == "k2f" else {}
     ckw = dict(clip=True, mask_foreign=bool(s["model"].get("mask_foreign", False))) if clip else {}
     from . import geometry as geo_
     if which == "d1":
         cols = tuple(data.train_columns(cfg, "d1")) + (data.SHAPE_COLUMNS if shp else ()) + \
-            (geo_.D1_COLUMNS if geo else ())
+            (geo_.D1_COLUMNS if geo else ()) + (("snr_i",) if d1kw else ())
         vmin = tr.get("val_min_snr")
         if vmin is not None:
             cols = tuple(cols) + ("snr_i",)
@@ -594,9 +597,9 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         pool = s.get("mask_pool")
         prob = float(s["model"].get("mask_augment_prob", 0.0))
         return (data.D1Batches(cfg, "train", bs, True, seed, fields=fields, mask_pool=pool, mask_prob=prob,
-                               meta_columns=cols, shape_targets=shp, geometry=geo, hr=hr, **kw),
+                               meta_columns=cols, shape_targets=shp, geometry=geo, hr=hr, **d1kw, **kw),
                 data.D1Batches(cfg, "val", bs, False, seed, indices=vidx, fields=fields, meta_columns=cols,
-                               val_noise=noise.get("d1"), shape_targets=shp, geometry=geo, hr=hr, **vkw))
+                               val_noise=noise.get("d1"), shape_targets=shp, geometry=geo, hr=hr, **d1kw, **vkw))
     if which == "d2":
         cols = tuple(data.train_columns(cfg, "d2")) + (data.SHAPE_COLUMNS if shp else ()) + \
             (geo_.D2_COLUMNS if geo or hr else ()) + (("euclid_subpixel_dx", "euclid_subpixel_dy") if hr else ()) +             (("tract", "patch", "x_tract", "y_tract") if clip else ())
@@ -731,6 +734,21 @@ def build(cfg, stage, s, seed, deps):
         model = K2Model(enc, n_r, b_r, sr, seed, name="k2")
         frozen, subs = dict(k1_encoder=enc), dict(decoder=model.decoder)
         loaders = _loaders(cfg, s, "d1", seed, noise=noise)
+    elif stage == "k2f":
+        # K2'-Shape / K2'-Moments (2026-12-03, Anna): the K2 decoder (deblend.runs.k2, K2' here) from its best
+        # checkpoint, trained, its NLL on D1 as K2 plus the morphological term (models.K2FTModel); the K1 encoder
+        # (deblend.runs.k1, K1' here) frozen. lambda_morph: a number fixes it, null calibrates it once
+        # (lambda_target_ratio x |g_rec| / |g_morph| on the decoder, aux_init).
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        dec = load_decoder(deps["k2"] / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+        dec.trainable = True
+        lam = m.get("lambda_morph")
+        model = K2FTModel(enc, dec, sr, str(m.get("kind", "shape")), list(cfg["rubin"]["bands"]).index("i"),
+                          float(m.get("sigma_w", 3.0)), float(m.get("morph_min_snr", 50.0)),
+                          0.0 if lam is None else float(lam), seed, name="k2f")
+        frozen, subs = dict(k1_encoder=enc), dict(decoder=dec)
+        loaders = _loaders(cfg, s, "d1", seed, noise=noise)
+        s["init_from_run"] = str(deps["k2"])
     elif stage in ("A", "B"):
         enc = load_k1_encoder(cfg, deps["k1"], d)
         if str(m.get("teacher_input", "central")) not in ("central", "scene"):
@@ -1073,12 +1091,16 @@ def build(cfg, stage, s, seed, deps):
         # deblend.bes.es_check_strict is false: the toy tests' untrained networks)
         write_json(Path(s["_run_dir"]) / "es_check.json",
                    bes_start_check(model, loaders[1], m, strict=bool(m.get("es_check_strict", True))))
+    if stage == "k2f" and s.get("_run_dir") and not (Path(s["_run_dir"]) / "morph_check.json").exists():
+        # the K2'-Shape / -Moments start checks before the loss weight and the training (stop the job on failure)
+        write_json(Path(s["_run_dir"]) / "morph_check.json",
+                   k2f_start_check(model, loaders[1], strict=bool(m.get("morph_check_strict", True))))
     aux_auto = stage in ("b2", "b3", "a2") or (stage == "bclip" and m.get("lambda_clip") is None) or \
         (stage in ("bjac", "bherm") and m.get("lambda_shape") is None) or \
-        (stage == "bes" and m.get("lambda_es") is None)
+        (stage == "bes" and m.get("lambda_es") is None) or (stage == "k2f" and m.get("lambda_morph") is None)
     if aux_auto:
         s["aux_init"] = aux_init(model, loaders[0], m, s.get("_run_dir"),
-                                 ridge=stage not in ("a2", "bclip", "bjac", "bherm", "bes"))
+                                 ridge=stage not in ("a2", "bclip", "bjac", "bherm", "bes", "k2f"))
     src = init_dir(cfg, stage, s) if stage in ("rubin_vae", "k1", "c1") else None
     if src is not None:
         s["warm_start_check"] = {}
@@ -1604,6 +1626,77 @@ def bes_start_check(model, va, m, n_check=32, n_batches_ref=8, strict=True):
     return res
 
 
+def k2f_start_check(model, va, n_batches=4, strict=True):
+    # K2'-Shape / -Moments start checks (2026-12-03, Anna), on validation batches:
+    #   moments    raw masked weighted moments of a Gaussian (exact: (C^-1 + W^-1)^-1), and the jvp of the
+    #              reconstruction's (e1, e2, log trace) along random latent directions against central differences;
+    #   gradients  d morph / d decoder weights on a batch: finite; per-example d morph / d image norms: p99 / median;
+    #   references the share of D1 examples with S/N_i >= morph_min_snr and finite, positive target moments.
+    import jax
+    import jax.numpy as jnp
+
+    from . import shape_proxy as sp
+    sw, res, ok = float(model.sigma_w), {}, {}
+    n = 59
+    yy, xx = np.mgrid[:n, :n] - (n - 1) / 2.0
+    C = np.array([[5.0, 1.2], [1.2, 3.0]])
+    r_ = np.stack([xx, yy], -1)
+    g = np.exp(-0.5 * np.einsum("...i,ij,...j->...", r_, np.linalg.inv(C), r_)).astype(np.float32)
+    Cw = np.linalg.inv(np.linalg.inv(C) + np.eye(2) / sw ** 2)
+    _, q, _ = sp.masked_moments(jnp.asarray(g[None]), jnp.ones((1, n, n)), sw)
+    res["gaussian_abs_err"] = float(np.max(np.abs(np.asarray(q)[0] - Cw)))
+    ok["gaussian"] = res["gaussian_abs_err"] < 2e-3 * float(np.trace(Cw))
+    x, _ = va[0]
+    mu, _ = model.k1_encoder(np.asarray(x["e_in"]), training=False)
+    mu = jnp.asarray(np.asarray(mu))
+    cond = None if x.get("r_psf") is None else jnp.asarray(np.asarray(x["r_psf"]))
+    mask = jnp.asarray((np.asarray(x["r_w"])[..., model.band] > 0).astype(np.float32))
+
+    def f(z):
+        img = (model.decoder(z, cond=cond) * model.scale)[..., model.band]
+        e, tr = sp.raw_ellipticity(img, mask, sw)
+        return jnp.concatenate([e, jnp.log(jnp.maximum(tr, 1e-6))[:, None]], -1)
+    v = jnp.asarray(np.random.default_rng(0).normal(size=mu.shape).astype(np.float32))
+    _, tj = jax.jvp(f, (mu,), (v,))
+    hh = 0.05
+    fd = (np.asarray(f(mu + hh * v)) - np.asarray(f(mu - hh * v))) / (2 * hh)
+    tj = np.asarray(tj)
+    nz = np.linalg.norm(tj, axis=-1) > 1e-6
+    rel = np.linalg.norm(tj - fd, axis=-1)[nz] / np.linalg.norm(tj, axis=-1)[nz]
+    res["jvp_vs_fd_median"] = float(np.median(rel)) if nz.any() else None
+    ok["moments_jvp"] = res["jvp_vs_fd_median"] is not None and res["jvp_vs_fd_median"] < 0.1
+    out = model(x, training=False)
+    obs = jnp.asarray(np.asarray(x["r_flux"]))
+
+    def per_image(img_band):
+        o = dict(mean=jnp.concatenate([jnp.asarray(np.asarray(out["mean"]))[..., :model.band], img_band[..., None],
+                                       jnp.asarray(np.asarray(out["mean"]))[..., model.band + 1:]], -1))
+        return model.morph_terms(dict(x, r_flux=obs), o)["morph"]
+    gi = np.asarray(jax.grad(per_image)(jnp.asarray(np.asarray(out["mean"]))[..., model.band]))
+    gn = np.linalg.norm(gi.reshape(len(gi), -1), axis=-1)
+    gn = gn[gn > 0]
+    res["grad_finite"] = bool(np.isfinite(gi).all())
+    res["grad_norm_median"] = float(np.median(gn)) if len(gn) else None
+    res["grad_norm_p99"] = float(np.percentile(gn, 99)) if len(gn) else None
+    ok["gradients"] = res["grad_finite"] and res["grad_norm_median"] is not None and \
+        res["grad_norm_p99"] <= 50.0 * res["grad_norm_median"]
+    kept, n_ = 0, 0
+    for i in range(min(int(n_batches), len(va))):
+        xb, _ = va[i]
+        o = model(xb, training=False)
+        t = model.morph_terms(xb, o)
+        kept += float(np.asarray(t["morph_kept"])) * len(np.asarray(xb["r_flux"]))
+        n_ += len(np.asarray(xb["r_flux"]))
+    res["share_supervised"] = kept / max(n_, 1)
+    ok["references"] = res["share_supervised"] > 0.02
+    res["checks"] = ok
+    res["passed"] = bool(all(ok.values()))
+    print("K2' morphological start checks: " + json.dumps(res), flush=True)
+    if not res["passed"] and strict:
+        raise RuntimeError(f"K2' morphological start checks failed: {ok}")
+    return res
+
+
 class _FirstBatches(keras.utils.PyDataset):
     # the first n batches of a validation dataset (the same rows and fixed draws as the full validation)
     def __init__(self, ds, n):
@@ -1764,7 +1857,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         # Best checkpoint and early stopping count only once lambda_D1 is fixed.
         start_epoch = min(int(np.ceil((p["warm"] + p["measure"] + p["ramp"]) / spe)), max(epochs - 1, 0))
         extra.append(LambdaD1Protocol(tr, rd, p))
-    if stage in ("b2", "b3", "a2", "bclip", "bjac", "bherm", "bes"):
+    if stage in ("b2", "b3", "a2", "bclip", "bjac", "bherm", "bes", "k2f"):
         extra.append(AuxGradMonitor(tr, rd, int(m.get("grad_monitor_every", 200)),
                                    int(m.get("grad_monitor_batches", 1))))
     ema = float(m["ema"]) if m.get("ema") else None
