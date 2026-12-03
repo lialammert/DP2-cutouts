@@ -38,6 +38,11 @@ python -c "import numpy, dp2_cutouts" || { echo "ERROR: dp2_cutouts not importab
 # whole first epoch).
 export PYTHONUNBUFFERED=1
 export KERAS_BACKEND="${KERAS_BACKEND:-jax}"
+# Temporary files (XLA's PTX, Python's tempfile) in the job's own scratch, not the node's /tmp (2026-12-03: job
+# 1155367 failed on r6i6n8, "No space left on device" writing PTX to a full /tmp).
+if [[ -n "${JOBSCRATCH:-}" && -d "${JOBSCRATCH}" ]]; then
+    export TMPDIR="$JOBSCRATCH"
+fi
 export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
 export XLA_PYTHON_CLIENT_MEM_FRACTION="${XLA_PYTHON_CLIENT_MEM_FRACTION:-0.9}"
 # V100 (Volta, sm_70): XLA's default cuDNN convolution autotuning (level 4) profiles engines that fail on this GPU
