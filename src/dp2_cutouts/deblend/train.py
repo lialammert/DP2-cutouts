@@ -1446,6 +1446,41 @@ class TimeBudget(keras.callbacks.Callback):
             self.backup._save_model()
 
 
+class _FirstBatches(keras.utils.PyDataset):
+    # the first n batches of a validation dataset (the same rows and fixed draws as the full validation)
+    def __init__(self, ds, n):
+        super().__init__()
+        self.ds, self.n = ds, min(int(n), len(ds))
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        return self.ds[i]
+
+
+class RawValidation(keras.callbacks.Callback):
+    # B-CLIP (2026-12-03, Anna): with an EMA, the validation measures the averaged weights, which lag the fine-tuning
+    # (B's EMA 0.999: after 300 updates 74 % of the starting point, and the new heads start from random weights).
+    # At every epoch end, after the EMA validation (the current weights are back in place), the current weights are
+    # also evaluated on the first n validation batches (raw_val_<metric> in the epoch logs: history.csv, W&B) and
+    # saved as <submodel>_raw_last.weights.h5.
+    def __init__(self, va, n_batches, subs, run_dir):
+        super().__init__()
+        self.va = _FirstBatches(va, n_batches)
+        self.subs, self.run_dir = subs, Path(run_dir)
+
+    def on_epoch_end(self, epoch, logs=None):
+        if logs is None:
+            return
+        v = self.model.evaluate(self.va, verbose=0, return_dict=True)
+        logs.update({f"raw_val_{k}": float(x) for k, x in v.items()})
+        for name, sm in self.subs.items():
+            sm.save_weights(str(self.run_dir / f"{name}_raw_last.weights.h5"))
+        print("current (non-EMA) weights, " + f"{len(self.va)} validation batches: "
+              + ", ".join(f"{k} {float(x):.5g}" for k, x in v.items()), flush=True)
+
+
 class StepTimer(keras.callbacks.Callback):
     # Wall time per training update outside compilation and validation (2026-12-02, Anna): the gaps between
     # consecutive on_train_batch_end of an epoch, its first 10 updates left out (compilation, warm-up of the loaders);
@@ -1641,7 +1676,8 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
                      dict(stage=stage, seed=seed_v, **{k: v for k, v in record.items() if k in ("train", "model",
                                                                                                 "schedule", "d")}),
                      preview=({k: v[:4] for k, v in va[0][0].items()} if images_enabled() else None))
-    first = [GradNormLogger(rd), wb] + ([EMAValidation()] if ema else []) + extra
+    raw = [RawValidation(va, int(m.get("raw_val_batches", 40)), subs, rd)] if ema and stage == "bclip" else []
+    first = [GradNormLogger(rd)] + raw + [wb] + ([EMAValidation()] if ema else []) + extra
     cbs = callbacks(rd, subs, t["early_stopping_patience"], resumable, t.get("backup_every_steps"),
                     monitor=monitor, start_epoch=start_epoch, ema=(lambda: EMAWeights(opt)) if ema else None,
                     first=first)

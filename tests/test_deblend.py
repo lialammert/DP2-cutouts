@@ -3449,7 +3449,7 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     # B-CLIP (2026-12-03): B (here the toy B') fine-tuned with the contrastive head; lambda calibrated, then B-FT
     raw["deblend"]["runs"].update(B="t_bd", bclip="t_bclip")
     raw["deblend"]["bclip"] = dict(lambda_clip=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
-                                   grad_monitor_batches=1, proj_dim=16, mask_foreign=False,
+                                   grad_monitor_batches=1, proj_dim=16, mask_foreign=False, raw_val_batches=1,
                                    train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
     cc = MLConfig(raw=raw, path=cfg.path)
     rc = train.train(cc, "bclip", max_steps=2)
@@ -3459,6 +3459,9 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     assert (rc / "ema_start_check.json").exists()
     hist = (rc / "history.csv").read_text().splitlines()[0].split(",")
     assert {"clip", "clip_acc", "val_clip_acc", "val_clip_acc_central", "val_clip_acc_companion", "val_cfm_d2"} <= set(hist)
+    # the current (non-EMA) weights validated on a subsample and saved at every epoch (2026-12-03)
+    assert {"raw_val_cfm_d2", "raw_val_clip_acc", "raw_val_clip_acc_companion"} <= set(hist)
+    assert (rc / "student_raw_last.weights.h5").exists() and (rc / "clip_heads_raw_last.weights.h5").exists()
     sc = train.settings(cc, "bclip")
     sc["_run_dir"] = str(tmp_path / "c")
     (tmp_path / "c").mkdir()
