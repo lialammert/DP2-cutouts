@@ -158,3 +158,21 @@ def energy_score(x, y, eps=1e-12):
     dd = jnp.sqrt(jnp.sum((x[:, :, None, :] - x[:, None, :, :]) ** 2, -1) + eps)
     off = (1.0 - jnp.eye(m))[None]
     return jnp.mean(d_obs, 1) - jnp.sum(dd * off, (1, 2)) / (2.0 * m * (m - 1))
+
+
+def aperture_snr(img, w, sigma_w=SIGMA_W_VIS):
+    # S/N of the centred Gaussian-weighted flux of an observed image (B, n, n) with inverse variances w (0: excluded):
+    # sum(g f) / sqrt(sum(g^2 / w)), the aperture of the raw moments (B-ES reference selection)
+    n = img.shape[-1]
+    yy, xx = jnp.mgrid[:n, :n].astype(jnp.float32)
+    g = jnp.exp(-0.5 * ((xx - (n - 1) / 2.0) ** 2 + (yy - (n - 1) / 2.0) ** 2) / sigma_w ** 2)
+    ok = w > 0
+    num = jnp.sum(jnp.where(ok, g * img, 0.0), (-2, -1))
+    var = jnp.sum(jnp.where(ok, g * g / jnp.where(ok, w, 1.0), 0.0), (-2, -1))
+    return num / jnp.sqrt(jnp.maximum(var, 1e-30))
+
+
+def unit_disk(e):
+    # (e1, e2) brought back into the unit disk (|e| <= 1): e / max(1, |e|)
+    r = jnp.sqrt(jnp.sum(e * e, -1, keepdims=True) + 1e-12)
+    return e / jnp.maximum(1.0, r)

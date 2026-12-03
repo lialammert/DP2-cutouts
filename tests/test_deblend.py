@@ -3697,6 +3697,12 @@ def test_energy_score_and_raw_moments():
     m = np.ones((1, n, n), np.float32)
     m[:, :, :40] = 0
     assert 0 < float(sp.masked_weight_fraction(jnp.asarray(m), sw)[0]) < 0.01
+    # aperture S/N of a unit-ivar image: sum(g f) / sqrt(sum(g^2)); the unit disk keeps |e| <= 1
+    snr = float(sp.aperture_snr(jnp.asarray(g[None] * 10), jnp.ones((1, n, n)), sw)[0])
+    gg = np.exp(-0.5 * (xx ** 2 + yy ** 2) / sw ** 2)
+    np.testing.assert_allclose(snr, np.sum(gg * g * 10) / np.sqrt(np.sum(gg ** 2)), rtol=1e-4)
+    u = np.asarray(sp.unit_disk(jnp.asarray([[3.0, 4.0], [0.3, 0.1]])))
+    np.testing.assert_allclose(u, [[0.6, 0.8], [0.3, 0.1]], atol=1e-5)
 
 
 def test_bes_pilot(cfg, tmp_path):
@@ -3708,6 +3714,7 @@ def test_bes_pilot(cfg, tmp_path):
     raw["deblend"]["bes"] = dict(lambda_es=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
                                  grad_monitor_batches=1, ema=None, n_draws=3, es_steps=2, es_method="heun", es_blends=4,
                                  es_add_noise=True, es_max_masked=0.9, sigma_w=6.0, es_check_strict=False,
+                                 es_min_snr=-1e9,
                                  train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
     c = MLConfig(raw=raw, path=cfg.path)
     for dep in ("k1", "B"):
@@ -3716,7 +3723,9 @@ def test_bes_pilot(cfg, tmp_path):
     # the toy networks are untrained: the checks are recorded, not enforced (es_check_strict false)
     rd = train.train(c, "bes", max_steps=2)
     chk = json.loads((rd / "es_check.json").read_text())
-    assert {"gaussian_abs_err", "solver_latent_rel_rms", "jvp_vs_fd_median", "grad_norm_p99", "references"} <= set(chk)
+    assert {"gaussian_abs_err", "solver_latent_rel_rms", "jvp_vs_fd_median", "grad_norm_p99", "references",
+            "train_path"} <= set(chk)
+    assert {"g_es", "g_cfm", "g_es_max_over_median", "draw_out_of_disk"} <= set(chk["train_path"])
     assert (rd / "DONE").exists()
     cal = json.loads((rd / "aux_calibration.json").read_text())
     assert cal["lambdas"]["es"] > 0

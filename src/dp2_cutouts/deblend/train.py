@@ -859,7 +859,8 @@ def build(cfg, stage, s, seed, deps):
                             str(m.get("es_method", "heun")), int(m.get("es_blends", 128)),
                             bool(m.get("es_add_noise", True)), float(m.get("es_max_masked", 0.5)),
                             float(m.get("sigma_w", 6.0)), float(m.get("lambda_replay", 1.0)),
-                            0.0 if lam is None else float(lam), seed=seed, name="run_bes")
+                            0.0 if lam is None else float(lam), seed=seed, es_min_snr=float(m.get("es_min_snr", 20.0)),
+                            name="run_bes")
         frozen, subs = dict(k1_encoder=enc, dec_e=dec_e), dict(student=student)
         s["latent_stats"] = stats_b
         s["init_from_run"] = str(deps["B"])
@@ -1090,7 +1091,7 @@ def build(cfg, stage, s, seed, deps):
         # the B-ES start checks before the loss weight and the training (they stop the job when they fail, unless
         # deblend.bes.es_check_strict is false: the toy tests' untrained networks)
         write_json(Path(s["_run_dir"]) / "es_check.json",
-                   bes_start_check(model, loaders[1], m, strict=bool(m.get("es_check_strict", True))))
+                   bes_start_check(model, loaders[1], m, strict=bool(m.get("es_check_strict", True)), tr=loaders[0]))
     if stage == "k2f" and s.get("_run_dir") and not (Path(s["_run_dir"]) / "morph_check.json").exists():
         # the K2'-Shape / -Moments start checks before the loss weight and the training (stop the job on failure)
         write_json(Path(s["_run_dir"]) / "morph_check.json",
@@ -1528,7 +1529,7 @@ class TimeBudget(keras.callbacks.Callback):
             self.backup._save_model()
 
 
-def bes_start_check(model, va, m, n_check=32, n_batches_ref=8, strict=True):
+def bes_start_check(model, va, m, n_check=32, n_batches_ref=8, strict=True, tr=None, n_batches_grad=8):
     # B-ES start checks (2026-12-03, Anna), on validation batches, before the loss weight and the training:
     #   moments    the raw masked weighted moments of a Gaussian (exact: weighted covariance (C^-1 + W^-1)^-1), and the
     #              jvp of e(K1 decoding) along random latent directions against central finite differences;
@@ -1617,6 +1618,27 @@ def bes_start_check(model, va, m, n_check=32, n_batches_ref=8, strict=True):
                              share_poorly_resolved=float(poor.mean()),
                              share_kept=float((fin & (fr <= mx)).mean()))
     ok["references"] = res["references"]["share_kept"] >= 0.8
+    # the training path itself (2026-12-03, after job 1165544): noise on, the reference selection, on several
+    # training batches: the ES finite and bounded, the share of draws out of the unit disk, the share of blends kept,
+    # and the backbone gradient norms of the ES against the CFM's (optim.term_grad_stats), whose spread across batches
+    # must stay moderate (max / median), since the loss weight is set from their median
+    if tr is not None:
+        from .optim import term_grad_stats
+        recs, es_v, kept, outd = [], [], [], []
+        for j in range(min(int(n_batches_grad), len(tr))):
+            xb, _ = tr[(j * 7919) % len(tr)]
+            o = model(xb, training=False)
+            es_v.append(float(np.asarray(o["es"])))
+            kept.append(float(np.asarray(o["es_kept"])))
+            outd.append(float(np.asarray(o["es_draw_out_of_disk"])))
+            recs.append(term_grad_stats(model, xb))
+        g_es = np.array([r["g_es"] for r in recs])
+        g_cfm = np.array([r["g_cfm"] for r in recs])
+        res["train_path"] = dict(es=es_v, es_kept=kept, draw_out_of_disk=outd, g_es=g_es.tolist(),
+                                 g_cfm=g_cfm.tolist(), g_es_max_over_median=float(np.max(g_es) / max(np.median(g_es),
+                                                                                                    1e-30)))
+        ok["train_path"] = bool(np.all(np.isfinite(es_v)) and max(es_v) < 2.0 and min(kept) > 0.3
+                                and np.all(np.isfinite(g_es)) and res["train_path"]["g_es_max_over_median"] <= 20.0)
     res["checks"] = ok
     res["passed"] = bool(all(ok.values()))
     print("B-ES start checks: " + json.dumps({k: v for k, v in res.items() if k != "references"})

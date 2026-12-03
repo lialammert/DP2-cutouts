@@ -1045,15 +1045,18 @@ class RunBESModel(Tracked):
     #   to cover the VIS measurement noise); raw (no PSF correction) masked weighted moments of both
     #   (shape_proxy.raw_ellipticity, the observed target's validity mask for both, the neighbours out);
     #   ES = unbiased multivariate energy score of the (e1, e2) draws for the observed (e1, e2).
-    # Blends whose central is mostly masked (masked Gaussian-weight fraction > es_max_masked) or whose observed
-    # moments are not finite / not positive are left out of the ES.
+    # Blends whose central is mostly masked (masked Gaussian-weight fraction > es_max_masked), too faint in the
+    # moments' aperture (S/N < es_min_snr, shape_proxy.aperture_snr: there the noisy weighted flux nears zero and the
+    # raw moments, ratios, diverge: job 1165544), with observed moments not finite / not positive or |e_obs| >= 1, or
+    # with a draw whose weighted flux or trace is not positive, are left out of the ES; the draws' (e1, e2) are brought
+    # back into the unit disk (shape_proxy.unit_disk).
     # L = CFM_D2 + lambda_replay CFM_D1 + lambda_es ES_D2. K1 / K2 frozen.
     main_term = "cfm"
     aux_terms = ("es",)
 
     def __init__(self, k1_encoder, student, dec_e, scale_e, stats, n_draws=4, es_steps=4, es_method="heun",
                  es_blends=128, es_add_noise=True, es_max_masked=0.5, sigma_w=6.0, lambda_replay=1.0, lambda_es=0.0,
-                 seed=0, **kw):
+                 seed=0, es_min_snr=20.0, **kw):
         super().__init__(**kw)
         self.teacher = k1_encoder
         self.teacher.trainable = False
@@ -1066,9 +1069,11 @@ class RunBESModel(Tracked):
         self.n_draws, self.es_steps, self.es_method = int(n_draws), int(es_steps), str(es_method)
         self.es_blends, self.es_add_noise = int(es_blends), bool(es_add_noise)
         self.es_max_masked, self.sigma_w = float(es_max_masked), float(sigma_w)
+        self.es_min_snr = float(es_min_snr)
         self.lambda_replay, self.lambda_es = float(lambda_replay), float(lambda_es)
         self.seed_gen = keras.random.SeedGenerator(seed)
-        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "es", "es_kept", "es_spread", "es_dist_obs"])
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "es", "es_kept", "es_spread", "es_dist_obs",
+                             "es_draw_out_of_disk"])
 
     @property
     def lambdas(self):
@@ -1112,19 +1117,28 @@ class RunBESModel(Tracked):
             sig = ops.where(w > 0, 1.0 / ops.sqrt(ops.maximum(w, 1e-30)), 0.0)
             img = img + keras.random.normal(ops.shape(img), seed=self.seed_gen) * sig[:, None]
         mrep = ops.reshape(ops.repeat(mask[:, None], m, axis=1), (B * m, n, n))
-        e_pred, _ = sp.raw_ellipticity(ops.reshape(img, (B * m, n, n)), mrep, self.sigma_w)
-        e_pred = ops.reshape(e_pred, (B, m, 2))
+        _, q_d, f_d = sp.masked_moments(ops.reshape(img, (B * m, n, n)), mrep, self.sigma_w)
+        tr_d = q_d[..., 0, 0] + q_d[..., 1, 1]
+        trs = ops.where(tr_d > 1e-6, tr_d, 1e-6)
+        e_raw = ops.stack([(q_d[..., 0, 0] - q_d[..., 1, 1]) / trs, 2.0 * q_d[..., 0, 1] / trs], -1)
+        draw_ok = ops.reshape((f_d > 0) & (tr_d > 0) & ops.all(ops.isfinite(e_raw), axis=-1), (B, m))
+        out_disk = ops.mean(ops.cast(ops.sqrt(ops.sum(ops.where(ops.isfinite(e_raw), e_raw, 0.0) ** 2, -1)) > 1.0,
+                                     "float32"))
+        e_pred = ops.reshape(sp.unit_disk(ops.where(ops.isfinite(e_raw), e_raw, 0.0)), (B, m, 2))
         e_obs, tr_obs = sp.raw_ellipticity(flux, mask, self.sigma_w)
         e_obs = ops.stop_gradient(e_obs)
         frac = sp.masked_weight_fraction(mask, self.sigma_w)
-        keep = ops.stop_gradient(ops.cast((frac <= self.es_max_masked) & (tr_obs > 0)
-                                          & ops.all(ops.isfinite(e_obs), axis=-1), "float32"))
+        snr = sp.aperture_snr(flux, w, self.sigma_w)
+        e_ok = ops.all(ops.isfinite(e_obs), axis=-1)
         e_obs = ops.where(ops.isfinite(e_obs), e_obs, 0.0)
+        keep = ops.stop_gradient(ops.cast((frac <= self.es_max_masked) & (tr_obs > 0) & e_ok
+                                          & (ops.sqrt(ops.sum(e_obs ** 2, -1)) < 1.0) & (snr >= self.es_min_snr)
+                                          & ops.all(draw_ok, axis=-1), "float32"))
         es = sp.energy_score(e_pred, e_obs)
         dist = ops.mean(ops.sqrt(ops.sum((e_pred - e_obs[:, None]) ** 2, -1) + 1e-12), 1)
         nk = ops.maximum(ops.sum(keep), 1.0)
         return dict(es=ops.sum(keep * es) / nk, es_kept=ops.mean(keep), es_dist_obs=ops.sum(keep * dist) / nk,
-                    es_spread=ops.sum(keep * (dist - es)) / nk)
+                    es_spread=ops.sum(keep * (dist - es)) / nk, es_draw_out_of_disk=out_disk)
 
     def call(self, x, training=False):
         out = {}
@@ -1143,7 +1157,7 @@ class RunBESModel(Tracked):
         t = {}
         for name, p, side in halves(x):
             t[f"cfm_{name}"] = _cfm_loss(self.student.field, out, name, self.seed_gen)
-        for k in ("es", "es_kept", "es_spread", "es_dist_obs"):
+        for k in ("es", "es_kept", "es_spread", "es_dist_obs", "es_draw_out_of_disk"):
             t[k] = out[k]
         g = dict(cfm=t["cfm_d2"] + self.lambda_replay * t.get("cfm_d1", 0.0), es=t["es"])
         return t, g
