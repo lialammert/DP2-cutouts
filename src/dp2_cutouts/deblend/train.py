@@ -58,7 +58,7 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      RunA2Model, RunB2Model, RunB3Model, ShapeHead,
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
                      RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel,
-                     k1d_grad_split, ClipHeads, RunBClipModel)
+                     k1d_grad_split, ClipHeads, RunBClipModel, RunBShapeModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
@@ -66,7 +66,7 @@ from .tracking import WandbLogger, images_enabled
 # Metric each stage's checkpoints are selected (and early-stopped) on, unless deblend.<stage>.monitor says otherwise.
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
                boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss",
-               k1d="val_total_loss", bclip="val_cfm_d2")
+               k1d="val_total_loss", bclip="val_cfm_d2", bjac="val_cfm_d2", bherm="val_cfm_d2")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -530,7 +530,7 @@ def val_noise(stage, s):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, 2)))
         return dict(d2=sp, d1=sp)
-    if stage in ("B", "c3", "b2", "b3", "boracle", "bclip"):
+    if stage in ("B", "c3", "b2", "b3", "boracle", "bclip", "bjac", "bherm"):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_eps=("normal", (M, d)), cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, d)))
         return dict(d2=sp, d1=sp)
@@ -643,7 +643,7 @@ def build(cfg, stage, s, seed, deps):
     sr, se = stats["rubin"]["scale"], stats["euclid"]["scale"]
     d, m = s["d"], s["model"]
     frozen, subs = {}, {}
-    if stage in ("b2", "b3", "boracle", "norecon", "bclip"):
+    if stage in ("b2", "b3", "boracle", "norecon", "bclip", "bjac", "bherm"):
         # B2 / B3 (and B-Oracle, NoRecon-CFM: 2026-12-01) take B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
         # draws are set: the same fixed triplets as B, so that its start validates exactly as B's best checkpoint)
         s_b = json.loads((deps["B"] / "run.json").read_text())["settings"]
@@ -792,6 +792,34 @@ def build(cfg, stage, s, seed, deps):
                               0.0 if lam is None else float(lam), float(m.get("fn_radius_px", 30.0)), seed=seed,
                               name="run_bclip")
         frozen, subs = dict(k1_encoder=enc, k1d_encoder=k1d), dict(student=student, clip_heads=heads)
+        s["latent_stats"] = stats_b
+        s["init_from_run"] = str(deps["B"])
+    elif stage in ("bjac", "bherm"):
+        # B-Jacobienne / B-Hermite (2026-12-03, Anna): B's student from B's best checkpoint, trainable, B's settings,
+        # data, replay and CFM targets; the frozen K2 Rubin decoder for the PSF-corrected ellipticity of the one-step
+        # latent prediction (models.RunBShapeModel); bjac also keeps a frozen copy of B's student (the Jacobian is
+        # taken at its prediction). lambda_shape: a number fixes it, null calibrates it once from the backbone
+        # gradient norms (lambda_target_ratio x |g_cfm| / |g_shape|, aux_init).
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        dec_r = load_decoder(deps["k2"] / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+        stats_b = json.loads((deps["B"] / "latent_stats.json").read_text())
+
+        def b_student(trainable):
+            st_ = _cfm_student(m, d, stats_b)
+            st_(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+            st_.load_weights(str(deps["B"] / "student_best.weights.h5"))
+            st_.trainable = trainable
+            return st_
+        student = b_student(True)
+        frozen_b = b_student(False) if stage == "bjac" else None
+        loaders = _loaders(cfg, s, replay, seed, noise=noise)
+        lam = m.get("lambda_shape")
+        model = RunBShapeModel("jac" if stage == "bjac" else "herm", enc, student, frozen_b, dec_r, sr, stats_b,
+                               data.load_psf_stats(cfg), list(cfg["rubin"]["bands"]).index("i"),
+                               float(cfg["rubin"].get("pixel_scale", 0.2)), float(m.get("lambda_replay", 1.0)),
+                               0.0 if lam is None else float(lam), seed=seed, name=f"run_{stage}")
+        frozen = dict(k1_encoder=enc, dec_r=dec_r, **({"b_frozen": frozen_b} if frozen_b is not None else {}))
+        subs = dict(student=student)
         s["latent_stats"] = stats_b
         s["init_from_run"] = str(deps["B"])
     elif stage == "b3":
@@ -1017,8 +1045,9 @@ def build(cfg, stage, s, seed, deps):
         raise ValueError(f"unknown deblend stage {stage!r}; known: {STAGES}")
     x0, _ = loaders[1][0]
     model({k: v[:2] for k, v in x0.items()})
-    if stage in ("b2", "b3", "a2") or (stage == "bclip" and m.get("lambda_clip") is None):
-        s["aux_init"] = aux_init(model, loaders[0], m, s.get("_run_dir"), ridge=stage not in ("a2", "bclip"))
+    if stage in ("b2", "b3", "a2") or (stage == "bclip" and m.get("lambda_clip") is None) or             (stage in ("bjac", "bherm") and m.get("lambda_shape") is None):
+        s["aux_init"] = aux_init(model, loaders[0], m, s.get("_run_dir"),
+                                 ridge=stage not in ("a2", "bclip", "bjac", "bherm"))
     src = init_dir(cfg, stage, s) if stage in ("rubin_vae", "k1", "c1") else None
     if src is not None:
         s["warm_start_check"] = {}
@@ -1606,7 +1635,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         # Best checkpoint and early stopping count only once lambda_D1 is fixed.
         start_epoch = min(int(np.ceil((p["warm"] + p["measure"] + p["ramp"]) / spe)), max(epochs - 1, 0))
         extra.append(LambdaD1Protocol(tr, rd, p))
-    if stage in ("b2", "b3", "a2", "bclip"):
+    if stage in ("b2", "b3", "a2", "bclip", "bjac", "bherm"):
         extra.append(AuxGradMonitor(tr, rd, int(m.get("grad_monitor_every", 200)),
                                    int(m.get("grad_monitor_batches", 1))))
     ema = float(m["ema"]) if m.get("ema") else None

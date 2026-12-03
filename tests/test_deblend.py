@@ -2908,6 +2908,15 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert {"calibration common (teacher D1)", "calibration model (B on D1)"} <= set(R)
         z_ = np.load(ev / "shapes_eval.npz")
         assert z_["d2_val__rubin_B_ngmix"].shape[1:] == (2, 2)
+        # shape_proxy_check (2026-12-03): the JAX ellipticity against ngmix under latent perturbations (the toy K2
+        # is untrained: only the mechanics are checked, not the verdict)
+        spec = importlib.util.spec_from_file_location("shape_proxy_check", d_ / "shape_proxy_check.py")
+        mods["shape_proxy_check"] = importlib.util.module_from_spec(spec)
+        sys.modules["shape_proxy_check"] = mods["shape_proxy_check"]
+        spec.loader.exec_module(mods["shape_proxy_check"])
+        chk = mods["shape_proxy_check"].run(c2, tmp_path / "b", tmp_path / "chk.json", n=4, n_dirs=2, psf_dir=ev)
+        assert {"passed", "sign_agreement", "amplitude_ratio_median", "corr_delta"} <= set(chk)
+        assert (tmp_path / "chk.json").exists() and chk["n_galaxies"] > 0
         # shape_thresholds (2026-12-02): cumulative S/N_i cuts on the same caches; at threshold 0 it is shape_compare
         spec = importlib.util.spec_from_file_location("shape_thresholds", d_ / "shape_thresholds.py")
         mods["shape_thresholds"] = importlib.util.module_from_spec(spec)
@@ -3576,3 +3585,62 @@ def test_in_memory_guard_counts_what_is_already_loaded(monkeypatch):
     monkeypatch.setitem(compact.RESIDENT, "bytes", 25 * 10 ** 9)
     assert not compact.fits_in_memory(20 * 10 ** 9, 0.6, "t")
     assert compact.fits_in_memory(10 ** 6, 0.9, "t")
+
+
+def test_shape_proxy_gaussian_and_hermite():
+    # shape_proxy (2026-12-03): exact PSF-corrected distortion for Gaussian galaxy and PSF; jvp = finite differences;
+    # the Hermite energy of a straight path with consistent slopes is |f1 - f0|^2
+    import jax
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend import shape_proxy as sp
+
+    def gauss(n, cov):
+        yy, xx = np.mgrid[:n, :n] - (n - 1) / 2.0
+        r = np.stack([xx, yy], -1)
+        ic = np.linalg.inv(cov)
+        return np.exp(-0.5 * np.einsum("...i,ij,...j->...", r, ic, r))
+    G = np.array([[6.0, 1.5], [1.5, 3.0]])
+    P = np.array([[2.2, 0.2], [0.2, 2.0]])
+    img = gauss(59, G + P)[None].astype(np.float32)
+    e = np.asarray(sp.ellipticity(jnp.asarray(img), jnp.asarray(P[None], jnp.float32)))[0]
+    np.testing.assert_allclose(e, [(G[0, 0] - G[1, 1]) / np.trace(G), 2 * G[0, 1] / np.trace(G)], atol=2e-3)
+    Pk = np.asarray(sp.psf_cov_from_image(jnp.asarray(gauss(35, P)[None].astype(np.float32))))[0]
+    np.testing.assert_allclose(Pk, P, atol=2e-3)
+    # jvp of a smooth image-valued map against finite differences
+    def f(a):
+        return sp.ellipticity(jnp.exp(-0.5 * ((jnp.mgrid[:31, :31][1] - 15.0) ** 2 / (4.0 + a[:, :1, None])
+                                             + (jnp.mgrid[:31, :31][0] - 15.0) ** 2 / (3.0 + a[:, 1:, None]))),
+                              jnp.asarray(P[None], jnp.float32))
+    a0 = jnp.asarray([[0.5, 0.2]], jnp.float32)
+    da = jnp.asarray([[0.3, -0.1]], jnp.float32)
+    _, t = jax.jvp(f, (a0,), (da,))
+    fd = (f(a0 + 1e-3 * da) - f(a0 - 1e-3 * da)) / 2e-3
+    np.testing.assert_allclose(np.asarray(t), np.asarray(fd), rtol=2e-2, atol=1e-4)
+    f0, f1 = jnp.asarray([[0.1, -0.2]]), jnp.asarray([[0.4, 0.1]])
+    d = f1 - f0
+    np.testing.assert_allclose(np.asarray(sp.hermite_energy(f0, f1, d, d)), np.sum(np.asarray(d) ** 2, -1), rtol=1e-5)
+    assert float(sp.hermite_energy(f0, f1, 3 * d, -d)[0]) > float(np.sum(np.asarray(d) ** 2))
+
+
+def test_bjac_bherm_pilots(cfg, tmp_path):
+    # B-Jacobienne / B-Hermite (2026-12-03): B's student fine-tuned with the shape term, lambda calibrated, 2 updates
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    for stage in ("bjac", "bherm"):
+        raw["deblend"]["runs"][stage] = f"t_{stage}"
+        raw["deblend"][stage] = dict(lambda_shape=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
+                                     grad_monitor_batches=1, ema=None,
+                                     train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
+        c = MLConfig(raw=raw, path=cfg.path)
+        for dep in ("k1", "k2", "B"):
+            if not (train.run_dir(c, dep) / "DONE").exists():
+                train.train(c, dep, max_steps=2)
+        rd = train.train(c, stage, max_steps=2)
+        assert (rd / "DONE").exists() and (rd / "student_best.weights.h5").exists()
+        cal = json.loads((rd / "aux_calibration.json").read_text())
+        assert cal["lambdas"]["shape"] > 0 and np.isfinite(cal["median_norms"]["g_shape"])
+        hist = (rd / "history.csv").read_text().splitlines()[0].split(",")
+        assert {"cfm_d2", "shape_d2", "shape_d1", "val_cfm_d2", "val_shape_d2"} <= set(hist)
+        assert (rd / "start_val.json").exists()

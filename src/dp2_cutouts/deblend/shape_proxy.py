@@ -1,0 +1,90 @@
+# shape_proxy.py
+# Anna Preto
+# AstroDeep Project
+# A differentiable (JAX) PSF-corrected ellipticity of a decoded Rubin image, for the shape-aware fine-tunings of B
+# (2026-12-03, Anna: B-Jacobienne, B-Hermite) and their check against ngmix (scripts/inspect/shape_proxy_check.py).
+#   moments  Gaussian-weighted second moments Q_w (weight sigma_w px, centred on the weighted centroid, two
+#            iterations from the stamp centre) of the noiseless image;
+#   unweight Q = (Q_w^-1 - W^-1)^-1, W = sigma_w^2 I: exact for a Gaussian profile (its weighted covariance is
+#            (C^-1 + W^-1)^-1), an approximation otherwise;
+#   PSF      G = Q - P, P the PSF covariance (unweighted the same way when measured on a PSF image, or the Gaussian of
+#            the catalogue moments: psf_sigma (arcsec, det^1/4) and its distortions);
+#   e        (e1, e2) = (G_xx - G_yy, 2 G_xy) / (G_xx + G_yy): distortions, the convention of ngmix after g_to_e.
+# Everything is a smooth function of the image: jax.jvp / jax.grad go through it (and through the decoder before).
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+SIGMA_W = 8.0          # px (1.6" at Rubin's 0.2"): broad, the decoded images are noiseless and isolated
+MIN_TRACE = 0.05       # px^2: floor of the PSF-corrected trace (unresolved galaxies)
+
+
+def weighted_moments(img, sigma_w=SIGMA_W, iters=2):
+    # img (B, n, n) -> centroid (B, 2) (x column, y row) and weighted covariance (B, 2, 2)
+    n = img.shape[-1]
+    yy, xx = jnp.mgrid[:n, :n].astype(jnp.float32)
+    c = jnp.full(img.shape[:-2] + (2,), (n - 1) / 2.0, jnp.float32)
+    for _ in range(iters + 1):
+        dx, dy = xx - c[..., 0, None, None], yy - c[..., 1, None, None]
+        w = jnp.exp(-0.5 * (dx * dx + dy * dy) / sigma_w ** 2) * img
+        f = jnp.sum(w, axis=(-2, -1))
+        f = jnp.where(jnp.abs(f) > 1e-30, f, 1e-30)
+        c = c + jnp.stack([jnp.sum(w * dx, (-2, -1)), jnp.sum(w * dy, (-2, -1))], -1) / f[..., None]
+    dx, dy = xx - c[..., 0, None, None], yy - c[..., 1, None, None]
+    w = jnp.exp(-0.5 * (dx * dx + dy * dy) / sigma_w ** 2) * img
+    f = jnp.sum(w, axis=(-2, -1))
+    f = jnp.where(jnp.abs(f) > 1e-30, f, 1e-30)
+    qxx = jnp.sum(w * dx * dx, (-2, -1)) / f
+    qyy = jnp.sum(w * dy * dy, (-2, -1)) / f
+    qxy = jnp.sum(w * dx * dy, (-2, -1)) / f
+    q = jnp.stack([jnp.stack([qxx, qxy], -1), jnp.stack([qxy, qyy], -1)], -2)
+    return c, q
+
+
+def unweight(q, sigma_w=SIGMA_W):
+    # (Q_w^-1 - W^-1)^-1 for 2 x 2 matrices (B, 2, 2)
+    inv = jnp.linalg.inv(q) - jnp.eye(2, dtype=q.dtype) / sigma_w ** 2
+    return jnp.linalg.inv(inv)
+
+
+def gaussian_psf_cov(sigma_px, e1, e2):
+    # covariance of a Gaussian PSF from its det^1/4 size (px) and distortions (B,) -> (B, 2, 2)
+    s2 = sigma_px ** 2 / jnp.sqrt(jnp.clip(1.0 - e1 ** 2 - e2 ** 2, 1e-4, 1.0))
+    return s2[..., None, None] * jnp.stack([jnp.stack([1.0 + e1, e2], -1), jnp.stack([e2, 1.0 - e1], -1)], -2)
+
+
+def psf_cov_from_image(kernel, sigma_w=SIGMA_W):
+    # unweighted-equivalent covariance of a PSF image (B, m, m)
+    return unweight(weighted_moments(kernel, sigma_w)[1], sigma_w)
+
+
+def ellipticity(img, psf_cov, sigma_w=SIGMA_W):
+    # PSF-corrected distortions (B, 2) of noiseless images (B, n, n)
+    g = unweight(weighted_moments(img, sigma_w)[1], sigma_w) - psf_cov
+    tr = jnp.maximum(g[..., 0, 0] + g[..., 1, 1], MIN_TRACE)
+    return jnp.stack([(g[..., 0, 0] - g[..., 1, 1]) / tr, 2.0 * g[..., 0, 1] / tr], -1)
+
+
+def psf_cov_from_cond(cond, stats, band_index, pixel_scale):
+    # the Gaussian PSF covariance (px) of one band from the standardised PSF features of the loaders
+    # (data.psf_features: 3 values per band, sigma (arcsec), e1, e2, standardised with psf_stats)
+    mean = jnp.asarray(np.asarray(stats["mean"], np.float32))
+    std = jnp.asarray(np.asarray(stats["std"], np.float32))
+    raw = cond * std + mean
+    k = 3 * int(band_index)
+    return gaussian_psf_cov(raw[..., k] / float(pixel_scale), raw[..., k + 1], raw[..., k + 2])
+
+
+def hermite_energy(f0, f1, m0, m1):
+    # integral over s in [0, 1] of |p'(s)|^2 for the cubic Hermite interpolant p with p(0) = f0, p(1) = f1,
+    # p'(0) = m0, p'(1) = m1 (arrays (B, k)); p' is quadratic, so 3-point Gauss-Legendre is exact -> (B,)
+    nodes = (0.5 - 0.5 * np.sqrt(3.0 / 5.0), 0.5, 0.5 + 0.5 * np.sqrt(3.0 / 5.0))
+    weights = (5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0)
+    out = 0.0
+    for s, w in zip(nodes, weights):
+        # derivatives of the Hermite basis h00, h10, h01, h11
+        dp = ((6 * s * s - 6 * s) * f0 + (3 * s * s - 4 * s + 1) * m0 + (-6 * s * s + 6 * s) * f1
+              + (3 * s * s - 2 * s) * m1)
+        out = out + w * jnp.sum(dp * dp, axis=-1)
+    return out

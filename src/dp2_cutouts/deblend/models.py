@@ -812,6 +812,120 @@ class RunBClipModel(Tracked):
         return t
 
 
+class RunBShapeModel(Tracked):
+    # B-Jacobienne / B-Hermite (2026-12-03, Anna): Run B fine-tuned from its best checkpoint with B's CFM loss and
+    # targets unchanged (frozen K1 on the masked central, D2 and the D1 replay) plus a shape term built on the
+    # one-step latent prediction of the CFM example, z1_hat = z_t + (1 - t) v(z_t, t, h) (the path z_t = (1 - t) z0 +
+    # t z1, z1 the teacher draw of that same example), and on the PSF-corrected ellipticity e(z) of the frozen K2
+    # Rubin i decoding (shape_proxy.ellipticity, catalogue Gaussian PSF of the i band):
+    #   jac   || J_e(z1_hat_B0) (z1_hat - z1) ||^2, the Jacobian taken at the one-step prediction of B frozen (its
+    #         starting weights) on the same z_t, t: the local change of (e1, e2) that the latent error induces;
+    #   herm  the energy int_0^1 |p'(s)|^2 ds of the cubic Hermite interpolant between e(z1_hat) and e(z1) with the
+    #         slopes J_e(.) (z1 - z1_hat) at both ends (exact 3-point Gauss-Legendre); the gradient flows into
+    #         z1_hat (the teacher end is a constant).
+    # L = CFM_D2 + lambda_replay CFM_D1 + lambda_shape (S_D2 + lambda_replay S_D1). Validation: B's fixed triplets for
+    # the CFM terms, the first triplet of each example for the shape term. JAX only (jax.jvp).
+    main_term = "cfm"
+    aux_terms = ("shape",)
+
+    def __init__(self, kind, k1_encoder, student, frozen_student, dec_r, scale_r, stats, psf_stats, band_index,
+                 pixel_scale, lambda_replay=1.0, lambda_shape=0.0, seed=0, **kw):
+        super().__init__(**kw)
+        if kind not in ("jac", "herm"):
+            raise ValueError(f"shape term {kind!r}: jac or herm")
+        self.kind = kind
+        self.teacher = k1_encoder
+        self.teacher.trainable = False
+        self.student = student
+        self.frozen = frozen_student
+        if self.frozen is not None:
+            self.frozen.trainable = False
+        self.dec_r = dec_r
+        self.dec_r.trainable = False
+        self.scale_r = _t(scale_r)
+        self.stats = stats
+        self.z_mean, self.z_std = _t(stats["mean"]), _t(stats["std"])
+        self.psf_stats, self.band, self.pixel_scale = psf_stats, int(band_index), float(pixel_scale)
+        self.lambda_replay, self.lambda_shape = float(lambda_replay), float(lambda_shape)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "shape_d2", "shape_d1", "de_onestep_d2"])
+
+    @property
+    def lambdas(self):
+        return dict(shape=self.lambda_shape)
+
+    def set_lambdas(self, lam):
+        self.lambda_shape = float(lam["shape"])
+
+    def grad_groups(self):
+        return dict(backbone=self.student.context.trainable_variables,
+                    field=self.student.field.trainable_variables)
+
+    def e_of(self, z_raw, cond):
+        # PSF-corrected (e1, e2) of the K2 Rubin i decoding of raw latents (B, d)
+        from . import shape_proxy as sp
+        img = (self.dec_r(z_raw, cond=cond) * self.scale_r)[..., self.band]
+        P = sp.psf_cov_from_cond(cond, self.psf_stats, self.band, self.pixel_scale)
+        return sp.ellipticity(img, P)
+
+    def _jvp(self, z_raw, dz, cond):
+        import jax
+        return jax.jvp(lambda z: self.e_of(z, cond), (z_raw,), (dz,))[1]
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            mu, lv = self.teacher(x[p + "e_in"], training=False)
+            mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+            xin, c = x[p + side + "_in"], x.get(p + side + "_psf")
+            h = self.student(xin, cond=c, training=training)
+            eps = None if training else x.get(p + "cfm_eps")
+            if eps is not None:
+                # validation: B's fixed triplets for the CFM term, the first one for the shape term
+                z1s = cfm.standardise(draws_diag(mu, lv, eps), self.stats)
+                out[f"cfm_{name}"] = cfm.fixed_loss(self.student.field, z1s, h, x[p + "cfm_u"], x[p + "cfm_z0"])
+                M = z1s.shape[1]
+                z1 = z1s[:, 0]
+                t = (x[p + "cfm_u"][:, :1]) / float(M)
+                z0 = x[p + "cfm_z0"][:, 0]
+            else:
+                z1 = cfm.standardise(sample_diag(mu, lv, self.seed_gen), self.stats)
+                z0 = keras.random.normal(ops.shape(z1), seed=self.seed_gen)
+                t = keras.random.uniform((ops.shape(z1)[0], 1), seed=self.seed_gen)
+            zt = (1.0 - t) * z0 + t * z1
+            v = self.student.field(zt, t, h)
+            if eps is None:
+                out[f"cfm_{name}"] = ops.mean(ops.square(v - (z1 - z0)))
+            zhat = zt + (1.0 - t) * v
+            zhat_raw = zhat * self.z_std + self.z_mean
+            z1_raw = ops.stop_gradient(z1 * self.z_std + self.z_mean)
+            if self.kind == "jac":
+                hf = self.frozen.context(xin, cond=c, training=False)
+                zf = ops.stop_gradient(zt + (1.0 - t) * self.frozen.field(zt, t, hf))
+                de = self._jvp(zf * self.z_std + self.z_mean, zhat_raw - z1_raw, c)
+                out[f"shape_{name}"] = ops.mean(ops.sum(de * de, axis=-1))
+            else:
+                from .shape_proxy import hermite_energy
+                f0, f1 = self.e_of(zhat_raw, c), ops.stop_gradient(self.e_of(z1_raw, c))
+                dz = z1_raw - zhat_raw
+                m0, m1 = self._jvp(zhat_raw, dz, c), self._jvp(z1_raw, dz, c)
+                out[f"shape_{name}"] = ops.mean(hermite_energy(f0, f1, m0, m1))
+                if name == "d2":
+                    out["de_onestep_d2"] = ops.sqrt(ops.mean(ops.sum((f0 - f1) ** 2, axis=-1)))
+        return out
+
+    def terms(self, x, out):
+        t = {k: out[k] for k in out if k.startswith(("cfm_", "shape_", "de_"))}
+        g = dict(cfm=t["cfm_d2"] + self.lambda_replay * t.get("cfm_d1", 0.0),
+                 shape=t["shape_d2"] + self.lambda_replay * t.get("shape_d1", 0.0))
+        return t, g
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out)
+        t["total_loss"] = g["cfm"] + self.lambda_shape * g["shape"]
+        return t
+
+
 class ShapeHead(keras.Model):
     # B3's frozen parameter decoder MLP1: K1 latent (raw units) + PSF features -> (e1, e2); MLP 256 -> 128 -> 2 (SiLU)
     # on inputs standardised with its own training statistics (xm, xs), outputs in units of (ym, ys): the statistics
