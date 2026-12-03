@@ -57,10 +57,14 @@ def _slice_and_package_row(
 
     if "DETECTED" in all_planes:
         target_fp = extract_target_footprint(all_planes["DETECTED"], cx, cy)
-        all_planes["NEIGHBORS"] = all_planes["DETECTED"] & ~target_fp
+        segmap = np.zeros_like(all_planes["DETECTED"], dtype=np.int32)
+        segmap[all_planes["DETECTED"]] = 2
+        segmap[target_fp] = 1
+        # all_planes["NEIGHBORS"] = all_planes["DETECTED"] & ~target_fp
     else:
-        target_fp = np.zeros_like(image_arr, dtype=bool)
-        all_planes["NEIGHBORS"] = np.zeros_like(image_arr, dtype=bool)
+        # target_fp = np.zeros_like(image_arr, dtype=bool)
+        segmap = np.zeros_like(image_arr, dtype=np.int32)
+        # all_planes["NEIGHBORS"] = np.zeros_like(image_arr, dtype=bool)
 
     plane_stats = {}
     for name, pmask in all_planes.items():
@@ -75,8 +79,9 @@ def _slice_and_package_row(
         f"{band}_center_xy": [int(cx), int(cy)],
         f"{band}_image": image_arr.ravel().tolist(),
         f"{band}_mask": raw_mask_arr.ravel().tolist(),
-        f"{band}_target_footprint": target_fp.ravel().tolist(),
-        f"{band}_neighbor_mask": all_planes["NEIGHBORS"].ravel().tolist(),
+        # f"{band}_target_footprint": target_fp.ravel().tolist(),
+        # f"{band}_neighbor_mask": all_planes["NEIGHBORS"].ravel().tolist(),
+        f"{band}_segmap": segmap.ravel().tolist(),
         f"{band}_mask_plane_bits": json.dumps(plane_bits),
         **plane_stats,
     }

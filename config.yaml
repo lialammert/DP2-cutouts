@@ -7,17 +7,21 @@ rubin:
   sia_url: https://data.lsst.cloud/api/sia/dp2/query
   token_file: ~/Desktop/WORK/.rsp_token
   table: dp2.Object
-  tracts: [4848, 4849, 5063, 5064]
-  RA: "53.13"
-  DEC: "-28.10"
-  rad: "0.005"
+  margin_deg: 0.01
+  # tracts: [4848, 4849, 5063, 5064]
   CUTOUT_PIX: 59
+
+sky_circle:
+  RA: 53.13
+  DEC: -28.10
+  rad: 0.1
 
 sky_box: [53.00, 53.30, -27.95, -27.70]
 
 euclid:
   tap_url: "https://eas.esac.esa.int/tap-server/tap"
   table: "q1.mer_catalogue"
+  margin_deg: 0.01
 
 copaings:
   friendly_path: ~/src/friendly

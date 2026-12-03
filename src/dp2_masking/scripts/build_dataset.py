@@ -28,12 +28,13 @@ def main():
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
 
-    df = fetch_catalog(cfg, bands=args.bands, query_type=args.query_type)
-    print(f"Fetched {len(df)} catalog rows ({args.query_type}).")
+    print("Querying Rubin DP2 TAP service")
+    df_lsst = fetch_catalog(cfg, bands=args.bands, query_type=args.query_type, for_copaings=False)
+    print(f"Fetched {len(df_lsst)} catalog rows ({args.query_type}).")
 
     saved = save_cutouts_parquet(
         cfg=cfg,
-        df=df,
+        df=df_lsst,
         bands=args.bands,
         output_path=Path(args.out),
         cutout_pix=args.cutout_pix,

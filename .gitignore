@@ -8,5 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
-~/Desktop/WORK/dp2_masking/test/
-~/Desktop/WORK/dp2_masking/data
+test
+data
+tap_cache
