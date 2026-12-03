@@ -2915,7 +2915,9 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         sys.modules["shape_proxy_check"] = mods["shape_proxy_check"]
         spec.loader.exec_module(mods["shape_proxy_check"])
         chk = mods["shape_proxy_check"].run(c2, tmp_path / "b", tmp_path / "chk.json", n=4, n_dirs=2, psf_dir=ev)
-        assert {"passed", "sign_agreement", "amplitude_ratio_median", "corr_delta"} <= set(chk)
+        assert {"passed", "checks", "bins", "resolution_quantiles", "trace_floor_hits"} <= set(chk)
+        assert {"sign_agreement", "ratio_median", "corr", "ngmix_stability_median", "jax_jvp_vs_fd_median",
+                "deriv_norm_p99", "jax_nonfinite"} <= set(chk["bins"]["all"])
         assert (tmp_path / "chk.json").exists() and chk["n_galaxies"] > 0
         # shape_thresholds (2026-12-02): cumulative S/N_i cuts on the same caches; at threshold 0 it is shape_compare
         spec = importlib.util.spec_from_file_location("shape_thresholds", d_ / "shape_thresholds.py")
@@ -3631,7 +3633,7 @@ def test_bjac_bherm_pilots(cfg, tmp_path):
     for stage in ("bjac", "bherm"):
         raw["deblend"]["runs"][stage] = f"t_{stage}"
         raw["deblend"][stage] = dict(lambda_shape=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
-                                     grad_monitor_batches=1, ema=None,
+                                     grad_monitor_batches=1, ema=None, min_resolution=0.1 if stage == "bherm" else 0.0,
                                      train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
         c = MLConfig(raw=raw, path=cfg.path)
         for dep in ("k1", "k2", "B"):

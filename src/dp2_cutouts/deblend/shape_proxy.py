@@ -88,3 +88,17 @@ def hermite_energy(f0, f1, m0, m1):
               + (3 * s * s - 2 * s) * m1)
         out = out + w * jnp.sum(dp * dp, axis=-1)
     return out
+
+
+def resolution(img, psf_cov, sigma_w=SIGMA_W):
+    # R = 1 - T_psf / T_obs (unweighted-equivalent traces), (B,): ~0 unresolved, -> 1 well resolved
+    q = unweight(weighted_moments(img, sigma_w)[1], sigma_w)
+    t_obs = q[..., 0, 0] + q[..., 1, 1]
+    t_psf = psf_cov[..., 0, 0] + psf_cov[..., 1, 1]
+    return 1.0 - t_psf / jnp.maximum(t_obs, 1e-6)
+
+
+def floored(img, psf_cov, sigma_w=SIGMA_W):
+    # True where the PSF-corrected trace hits MIN_TRACE (the ellipticity is then a ratio over the floor)
+    g = unweight(weighted_moments(img, sigma_w)[1], sigma_w) - psf_cov
+    return (g[..., 0, 0] + g[..., 1, 1]) < MIN_TRACE

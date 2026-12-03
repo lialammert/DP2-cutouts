@@ -817,7 +817,8 @@ def build(cfg, stage, s, seed, deps):
         model = RunBShapeModel("jac" if stage == "bjac" else "herm", enc, student, frozen_b, dec_r, sr, stats_b,
                                data.load_psf_stats(cfg), list(cfg["rubin"]["bands"]).index("i"),
                                float(cfg["rubin"].get("pixel_scale", 0.2)), float(m.get("lambda_replay", 1.0)),
-                               0.0 if lam is None else float(lam), seed=seed, name=f"run_{stage}")
+                               0.0 if lam is None else float(lam), seed=seed,
+                               min_resolution=float(m.get("min_resolution", 0.0)), name=f"run_{stage}")
         frozen = dict(k1_encoder=enc, dec_r=dec_r, **({"b_frozen": frozen_b} if frozen_b is not None else {}))
         subs = dict(student=student)
         s["latent_stats"] = stats_b

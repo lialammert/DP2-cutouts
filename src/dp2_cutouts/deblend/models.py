@@ -829,7 +829,7 @@ class RunBShapeModel(Tracked):
     aux_terms = ("shape",)
 
     def __init__(self, kind, k1_encoder, student, frozen_student, dec_r, scale_r, stats, psf_stats, band_index,
-                 pixel_scale, lambda_replay=1.0, lambda_shape=0.0, seed=0, **kw):
+                 pixel_scale, lambda_replay=1.0, lambda_shape=0.0, seed=0, min_resolution=0.0, **kw):
         super().__init__(**kw)
         if kind not in ("jac", "herm"):
             raise ValueError(f"shape term {kind!r}: jac or herm")
@@ -847,8 +847,13 @@ class RunBShapeModel(Tracked):
         self.z_mean, self.z_std = _t(stats["mean"]), _t(stats["std"])
         self.psf_stats, self.band, self.pixel_scale = psf_stats, int(band_index), float(pixel_scale)
         self.lambda_replay, self.lambda_shape = float(lambda_replay), float(lambda_shape)
+        # min_resolution > 0: the shape term ignores the examples whose reference image (frozen B's prediction for
+        # jac, the teacher for herm) has a proxy resolution R = 1 - T_psf / T_obs below it (unresolved: the
+        # PSF-corrected ellipticity is a ratio of small numbers there, shape_proxy_check reports its derivatives)
+        self.min_resolution = float(min_resolution)
         self.seed_gen = keras.random.SeedGenerator(seed)
-        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "shape_d2", "shape_d1", "de_onestep_d2"])
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "shape_d2", "shape_d1", "de_onestep_d2",
+                             "shape_kept_d2"])
 
     @property
     def lambdas(self):
@@ -867,6 +872,15 @@ class RunBShapeModel(Tracked):
         img = (self.dec_r(z_raw, cond=cond) * self.scale_r)[..., self.band]
         P = sp.psf_cov_from_cond(cond, self.psf_stats, self.band, self.pixel_scale)
         return sp.ellipticity(img, P)
+
+    def keep_of(self, z_raw, cond):
+        # 1 for the examples the shape term uses, 0 for the unresolved ones (min_resolution), no gradient
+        from . import shape_proxy as sp
+        if self.min_resolution <= 0:
+            return ops.ones((ops.shape(z_raw)[0],))
+        img = (self.dec_r(z_raw, cond=cond) * self.scale_r)[..., self.band]
+        P = sp.psf_cov_from_cond(cond, self.psf_stats, self.band, self.pixel_scale)
+        return ops.stop_gradient(ops.cast(sp.resolution(img, P) >= self.min_resolution, "float32"))
 
     def _jvp(self, z_raw, dz, cond):
         import jax
@@ -902,16 +916,21 @@ class RunBShapeModel(Tracked):
             if self.kind == "jac":
                 hf = self.frozen.context(xin, cond=c, training=False)
                 zf = ops.stop_gradient(zt + (1.0 - t) * self.frozen.field(zt, t, hf))
-                de = self._jvp(zf * self.z_std + self.z_mean, zhat_raw - z1_raw, c)
-                out[f"shape_{name}"] = ops.mean(ops.sum(de * de, axis=-1))
+                zf_raw = zf * self.z_std + self.z_mean
+                de = self._jvp(zf_raw, zhat_raw - z1_raw, c)
+                keep = self.keep_of(zf_raw, c)
+                out[f"shape_{name}"] = ops.mean(keep * ops.sum(de * de, axis=-1))
             else:
                 from .shape_proxy import hermite_energy
                 f0, f1 = self.e_of(zhat_raw, c), ops.stop_gradient(self.e_of(z1_raw, c))
                 dz = z1_raw - zhat_raw
                 m0, m1 = self._jvp(zhat_raw, dz, c), self._jvp(z1_raw, dz, c)
-                out[f"shape_{name}"] = ops.mean(hermite_energy(f0, f1, m0, m1))
+                keep = self.keep_of(z1_raw, c)
+                out[f"shape_{name}"] = ops.mean(keep * hermite_energy(f0, f1, m0, m1))
                 if name == "d2":
                     out["de_onestep_d2"] = ops.sqrt(ops.mean(ops.sum((f0 - f1) ** 2, axis=-1)))
+            if name == "d2":
+                out["shape_kept_d2"] = ops.mean(keep)
         return out
 
     def terms(self, x, out):
