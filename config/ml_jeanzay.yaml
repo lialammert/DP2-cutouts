@@ -577,6 +577,8 @@ deblend:
   # against ngmix with each galaxy's own PSF (scripts/inspect/vis_psf_proxy_check.py).
   k1s: {kind: shape, lambda_morph: null, lambda_target_ratio: 0.5, calib_batches: 8, grad_monitor_every: 50,
         grad_monitor_batches: 1, ema: null, morph_min_snr: 20.0, morph_max_masked: 0.5, sigma_w: 6.0,
+        estimator: raw, vis_psf_file: null, morph_min_res: 0.0, per_half: false, lambda_target_morph_d2: 0.5,
+        lambda_target_morph_d1: 0.25,
         kl_warmup_frac: 0.0, d1_batch_size: 96,
         train: {gpus: 1, batch_size: 32, lr_scaling: none, learning_rate: 3.0e-5, warmup_frac: 0.0,
                 final_lr_frac: 0.1, train_steps: 300, updates_per_epoch: 100, early_stopping_patience: 5,
