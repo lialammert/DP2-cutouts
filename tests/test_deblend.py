@@ -2932,6 +2932,8 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert {"values_d2", "values_d1", "deriv_d2", "deriv_d1"} <= set(vchk["checks"])
         v2 = vchk["sets"]["d2_val"]
         assert "JAX mean PSF vs ngmix own PSF" in v2["values"]["all"] and "sign_agreement" in v2["derivatives"]["all"]
+        assert {"corr_ngmix_stable", "n_ngmix_stable"} <= set(v2["derivatives"]["supervised"])
+        assert (tmp_path / "vchk_pairs.npz").exists()
         # vis_raw_eval (2026-12-03, B-ES): raw VIS moments of the K1 decodings of the cached draws, paired noise
         spec = importlib.util.spec_from_file_location("vis_raw_eval", d_ / "vis_raw_eval.py")
         mods["vis_raw_eval"] = importlib.util.module_from_spec(spec)

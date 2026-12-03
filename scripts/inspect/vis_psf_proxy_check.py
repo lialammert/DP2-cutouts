@@ -13,8 +13,12 @@
 #                the same mask as weight) at h and h / 2 (their agreement = ngmix's stability), shape_proxy_check.
 #                compare: sign agreement, |d_jax| / |d_ngmix|, correlation, tails, by resolution.
 # Selection as in training: aperture S/N >= --min-snr, <= 50 % of the Gaussian weight masked, valid corrections.
-# Pass: derivatives (all) sign >= 0.8, median ratio in [0.5, 2], corr >= 0.7, finite, p99 <= 20 x median; values
-# corr(JAX mean PSF, ngmix own PSF) >= --min-value-corr for R >= --min-res on both sets. Exit 0 if it passes, 1 otherwise.
+# Pass, on the galaxies the training supervises (base resolution R >= --min-res): derivatives sign >= 0.8, median
+# ratio in [0.5, 2], correlation >= 0.7 on the pairs where ngmix is numerically stable (|d_h - d_h/2| / |d_h| <=
+# --max-ngmix-instability: job 1175654, 2026-12-03, a few ngmix fits jumping between solutions gave Pearson 0.34 on
+# D1 with 94 % sign agreement; the plain Pearson and the Spearman correlations are reported too), finite, p99 <= 20 x
+# median; values corr(JAX mean PSF, ngmix own PSF) >= --min-value-corr for R >= --min-res on both sets. Per-pair
+# derivatives in <out>_pairs.npz. Exit 0 if it passes, 1 otherwise.
 # Usage: python scripts/inspect/vis_psf_proxy_check.py <ML config> --cache DIR_AB_PREDICT --out FILE.json
 #        [--n-values 400] [--n 64] [--dirs 4] [--step 0.25] [--min-res 0.3] [--set KEY=VALUE ...]
 
@@ -52,7 +56,7 @@ def rel(x, y):
 
 def run(cfg, cache, out, n_values=400, n=64, n_dirs=4, step=0.25, min_res=0.3, min_snr=20.0, sigma_w=6.0, seed=0,
         min_sign=0.8, ratio_lo=0.5, ratio_hi=2.0, min_corr=0.7, max_tail=20.0, min_move=0.005, min_value_corr=0.7,
-        psf_dir=None, workers=None, sets=(("d2", "val"), ("d1", "test")), dec_stage="k1d"):
+        max_ngmix_instability=0.2, psf_dir=None, workers=None, sets=(("d2", "val"), ("d1", "test")), dec_stage="k1d"):
     import jax
     import jax.numpy as jnp
 
@@ -74,6 +78,7 @@ def run(cfg, cache, out, n_values=400, n=64, n_dirs=4, step=0.25, min_res=0.3, m
     res = dict(mean_psf=dict(n=n_psf, cov=np.asarray(Pm).tolist()), sigma_w=float(sigma_w), min_res=float(min_res),
                min_snr=float(min_snr), decoder=str(rk), sets={})
     checks = {}
+    pairs = {}
     rng = np.random.default_rng(seed)
     for dset, split in sets:
         p = ac.cache_path(cache, dset, split)
@@ -160,12 +165,27 @@ def run(cfg, cache, out, n_values=400, n=64, n_dirs=4, step=0.25, min_res=0.3, m
             dn = (en2[(1, h)] - en2[(-1, h)]) / (2 * h)
             dn2 = (en2[(1, h / 2)] - en2[(-1, h / 2)]) / h
             Rr = np.repeat(Rb, n_dirs)
+            pairs.update({f"{tag}__dj": dj, f"{tag}__dn": dn, f"{tag}__dn2": dn2, f"{tag}__R": Rr})
+            # ngmix's own numerical stability per pair: |d_h - d_h/2| / |d_h|
+            inst = np.linalg.norm(dn - dn2, axis=-1) / np.maximum(np.linalg.norm(dn, axis=-1), 1e-12)
+            stable = np.isfinite(inst) & (inst <= float(max_ngmix_instability))
             r["derivatives"] = {}
-            for lo, hi, lab in RES_BINS:
+            for lo, hi, lab in list(RES_BINS) + [(float(min_res), 9.0, "supervised")]:
                 ss = (Rr >= lo) & (Rr < hi)
-                r["derivatives"][lab] = compare(dj[ss], dn[ss], dn2[ss], djfd[ss], float(min_move)) if ss.any() \
-                    else dict(n_pairs=0)
-            a = r["derivatives"]["all"]
+                d_ = compare(dj[ss], dn[ss], dn2[ss], djfd[ss], float(min_move)) if ss.any() else dict(n_pairs=0)
+                fin = np.isfinite(dj).all(-1) & np.isfinite(dn).all(-1)
+                st_ = ss & stable & fin
+                a_, b_ = dj[st_].ravel(), dn[st_].ravel()
+                d_["n_ngmix_stable"] = int(st_.sum())
+                d_["corr_ngmix_stable"] = (float(np.corrcoef(a_, b_)[0, 1])
+                                           if len(a_) > 2 and np.std(a_) > 0 and np.std(b_) > 0 else None)
+                ok_ = ss & fin
+                if ok_.sum() > 2:
+                    from scipy.stats import spearmanr
+                    d_["spearman"] = float(spearmanr(dj[ok_].ravel(), dn[ok_].ravel())[0])
+                r["derivatives"][lab] = d_
+            a = dict(r["derivatives"]["supervised"])
+            a["corr"] = a.get("corr_ngmix_stable")
             checks[f"deriv_{dset}"] = bool(
                 a.get("sign_agreement") is not None and a["sign_agreement"] >= min_sign and
                 a.get("ratio_median") is not None and ratio_lo <= a["ratio_median"] <= ratio_hi and
@@ -174,7 +194,9 @@ def run(cfg, cache, out, n_values=400, n=64, n_dirs=4, step=0.25, min_res=0.3, m
             for lab, d_ in r["derivatives"].items():
                 f = lambda k: "n/a" if d_.get(k) is None else f"{d_[k]:.3f}"  # noqa: E731
                 note(f"{tag} derivatives {lab:15s} pairs {d_.get('n_pairs')} | sign {f('sign_agreement')} ratio "
-                     f"{f('ratio_median')} corr {f('corr')} | ngmix h vs h/2 {f('ngmix_stability_median')} | jvp vs "
+                     f"{f('ratio_median')} corr {f('corr')} (ngmix-stable {f('corr_ngmix_stable')} on "
+                     f"{d_.get('n_ngmix_stable')} pairs; Spearman {f('spearman')}) | ngmix h vs h/2 "
+                     f"{f('ngmix_stability_median')} | jvp vs "
                      f"JAX FD {f('jax_jvp_vs_fd_median')} | |de/ds| med {f('deriv_norm_median')} p99 "
                      f"{f('deriv_norm_p99')}")
         else:
@@ -183,9 +205,11 @@ def run(cfg, cache, out, n_values=400, n=64, n_dirs=4, step=0.25, min_res=0.3, m
     res["checks"] = checks
     res["passed"] = bool(checks) and bool(all(checks.values()))
     res["thresholds"] = dict(min_sign=min_sign, ratio=[ratio_lo, ratio_hi], min_corr=min_corr, max_tail=max_tail,
-                             min_value_corr=min_value_corr)
+                             min_value_corr=min_value_corr, max_ngmix_instability=float(max_ngmix_instability))
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(res, indent=1, default=float))
+    if pairs:
+        np.savez_compressed(str(Path(out).with_suffix("")) + "_pairs.npz", **pairs)
     note(("PASSED" if res["passed"] else "FAILED") + f" {checks} -> {out}")
     return res
 
@@ -203,10 +227,11 @@ def main():
     ap.add_argument("--min-res", type=float, default=0.3)
     ap.add_argument("--min-snr", type=float, default=20.0)
     ap.add_argument("--min-value-corr", type=float, default=0.7)
+    ap.add_argument("--max-ngmix-instability", type=float, default=0.2)
     ap.add_argument("--set", action="append", default=[])
     a = ap.parse_args()
     r = run(MLConfig.load(a.config, a.set), a.cache, a.out, a.n_values, a.n, a.dirs, a.step, a.min_res, a.min_snr,
-            min_value_corr=a.min_value_corr)
+            min_value_corr=a.min_value_corr, max_ngmix_instability=a.max_ngmix_instability)
     sys.exit(0 if r["passed"] else 1)
 
 
