@@ -59,7 +59,7 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
                      RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel,
                      k1d_grad_split, ClipHeads, RunBClipModel, RunBShapeModel, RunBESModel, K2FTModel,
-                     K1DShapeModel, k1s_grad_split)
+                     K1DShapeModel, k1s_grad_split, AttnCFMStudent, CentralClipHeads, RunBAttnModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
@@ -68,7 +68,7 @@ from .tracking import WandbLogger, images_enabled
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
                boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss",
                k1d="val_total_loss", bclip="val_cfm_d2", bjac="val_cfm_d2", bherm="val_cfm_d2", bes="val_cfm_d2",
-               k2f="val_nll", k1s="val_total_loss")
+               k2f="val_nll", k1s="val_total_loss", battn="val_cfm_d2")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -264,6 +264,11 @@ def load_c2_branches(cfg, d_c2, d, s_c2):
 
 
 def _cfm_student(m, d, stats):
+    if m.get("attention"):
+        # B-Attention (2026-12-03): B's student with the residual central attention
+        return AttnCFMStudent(d, m.get("context", 128), tuple(m.get("hidden", [128, 128])), stats,
+                              int(m.get("time_dim", 0)), str(m.get("encoder") or "conv"),
+                              key_dim=int(m.get("key_dim", 64)), name="student")
     return CFMStudent(d, m.get("context", 128), tuple(m.get("hidden", [128, 128])), stats,
                       int(m.get("time_dim", 0)), str(m.get("encoder") or "conv"), name="student")
 
@@ -291,7 +296,10 @@ def load_student(cfg, stage, d_run, d, s):
     else:
         st = _cfm_student(m, d, stats)
     st(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg), **kw)
-    st.load_weights(str(d_run / "student_best.weights.h5"))
+    # deblend.student_checkpoint (2026-12-03): best (the monitored validation's) or last (the last epoch's; EMA
+    # weights for the EMA runs): B-CLIP's best was its first epoch, its EMA still half B's weights
+    ck = str(cfg["deblend"].get("student_checkpoint") or "best")
+    st.load_weights(str(d_run / f"student_{ck}.weights.h5"))
     st.trainable = False
     return st
 
@@ -532,7 +540,7 @@ def val_noise(stage, s):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, 2)))
         return dict(d2=sp, d1=sp)
-    if stage in ("B", "c3", "b2", "b3", "boracle", "bclip", "bjac", "bherm", "bes"):
+    if stage in ("B", "c3", "b2", "b3", "boracle", "bclip", "bjac", "bherm", "bes", "battn"):
         M = int(m.get("val_triplets", 8))
         sp = dict(cfm_eps=("normal", (M, d)), cfm_u=("uniform", (M,)), cfm_z0=("normal", (M, d)))
         return dict(d2=sp, d1=sp)
@@ -560,14 +568,17 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
     geo = bool(s["model"].get("geometry"))
     # the whole D2 VIS scene (hrdata.d2_items: e_in = central + companion, foreign sources sky-filled): HR-VAE, K1'
     # (its D2 input) and B' (teacher_input scene: its D2 teacher targets K1'(whole blend))
-    hr = s["stage"] in ("hr1a", "k1d", "bclip", "k1s") or str(s["model"].get("teacher_input", "central")) == "scene"
+    hr = s["stage"] in ("hr1a", "k1d", "bclip", "k1s", "battn") or str(s["model"].get("teacher_input", "central")) == "scene"
     # B-CLIP (2026-12-03): the D2 loaders also give B's masked-central teacher input, the contrastive groups and the
     # validation views; the VIS scene with or without the foreign sources (deblend.bclip.mask_foreign, default false:
     # the whole scene, as the Rubin blend sees it)
-    clip = s["stage"] == "bclip"
+    clip = s["stage"] in ("bclip", "battn")
     # K2'-Shape / -Moments (2026-12-03): the catalogue S/N_i of every D1 example (the morphological term's selection)
     d1kw = dict(extra_meta=("snr_i",)) if s["stage"] == "k2f" else {}
     ckw = dict(clip=True, mask_foreign=bool(s["model"].get("mask_foreign", False))) if clip else {}
+    if s["stage"] == "battn":
+        # B-Attention-CLIP (2026-12-03): the individual recentred VIS views of the central and of its companion
+        ckw.update(cviews=True, view_half=int(s["model"].get("view_half", 31)))
     from . import geometry as geo_
     if which == "d1":
         cols = tuple(data.train_columns(cfg, "d1")) + (data.SHAPE_COLUMNS if shp else ()) + \
@@ -647,7 +658,7 @@ def build(cfg, stage, s, seed, deps):
     sr, se = stats["rubin"]["scale"], stats["euclid"]["scale"]
     d, m = s["d"], s["model"]
     frozen, subs = {}, {}
-    if stage in ("b2", "b3", "boracle", "norecon", "bclip", "bjac", "bherm", "bes"):
+    if stage in ("b2", "b3", "boracle", "norecon", "bclip", "bjac", "bherm", "bes", "battn"):
         # B2 / B3 (and B-Oracle, NoRecon-CFM: 2026-12-01) take B's architecture, data and validation settings from dbl3_runB's run.json (before the validation
         # draws are set: the same fixed triplets as B, so that its start validates exactly as B's best checkpoint)
         s_b = json.loads((deps["B"] / "run.json").read_text())["settings"]
@@ -851,6 +862,39 @@ def build(cfg, stage, s, seed, deps):
                               0.0 if lam is None else float(lam), float(m.get("fn_radius_px", 30.0)), seed=seed,
                               name="run_bclip")
         frozen, subs = dict(k1_encoder=enc, k1d_encoder=k1d), dict(student=student, clip_heads=heads)
+        s["latent_stats"] = stats_b
+        s["init_from_run"] = str(deps["B"])
+    elif stage == "battn":
+        # B-Attention / B-Attention-CLIP (2026-12-03, Anna): B's student from B's best checkpoint (backbone, embedding
+        # and field copied exactly) with the residual central attention (models.AttnCFMStudent, its output at zero:
+        # the start is B), trainable; B's settings, data, replay and targets (frozen K1 on the masked central); the
+        # contrastive heads on the attention's central representation and on the frozen K1' trunk's maps of the
+        # individual recentred VIS views (models.RunBAttnModel). lambda_cclip: 0 = B-Attention (the attention alone),
+        # null = calibrated once from the backbone gradient norms (lambda_target_ratio x |g_cfm| / |g_cclip|).
+        m["attention"] = True
+        enc = load_k1_encoder(cfg, deps["k1"], d)
+        k1d = load_k1_encoder(cfg, deps["k1d"], d)
+        stats_b = json.loads((deps["B"] / "latent_stats.json").read_text())
+        plain = _cfm_student(dict(m, attention=False), d, stats_b)
+        plain(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        plain.load_weights(str(deps["B"] / "student_best.weights.h5"))
+        student = _cfm_student(m, d, stats_b)
+        student(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg))
+        student.context.set_weights(plain.context.get_weights())
+        student.field.set_weights(plain.field.get_weights())
+        student.trainable = True
+        heads = CentralClipHeads(int(m.get("proj_dim", 128)), float(m.get("temperature", 0.07)), name="cclip_heads")
+        loaders = _loaders(cfg, s, replay, seed, noise=noise)
+        lam = m.get("lambda_cclip")
+        model = RunBAttnModel(enc, student, k1d.embed, heads, stats_b, float(m.get("lambda_replay", 1.0)),
+                              0.0 if lam is None else float(lam), float(m.get("fn_radius_px", 30.0)), seed=seed,
+                              active=lam is None or float(lam) != 0.0, name="run_battn")
+        x0_, _ = loaders[1][0]
+        if "d2_e_view_c" in x0_:
+            # the VIS head built on the views' shape before the first call (its variables before compilation)
+            heads(ops.zeros((1, int(m.get("context", 128)))), k1d.embed.trunk(ops.convert_to_tensor(
+                np.asarray(x0_["d2_e_view_c"])[:1])))
+        frozen, subs = dict(k1_encoder=enc, k1d_encoder=k1d), dict(student=student, cclip_heads=heads)
         s["latent_stats"] = stats_b
         s["init_from_run"] = str(deps["B"])
     elif stage in ("bjac", "bherm"):
@@ -1142,11 +1186,12 @@ def build(cfg, stage, s, seed, deps):
         write_json(Path(s["_run_dir"]) / "morph_check.json",
                    k1s_start_check(model, loaders[1], strict=bool(m.get("morph_check_strict", True))))
     aux_auto = stage in ("b2", "b3", "a2") or (stage == "bclip" and m.get("lambda_clip") is None) or \
+        (stage == "battn" and m.get("lambda_cclip") is None) or \
         (stage in ("bjac", "bherm") and m.get("lambda_shape") is None) or \
         (stage == "bes" and m.get("lambda_es") is None) or         (stage in ("k2f", "k1s") and m.get("lambda_morph") is None)
     if aux_auto:
         s["aux_init"] = aux_init(model, loaders[0], m, s.get("_run_dir"),
-                                 ridge=stage not in ("a2", "bclip", "bjac", "bherm", "bes", "k2f", "k1s"))
+                                 ridge=stage not in ("a2", "bclip", "bjac", "bherm", "bes", "k2f", "k1s", "battn"))
     src = init_dir(cfg, stage, s) if stage in ("rubin_vae", "k1", "c1") else None
     if src is not None:
         s["warm_start_check"] = {}
@@ -2062,7 +2107,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
         # Best checkpoint and early stopping count only once lambda_D1 is fixed.
         start_epoch = min(int(np.ceil((p["warm"] + p["measure"] + p["ramp"]) / spe)), max(epochs - 1, 0))
         extra.append(LambdaD1Protocol(tr, rd, p))
-    if stage in ("b2", "b3", "a2", "bclip", "bjac", "bherm", "bes", "k2f", "k1s"):
+    if stage in ("b2", "b3", "a2", "bclip", "bjac", "bherm", "bes", "k2f", "k1s", "battn"):
         extra.append(AuxGradMonitor(tr, rd, int(m.get("grad_monitor_every", 200)),
                                    int(m.get("grad_monitor_batches", 1))))
     ema = float(m["ema"]) if m.get("ema") else None
@@ -2098,7 +2143,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
           + (f", EMA {ema}" if ema else "") + "; parameters: "
           + ", ".join(f"{k} {int(v.count_params()):,}" for k, v in subs.items()), flush=True)
     model.compile(optimizer=opt)
-    if ema and stage in ("b2", "b3", "boracle", "norecon", "bclip") and not (rd / "ema_start_check.json").exists():
+    if ema and stage in ("b2", "b3", "boracle", "norecon", "bclip", "battn") and not (rd / "ema_start_check.json").exists():
         write_json(rd / "ema_start_check.json", ema_start_check(cfg, model, opt, deps["B"], s["d"], va,
                                                                  outputs=stage != "norecon"))
     if stage == "dvreal" and not (rd / "destandardisation_check.json").exists():
@@ -2132,7 +2177,8 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
                      dict(stage=stage, seed=seed_v, **{k: v for k, v in record.items() if k in ("train", "model",
                                                                                                 "schedule", "d")}),
                      preview=({k: v[:4] for k, v in va[0][0].items()} if images_enabled() else None))
-    raw = [RawValidation(va, int(m.get("raw_val_batches", 40)), subs, rd, m.get("raw_val_steps") or ())]         if ema and stage == "bclip" else []
+    raw = [RawValidation(va, int(m.get("raw_val_batches", 40)), subs, rd, m.get("raw_val_steps") or ())] \
+        if ema and stage in ("bclip", "battn") else []
     first = [GradNormLogger(rd)] + raw + [wb] + ([EMAValidation()] if ema else []) + extra
     cbs = callbacks(rd, subs, t["early_stopping_patience"], resumable, t.get("backup_every_steps"),
                     monitor=monitor, start_epoch=start_epoch, ema=(lambda: EMAWeights(opt)) if ema else None,

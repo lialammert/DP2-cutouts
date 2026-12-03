@@ -355,3 +355,36 @@ def sample_tril(mu, L, seed, k=None):
     B, d = ops.shape(mu)[0], ops.shape(mu)[1]
     eps = keras.random.normal((B, k, d), seed=seed)
     return mu[:, None, :] + ops.einsum("bij,bkj->bki", L, eps)
+
+
+class CentralAttention(keras.layers.Layer):
+    # B-Attention (2026-12-03, Anna): single-query attention over the spatial tokens of the Rubin backbone's feature
+    # map (8 x 8 x 128 = 64 tokens), a learnt positional embedding added to every token and one learnt query dedicated
+    # to the central (the stamp is centred on it; nothing about the neighbours is given):
+    #   t = tokens + pos;  a = softmax(q . (t W_k) / sqrt(key_dim)) over the 64 tokens;  c = sum a (t W_v)
+    #   delta = c W_o + b_o, W_o and b_o initialised at zero: the residual it adds to the embedding starts at 0, so the
+    #   model starts exactly as B; c is the central's representation (the contrastive anchor of B-Attention-CLIP).
+    # call(f (B, h, w, C)) -> (delta (B, dim), c (B, dim), a (B, h w)).
+    def __init__(self, dim=128, key_dim=64, **kw):
+        super().__init__(**kw)
+        self.dim, self.key_dim = int(dim), int(key_dim)
+
+    def build(self, input_shape):
+        n_tok, ch = int(input_shape[1]) * int(input_shape[2]), int(input_shape[3])
+        init = keras.initializers
+        self.pos = self.add_weight(shape=(n_tok, ch), initializer=init.RandomNormal(stddev=0.02), name="pos")
+        self.query = self.add_weight(shape=(self.key_dim,), initializer=init.RandomNormal(stddev=1.0), name="query")
+        self.wk = self.add_weight(shape=(ch, self.key_dim), initializer=init.GlorotUniform(), name="wk")
+        self.wv = self.add_weight(shape=(ch, self.dim), initializer=init.GlorotUniform(), name="wv")
+        self.wo = self.add_weight(shape=(self.dim, self.dim), initializer="zeros", name="wo")
+        self.bo = self.add_weight(shape=(self.dim,), initializer="zeros", name="bo")
+        super().build(input_shape)
+
+    def call(self, f):
+        sh = ops.shape(f)
+        t = ops.reshape(f, (sh[0], -1, sh[-1])) + self.pos[None]
+        k = ops.matmul(t, self.wk)
+        v = ops.matmul(t, self.wv)
+        a = ops.softmax(ops.matmul(k, self.query) / float(np.sqrt(self.key_dim)), axis=-1)
+        c = ops.sum(a[..., None] * v, axis=1)
+        return ops.matmul(c, self.wo) + self.bo, c, a

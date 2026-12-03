@@ -39,7 +39,7 @@ from keras import layers, ops
 from . import cfm
 from .layers import (INPUT_NORM, MLP, ConvDecoder, ConvEmbedder, DiagGaussianHead, FlatEmbedder,  # noqa: F401
                      LatentResBlock, MLPDiagGaussianHead, TriLGaussianHead, make_embedder, sample_diag, sample_tril,
-                     with_cond)
+                     with_cond, CentralAttention)
 from .likelihood import (chi2_per_pixel, diag_to_tril, energy_score, gaussian_nll, kl_diag_diag, kl_diag_std,
                          kl_tril_tril, pixel_energy_score)
 
@@ -768,6 +768,35 @@ class CFMStudent(keras.Model):
         return cfm.sample(self.field, h, k, nfe, method, seed, self.stats)
 
 
+class AttnCFMStudent(CFMStudent):
+    # B-Attention (2026-12-03, Anna): B's student (flat8 Rubin backbone, Dense(context) + PReLU, the PSF, the velocity
+    # field) with a residual central attention (layers.CentralAttention) on the backbone's 8 x 8 x 128 map:
+    #   h = [embedding(map) + delta(map), PSF]
+    # delta starts at zero (exactly B). The context keeps its 128 dimensions and the 18 PSF scalars; nothing else is
+    # given (no neighbour position or detection). embed() also returns the central representation c and the
+    # attention weights a (64 tokens).
+    def __init__(self, d=32, context=128, hidden=(128, 128), stats=None, time_dim=0, arch="flat8", key_dim=64, **kw):
+        super().__init__(d, context, hidden, stats, time_dim, arch, **kw)
+        self.attn = CentralAttention(int(context), int(key_dim), name="attn")
+
+    def embed(self, x_in, cond=None, training=False):
+        f = self.context.trunk(x_in)
+        base = self.context.head_of(f, None, training)
+        delta, c, a = self.attn(f)
+        return with_cond(base + delta, cond), c, a, base, delta
+
+    def call(self, x_in, cond=None, training=False):
+        h = self.embed(x_in, cond, training)[0]
+        if not self.field.built:
+            n = ops.shape(h)[0]
+            self.field(ops.zeros((n, self.field.d)), ops.zeros((n, 1)), h)
+        return h
+
+    def sample(self, x_in, cond, k, nfe, method, seed):
+        h = self.embed(x_in, cond, False)[0]
+        return cfm.sample(self.field, h, k, nfe, method, seed, self.stats)
+
+
 def _cfm_targets(out, name, x, p, training, stats, seed, mu, scale, tril=False):
     # Teacher targets of one half: one random draw (training, or validation without fixed draws), or the M fixed
     # triplets of the loader (validation: p + cfm_eps teacher noise, p + cfm_u, p + cfm_z0).
@@ -1055,6 +1084,157 @@ class RunBClipModel(Tracked):
     def loss_terms(self, x, out, training=False):
         t, g = self.terms(x, out)
         t["total_loss"] = g["cfm"] + self.lambda_clip * g["clip"]
+        return t
+
+
+class CentralClipHeads(keras.Model):
+    # B-Attention-CLIP (2026-12-03, Anna): the projections of the contrastive objective centred on the central.
+    #   Rubin  the central representation c of the attention (128) -> Dense 256, PReLU, Dense proj
+    #   VIS    the frozen K1' trunk's map of an individual recentred view (63 x 63 VIS px -> 8 x 8 x 128) ->
+    #          Conv 3x3 stride 2 128 -> 64, PReLU, Conv 3x3 64 -> 32, PReLU, flatten 512, Dense 256, PReLU, Dense proj
+    # both on the unit sphere; the learnt inverse temperature as ClipHeads (1 / 0.07, capped at 100).
+    def __init__(self, proj=128, temperature=0.07, **kw):
+        super().__init__(**kw)
+        L = keras.layers
+        self.r = [L.Dense(256), L.PReLU(), L.Dense(int(proj))]
+        self.e = [L.Conv2D(64, 3, strides=2, padding="same"), L.PReLU(shared_axes=[1, 2]),
+                  L.Conv2D(32, 3, padding="same"), L.PReLU(shared_axes=[1, 2]), L.Flatten(), L.Dense(256), L.PReLU(),
+                  L.Dense(int(proj))]
+        self.log_scale = self.add_weight(shape=(), initializer=keras.initializers.Constant(np.log(1.0 / temperature)),
+                                         name="log_scale")
+
+    rubin = lambda self, c: ClipHeads._run(self.r, c)  # noqa: E731
+    vis = lambda self, f: ClipHeads._run(self.e, f)  # noqa: E731
+
+    def scale(self):
+        return ops.exp(ops.minimum(self.log_scale, np.log(100.0)))
+
+    def call(self, c, f_e):
+        return self.rubin(c), self.vis(f_e)
+
+
+def central_clip_loss(z_r, z_c, z_o, scale, valid=None, own_ok=None):
+    # InfoNCE of the Rubin anchor of each blend i (its central representation) over the VIS candidates: the central
+    # views of every blend of the batch (positive: its own; the other scenes' centrals are negatives, except the false
+    # negatives of valid: overlapping cutouts, e.g. the same pair seen from its other member) and its OWN companion
+    # view (the hard negative; left out where own_ok is 0: no companion segment). -> (loss, top-1 accuracy, pair
+    # accuracy: sim(anchor, own central) > sim(anchor, own companion) over own_ok, mean margin of that pair)
+    lc = scale * ops.matmul(z_r, ops.transpose(z_c))                      # (B, B)
+    if valid is not None:
+        lc = ops.where(valid, lc, -1e9)
+    so, sc = ops.sum(z_r * z_o, axis=-1), ops.sum(z_r * z_c, axis=-1)     # own companion / own central similarity
+    ok = ops.ones_like(so) if own_ok is None else ops.cast(own_ok, so.dtype)
+    lo = ops.where(ok > 0, scale * so, -1e9)[:, None]
+    logits = ops.concatenate([lc, lo], axis=-1)
+    n = ops.shape(lc)[0]
+    lab = ops.arange(n)
+    loss = -ops.mean(ops.take_along_axis(ops.log_softmax(logits, axis=-1), lab[:, None], axis=-1))
+    acc = ops.mean(ops.cast(ops.equal(ops.argmax(logits, axis=-1), lab), "float32"))
+    nk = ops.maximum(ops.sum(ok), 1.0)
+    pair = ops.sum(ok * ops.cast(sc > so, "float32")) / nk
+    margin = ops.sum(ok * (sc - so)) / nk
+    return loss, acc, pair, margin
+
+
+class RunBAttnModel(Tracked):
+    # B-Attention / B-Attention-CLIP (2026-12-03, Anna): B fine-tuned from its best checkpoint with the residual
+    # central attention (AttnCFMStudent), B's objective and targets unchanged (frozen K1 on the masked central, D2 and
+    # the D1 replay), plus, for B-Attention-CLIP, lambda_cclip x an intra-scene contrastive term: anchor = the
+    # attention's central representation c of the Rubin blend (it also feeds the CFM through the residual);
+    # candidates = the VIS central view of the same scene (positive), the VIS companion view of the same scene (hard
+    # negative) and the central views of the other scenes of the batch. The VIS views are individual, recentred on
+    # their own source, 63 x 63 px, the other source replaced by sky, the same preprocessing and an all-ones validity
+    # channel (no mask geometry), read by the frozen K1' trunk and a trainable head (CentralClipHeads). D2 only.
+    #   L = CFM_D2 + lambda_replay CFM_D1 + lambda_cclip CCLIP_D2
+    # lambda_cclip = 0: B-Attention (the attention's architectural contribution alone; the contrastive metrics are
+    # still measured at validation, as a control). At inference: Rubin blend -> backbone + attention -> CFM -> K2;
+    # nothing from Euclid. Trackers of the attention: entropy (over log 64), mass on the 4 central tokens, and the
+    # residual's size |delta| / |embedding|.
+    main_term = "cfm"
+    aux_terms = ("cclip",)
+
+    # active: the contrastive term is computed in training (lambda_cclip null, to be calibrated, or non-zero); at
+    # lambda_cclip = 0 (B-Attention) only the validation measures it.
+    def __init__(self, k1_encoder, student, k1d_embed, heads, stats, lambda_replay=1.0, lambda_cclip=0.0,
+                 fn_radius_px=30.0, seed=0, active=True, **kw):
+        super().__init__(**kw)
+        self.active = bool(active)
+        self.teacher = k1_encoder
+        self.teacher.trainable = False
+        self.vis_trunk = k1d_embed
+        self.vis_trunk.trainable = False
+        self.student, self.heads = student, heads
+        self.lambda_replay, self.lambda_cclip = float(lambda_replay), float(lambda_cclip)
+        self.fn_radius_px = float(fn_radius_px)
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        self.setup_trackers(["total_loss", "cfm_d2", "cfm_d1", "cclip", "cclip_acc", "cclip_pair_acc",
+                             "cclip_margin", "cclip_scale", "cclip_own_ok", "attn_entropy", "attn_center",
+                             "attn_res_ratio"])
+
+    @property
+    def lambdas(self):
+        return dict(cclip=self.lambda_cclip)
+
+    def set_lambdas(self, lam):
+        self.lambda_cclip = float(lam["cclip"])
+
+    def grad_groups(self):
+        return dict(backbone=self.student.context.trainable_variables, attn=self.student.attn.trainable_variables,
+                    field=self.student.field.trainable_variables, cclip=self.heads.trainable_variables)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            t_in = x.get(p + "e_in_c", x[p + "e_in"])
+            mu, lv = self.teacher(t_in, training=False)
+            mu, lv = ops.stop_gradient(mu), ops.stop_gradient(lv)
+            h, c, a, base, delta = self.student.embed(x[p + side + "_in"], cond=x.get(p + side + "_psf"),
+                                                      training=training)
+            out[f"h_{name}"] = h
+            _cfm_targets(out, name, x, p, training, self.student.stats, self.seed_gen, mu, lv)
+            if name == "d2":
+                out["attn"], out["attn_base"], out["attn_delta"] = a, base, delta
+                use = (not training) or self.active
+                if use and p + "e_view_c" in x:
+                    out["z_r"] = self.heads.rubin(c)
+                    out["z_c"] = self.heads.vis(ops.stop_gradient(self.vis_trunk.trunk(x[p + "e_view_c"])))
+                    out["z_o"] = self.heads.vis(ops.stop_gradient(self.vis_trunk.trunk(x[p + "e_view_r"])))
+        return out
+
+    def terms(self, x, out):
+        t = {}
+        p2 = ""
+        for name, p, side in halves(x):
+            t[f"cfm_{name}"] = _cfm_loss(self.student.field, out, name, self.seed_gen)
+            if name == "d2":
+                p2 = p
+        cc = 0.0
+        if "z_r" in out:
+            g = x.get(p2 + "clip_grp")
+            valid = None if g is None else clip_valid_pairs(g, ops.cast(x[p2 + "clip_xy"], "float32"),
+                                                            self.fn_radius_px)
+            own = x.get(p2 + "view_ok")
+            cc, t["cclip_acc"], t["cclip_pair_acc"], t["cclip_margin"] = central_clip_loss(
+                out["z_r"], out["z_c"], out["z_o"], self.heads.scale(), valid, own)
+            t["cclip"], t["cclip_scale"] = cc, self.heads.scale()
+            t["cclip_own_ok"] = ops.mean(ops.cast(own, "float32")) if own is not None else ops.ones(())
+        if "attn" in out:
+            a = out["attn"]
+            n_tok = ops.shape(a)[-1]
+            t["attn_entropy"] = ops.mean(-ops.sum(a * ops.log(a + 1e-12), axis=-1)) / ops.log(
+                ops.cast(n_tok, "float32"))
+            side_ = int(round(float(np.sqrt(int(a.shape[-1])))))
+            cen = [r * side_ + col for r in (side_ // 2 - 1, side_ // 2) for col in (side_ // 2 - 1, side_ // 2)]
+            t["attn_center"] = ops.mean(ops.sum(ops.take(a, cen, axis=-1), axis=-1))
+            nb = ops.sqrt(ops.sum(out["attn_base"] ** 2, axis=-1) + 1e-12)
+            nd = ops.sqrt(ops.sum(out["attn_delta"] ** 2, axis=-1))
+            t["attn_res_ratio"] = ops.mean(nd / nb)
+        g_ = dict(cfm=t["cfm_d2"] + self.lambda_replay * t.get("cfm_d1", 0.0), cclip=cc)
+        return t, g_
+
+    def loss_terms(self, x, out, training=False):
+        t, g = self.terms(x, out)
+        t["total_loss"] = g["cfm"] + self.lambda_cclip * g["cclip"]
         return t
 
 

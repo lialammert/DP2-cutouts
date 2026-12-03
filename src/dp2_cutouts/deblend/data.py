@@ -645,13 +645,16 @@ class D2Batches(Batches):
     # D2 examples: Rubin blend X (input) and the masked Euclid central E_c (teacher input / likelihood target).
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("blend", "euclid"),
                  meta_columns=None, val_noise=None, shape_targets=False, geometry=False, pseudo=None, hr=False,
-                 clip=False, mask_foreign=None, **kw):
+                 clip=False, mask_foreign=None, cviews=False, view_half=31, **kw):
         self.st = Store(cfg.dataset_dir("d2"), meta_columns, shared=True)
         self.hr = bool(hr)                    # HR-VAE Stage 1A: the unmasked scene and its targets (hrdata.d2_items)
         # B-CLIP (2026-12-03): with hr, the masked central input kept as e_in_c (B's teacher input; e_in is the
         # scene), the (tract, patch) group and Rubin tract position of every row (false negatives of the contrastive
         # loss) and, for validation, the central-only and companion-only VIS views (e_in_conly, e_in_ronly)
         self.clip = bool(clip) and self.hr
+        # B-Attention-CLIP (2026-12-03): individual recentred VIS views of the central and of its companion
+        # (hrdata.single_views), in training and validation
+        self.cviews, self.view_half = bool(cviews) and self.hr, int(view_half)
         self.comp_xy = None
         # DebVAder-Real (2026-12-01): pseudo.PseudoCache of this split (x["pseudo"], x["pseudo_w"])
         self.pseudo = pseudo
@@ -747,6 +750,13 @@ class D2Batches(Batches):
                 if not self.train:
                     x["e_in_conly"] = self.prep.euclid_w(x["e_c"], x["e_c_w"], rng, filled=False)[0]
                     x["e_in_ronly"] = self.prep.euclid_w(x["e_r"], x["e_r_w"], rng, filled=False)[0]
+            if self.cviews:
+                vc, vr, ok = hrdata.single_views(x["e_c"][..., 0], x["e_r"][..., 0], x["e_r_w"][..., 0],
+                                                 x["e_scene_w"][..., 0], rng, self.view_half)
+                one = np.ones_like(vc)[..., None]
+                x["e_view_c"] = self.prep.euclid_w(vc[..., None], one, rng, filled=True)[0]
+                x["e_view_r"] = self.prep.euclid_w(vr[..., None], one, rng, filled=True)[0]
+                x["view_ok"] = ok.astype(np.float32)
         if self.pseudo is not None:
             # the pseudo-target (K2 frame) with the batch's D4 element; the blend's weights moved into the K2 frame by
             # +rc_offset (Rubin-centred input; the displacement turned with the same element)

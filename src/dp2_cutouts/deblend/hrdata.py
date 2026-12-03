@@ -162,3 +162,47 @@ def d1_items(x):
     x["e_c"], x["e_c_w"] = x["e_flux"], x["e_w"]
     x["e_r"], x["e_r_w"] = np.zeros_like(x["e_flux"]), x["e_w"]
     return x
+
+
+def single_views(e_c, e_r, r_w, scene_w, rng, half=31, min_pix=3):
+    # B-Attention-CLIP (2026-12-03, Anna): individual VIS views of the central and of its companion, each recentred on
+    # its own source and preprocessed the same way, so that neither the position in the stamp nor the masks tell them
+    # apart. e_c / e_r (B, n, n): the central-only / residual (companion) targets of d2_items (the other sources
+    # already replaced by sky blocks of the same stamp), r_w: the residual's weights (> 0 on the companion's segment),
+    # scene_w: the scene's weights (the sky level). Each view is the (2 half + 1)^2 window centred on its source:
+    # the stamp centre for the central, the flux-weighted centroid of the companion's segment (its pixel centroid
+    # when the flux is not positive) for the companion; pixels beyond the stamp are Gaussian sky noise at the stamp's
+    # median noise level. ok (B,): the companion view exists (at least min_pix segment pixels).
+    # -> (view_c, view_r (B, 2 half + 1, 2 half + 1), ok)
+    B, n, _ = e_c.shape
+    c0 = (n - 1) // 2
+    m = 2 * int(half) + 1
+    vc = np.zeros((B, m, m), np.float32)
+    vr = np.zeros((B, m, m), np.float32)
+    ok = np.zeros(B, bool)
+    yy, xx = np.indices((n, n))
+
+    def window(img, cy, cx, sig):
+        out = rng.normal(0.0, sig, size=(m, m)).astype(np.float32)
+        y0, x0 = cy - int(half), cx - int(half)
+        ys, ye, xs, xe = max(0, y0), min(n, y0 + m), max(0, x0), min(n, x0 + m)
+        if ye > ys and xe > xs:
+            out[ys - y0:ye - y0, xs - x0:xe - x0] = img[ys:ye, xs:xe]
+        return out
+
+    for i in range(B):
+        w = scene_w[i]
+        sig = float(1.0 / np.sqrt(np.median(w[w > 0]))) if (w > 0).any() else 0.0
+        vc[i] = window(e_c[i], c0, c0, sig)
+        seg = r_w[i] > 0
+        if seg.sum() >= int(min_pix):
+            f = np.where(seg, np.maximum(e_r[i], 0.0), 0.0)
+            if f.sum() > 0:
+                cy, cx = float((f * yy).sum() / f.sum()), float((f * xx).sum() / f.sum())
+            else:
+                cy, cx = float(yy[seg].mean()), float(xx[seg].mean())
+            vr[i] = window(e_r[i], int(round(cy)), int(round(cx)), sig)
+            ok[i] = True
+        else:
+            vr[i] = window(e_r[i], c0, c0, sig)
+    return vc, vr, ok

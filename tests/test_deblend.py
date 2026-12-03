@@ -3528,6 +3528,60 @@ def test_bprime_k1d_k2d_bd(cfg, tmp_path):
     raw["deblend"]["bclip"]["lambda_clip"] = 0.0
     rf = train.train(MLConfig(raw=raw, path=cfg.path), "bclip", max_steps=2)
     assert (rf / "DONE").exists() and not (rf / "aux_calibration.json").exists()
+    # B-Attention-CLIP / B-Attention (2026-12-03): B with a residual central attention (the start exactly B: the EMA
+    # start check), the intra-scene contrastive term on individual recentred VIS views; lambda calibrated, then 0
+    raw["deblend"]["runs"]["battn"] = "t_battnc"
+    raw["deblend"]["battn"] = dict(lambda_cclip=None, lambda_target_ratio=0.5, calib_batches=2, grad_monitor_every=1,
+                                   grad_monitor_batches=1, key_dim=16, proj_dim=16, view_half=15, raw_val_batches=1,
+                                   raw_val_steps=[1],
+                                   train=dict(batch_size=4, epochs=1, learning_rate=3e-5, warmup_frac=0.0))
+    ca = MLConfig(raw=raw, path=cfg.path)
+    ra = train.train(ca, "battn", max_steps=2)
+    assert (ra / "DONE").exists() and (ra / "cclip_heads_best.weights.h5").exists()
+    assert json.loads((ra / "ema_start_check.json").read_text())["exact"]
+    assert json.loads((ra / "aux_calibration.json").read_text())["lambdas"]["cclip"] > 0
+    hist = (ra / "history.csv").read_text().splitlines()[0].split(",")
+    assert {"cclip", "cclip_pair_acc", "attn_entropy", "attn_res_ratio", "val_cclip_acc", "val_cclip_pair_acc",
+            "val_attn_center", "raw_val_cclip_pair_acc"} <= set(hist)
+    assert json.loads((ra / "raw_val_steps.json").read_text())[0]["step"] == 1
+    sa = train.settings(ca, "battn")
+    sa["_run_dir"] = str(tmp_path / "a")
+    (tmp_path / "a").mkdir()
+    ma, (tra, vaa), _, _ = train.build(ca, "battn", sa, 0, {k: train.dep_dir(ca, k) for k in ("k1", "B", "k1d")})
+    xa, _ = tra[0]
+    vc, vr = np.asarray(xa["d2_e_view_c"]), np.asarray(xa["d2_e_view_r"])
+    assert vc.shape[1:] == (31, 31, 2) and vr.shape == vc.shape and np.all(vc[..., 1] == 1) and np.all(vr[..., 1] == 1)
+    assert "d2_view_ok" in xa and "d2_e_in_c" in xa
+    # the attention starts at zero: the student's embedding equals B's on the same input
+    sb = json.loads((train.dep_dir(ca, "B") / "run.json").read_text())["settings"]
+    ref = train.load_student(ca, "B", train.dep_dir(ca, "B"), raw["deblend"]["latent_dim"], sb)
+    hx = np.asarray(ma.student(xa["d2_x_in"], cond=xa.get("d2_x_psf")))
+    np.testing.assert_allclose(hx, np.asarray(ref(xa["d2_x_in"], cond=xa.get("d2_x_psf"))), rtol=0, atol=0)
+    # reloaded for inference as Run B (the attention student), the last-epoch checkpoint on request
+    s_a = json.loads((ra / "run.json").read_text())["settings"]
+    assert s_a["model"]["attention"]
+    raw2 = json.loads(json.dumps(raw))
+    raw2["deblend"]["student_checkpoint"] = "last"
+    st_a = train.load_student(MLConfig(raw=raw2, path=cfg.path), "B", ra, raw["deblend"]["latent_dim"], s_a)
+    aw = np.asarray(st_a.embed(xa["d2_x_in"], xa.get("d2_x_psf"))[2])
+    assert hasattr(st_a, "embed") and np.allclose(aw.sum(-1), 1.0, atol=1e-5)
+    # B-Attention: lambda 0, no calibration
+    raw["deblend"]["runs"]["battn"] = "t_battn"
+    raw["deblend"]["battn"]["lambda_cclip"] = 0.0
+    rb = train.train(MLConfig(raw=raw, path=cfg.path), "battn", max_steps=2)
+    assert (rb / "DONE").exists() and not (rb / "aux_calibration.json").exists()
+    # attention maps on the B' evaluation cache of this test
+    spec = importlib.util.spec_from_file_location("attention_maps", d_ / "attention_maps.py")
+    am = importlib.util.module_from_spec(spec)
+    sys.modules["attention_maps"] = am
+    try:
+        spec.loader.exec_module(am)
+        r_am = am.run(MLConfig(raw=raw, path=cfg.path), {"BAttC": "t_battnc", "BAtt": "t_battn"}, tmp_path / "bp_eval",
+                      n_random=2, n_hard=2, out=tmp_path / "am")
+    finally:
+        sys.modules.pop("attention_maps", None)
+    assert set(r_am["models"]) == {"BAttC", "BAtt"} and "companion_over_target_share" in r_am["models"]["BAtt"]["all"]
+    assert (tmp_path / "am" / "attention_maps_p1.png").exists()
 
 
 def test_flat_embedder_features_equal_call_and_clip_pairs():
