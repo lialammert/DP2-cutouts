@@ -1678,14 +1678,22 @@ def k2f_start_check(model, va, n_batches=4, strict=True):
         img = (model.decoder(z, cond=cond) * model.scale)[..., model.band]
         e, tr = sp.raw_ellipticity(img, mask, sw)
         return jnp.concatenate([e, jnp.log(jnp.maximum(tr, 1e-6))[:, None]], -1)
-    v = jnp.asarray(np.random.default_rng(0).normal(size=mu.shape).astype(np.float32))
+    # unit directions and central differences at h and h / 2, Richardson-extrapolated (4 d(h/2) - d(h)) / 3: the
+    # truncation error of a single difference is not the derivative's error (jobs 1165759 / 60 stopped on 0.103
+    # with a raw Gaussian direction of norm ~ 5.7 and h = 0.05)
+    v = np.random.default_rng(0).normal(size=mu.shape).astype(np.float32)
+    v = jnp.asarray(v / np.linalg.norm(v, axis=-1, keepdims=True))
     _, tj = jax.jvp(f, (mu,), (v,))
     hh = 0.05
-    fd = (np.asarray(f(mu + hh * v)) - np.asarray(f(mu - hh * v))) / (2 * hh)
+    fd1 = (np.asarray(f(mu + hh * v)) - np.asarray(f(mu - hh * v))) / (2 * hh)
+    fd2 = (np.asarray(f(mu + 0.5 * hh * v)) - np.asarray(f(mu - 0.5 * hh * v))) / hh
+    fd = (4.0 * fd2 - fd1) / 3.0
     tj = np.asarray(tj)
     nz = np.linalg.norm(tj, axis=-1) > 1e-6
     rel = np.linalg.norm(tj - fd, axis=-1)[nz] / np.linalg.norm(tj, axis=-1)[nz]
+    rel1 = np.linalg.norm(tj - fd1, axis=-1)[nz] / np.linalg.norm(tj, axis=-1)[nz]
     res["jvp_vs_fd_median"] = float(np.median(rel)) if nz.any() else None
+    res["jvp_vs_fd_single_h_median"] = float(np.median(rel1)) if nz.any() else None
     ok["moments_jvp"] = res["jvp_vs_fd_median"] is not None and res["jvp_vs_fd_median"] < 0.1
     out = model(x, training=False)
     obs = jnp.asarray(np.asarray(x["r_flux"]))
