@@ -2944,6 +2944,34 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         zv = np.load(fv)
         assert zv["d2_val__e_draws"].shape[1:] == (2, 2) and zv["d2_val__e_obs"].shape[1:] == (2,)
         assert zv["d1_val__e_draws_noisy"].shape == zv["d1_val__e_draws"].shape
+        # fisher_info (2026-12-04): stratified selection, Sérsic fits and Fisher matrices with the given PSFs, the
+        # K1-K2 latent Fisher with the partner's Sérsic marginalised, the analysis against B and NoRecon (mechanics
+        # only on the toy caches: random images, two LM iterations)
+        spec = importlib.util.spec_from_file_location("fisher_info", d_ / "fisher_info.py")
+        mods["fisher_info"] = importlib.util.module_from_spec(spec)
+        sys.modules["fisher_info"] = mods["fisher_info"]
+        spec.loader.exec_module(mods["fisher_info"])
+        fi = mods["fisher_info"]
+        st_f = (("d2", "val"), ("d1", "val"))
+        fo = tmp_path / "fisher"
+        fo.mkdir()
+        sel = fi.select(c2, tmp_path / "b", ev, fo, n_d2=4, n_d1=4, shapes_tag="", sets=st_f)
+        assert sel["d2_val"]["selected"] > 0 and sel["d1_val"]["selected"] > 0
+        fi.sersic(c2, tmp_path / "b", ev, fo, batch=4, n_iter_vis=2, n_iter=2, n_profile=2, n_iter_prof=2, sets=st_f)
+        zf = np.load(fo / "sersic_d2_val.npz")
+        assert zf["F6"].shape[-1] == 24 and zf["Fi"].shape[-1] == 14 and zf["F6_iso"].shape[-1] == 12
+        assert zf["F_vis"].shape[-1] == 7 and zf["theta_starts"].shape[1] == 4 and zf["F6"].dtype == np.float64
+        assert zf["profile_dchi2"].shape[1:] == (2, 4) and zf["poisson_slope"].shape[1] == 6
+        assert np.load(fo / "sersic_d1_val.npz")["F6"].shape[-1] == 12
+        fi.latent(c2, tmp_path / "b", ev, fo, batch=4, sets=st_f)
+        zl = np.load(fo / "latent_d2_val.npz")
+        dl = int(raw["deblend"]["latent_dim"])
+        assert zl["F_R"].shape[1:] == (dl, dl) and zl["F_Rp"].shape[1:] == (dl, 12) and zl["G_K2"].shape[1:] == (2, dl)
+        assert np.all(np.isfinite(zl["F_V"])) and np.allclose(zl["F_R"], np.swapaxes(zl["F_R"], 1, 2), rtol=1e-6)
+        rep = fi.analyse(c2, tmp_path / "b", ev, fo, shapes_tag="", norecon=tmp_path / "n", sets=st_f, min_n=2)
+        R2 = rep["sets"]["d2_val"]
+        assert "sigma_unknown6" in R2["strata"]["all"] and "D_blend_6" in R2["strata"]["all"] and "latent" in R2
+        assert "B_error_over_expected" in R2["latent"] and (fo / "fisher_report.md").exists()
         # psf_eval --redecode-teacher and k2_recon_eval (2026-12-03, K2'-Shape / -Moments): the teacher decoded again
         res_r = mods["psf_eval"].run(c2, tmp_path / "b", k_draws=2, estimators=("ngmix",), workers=1,
                                      out=tmp_path / "psf_bench", sets=(("d2", "val"), ("d1", "val")), tag="R",
@@ -3861,6 +3889,57 @@ def test_raw_morph_excludes_masked_pixels():
     assert np.all(np.asarray(lo[1]) == 0.0)
     g = jax.grad(lambda p: jnp.sum(raw_morph(p, jnp.asarray(obs * 1e-4), jnp.asarray(w), 6.0)[0]))(pred)
     assert np.all(np.isfinite(np.asarray(g))) and float(np.abs(np.asarray(g)).max()) == 0.0
+
+
+def test_fisher_sersic_mixture_render_and_bounds():
+    # fisher.py (2026-12-04): the Gaussian mixture reproduces the Sérsic enclosed light; the rendering keeps flux and
+    # centroid; the generalised Schur complement handles a singular nuisance block exactly and an unidentifiable e
+    # gives an infinite bound; the Cramér-Rao bound matches the scatter of the LM fits over noise realisations
+    import jax
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend import fisher as fz
+    from dp2_cutouts.deblend.shapes import gaussian_psf_image
+    T = fz.sersic_table()
+    r = np.concatenate([[0.0], np.logspace(-4, np.log10(fz.R_TRUNC), 1500)])
+    for n in (0.5, 1.0, 4.0, 6.0):
+        L = fz._enclosed(fz.sersic_profile(n, r), r)
+        assert np.max(np.abs(fz.mog_enclosed(n, r, T) - L / L[-1])) < 0.005
+    # Schur complement: a nuisance that never touches the data (zero row) and an e that is not identifiable
+    F = np.diag([4.0, 9.0, 0.0])
+    F[0, 1] = F[1, 0] = 1.0
+    I = fz.marginal_info(F, [0])
+    assert I[0, 0] == pytest.approx(4.0 - 1.0 / 9.0)
+    s_, _ = fz.crb(fz.marginal_info(np.array([[1.0, 1.0], [1.0, 1.0]]), [0, 1]))
+    assert np.all(np.isinf(s_))
+    with jax.experimental.enable_x64(True):
+        Tj = jnp.asarray(T)
+        n_pix = 25
+        ker = gaussian_psf_image(1.5, 0.0, 0.0, n=15)
+        N = fz.pad_size(n_pix, 15)
+        ph = jnp.asarray(fz.psf_hat(ker, N)[None])
+        th = jnp.asarray([[12.3, 11.8, np.log(2.0), 1.2, 0.3, -0.15, 900.0]])
+        img = np.asarray(fz.render(th, ph, n_pix, Tj))
+        yy, xx = np.mgrid[:n_pix, :n_pix]
+        assert img.sum() == pytest.approx(900.0, rel=0.01)
+        assert (img[0] * xx).sum() / img.sum() == pytest.approx(12.3, abs=0.02)
+        sig = 4.0
+        w = np.full((1, n_pix, n_pix), 1.0 / sig ** 2)
+        Fm = np.asarray(fz.fisher(th, jnp.asarray(w), ph, n_pix, Tj))
+        s_e, _ = fz.crb(fz.marginal_info(Fm, [4, 5]))
+        lo, hi = fz.boxes(np.asarray(th), 3.0, np.log(0.15), np.log(25.0))
+        fit = jax.jit(jax.vmap(lambda t0, d: fz.lm_fit(t0, d, jnp.asarray(w), ph, jnp.ones(th.shape, bool),
+                                                       jnp.asarray(lo), jnp.asarray(hi), n_pix, Tj, n_iter=25)))
+        rng = np.random.default_rng(0)
+        R = 48
+        D = img[None] + rng.normal(size=(R,) + img.shape) * sig
+        t0 = np.repeat(np.asarray(th)[None], R, 0)
+        t0[:, :, 4:6] *= 0.5
+        out, c2, _ = fit(jnp.asarray(t0), jnp.asarray(D))
+        out = np.asarray(out)
+        assert np.median(np.asarray(c2)) / (n_pix * n_pix) == pytest.approx(1.0, abs=0.15)
+        ratio = out[:, 0, 4:6].std(0) / s_e
+        assert np.all((ratio > 0.65) & (ratio < 1.5)), ratio
 
 
 def test_psf_corrected_masked():
