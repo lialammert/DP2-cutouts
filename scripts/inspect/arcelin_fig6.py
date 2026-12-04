@@ -103,7 +103,7 @@ def bins_of(x, d):
     return out
 
 
-def run(eval_dir, models, out=None, draw=0, target_snr=False, digitized=None):
+def run(eval_dir, models, out=None, draw=0, target_snr=False, digitized=None, panel=None):
     eval_dir = Path(eval_dir)
     od = Path(out or eval_dir / "arcelin_fig6")
     od.mkdir(parents=True, exist_ok=True)
@@ -145,9 +145,9 @@ def run(eval_dir, models, out=None, draw=0, target_snr=False, digitized=None):
         import pandas as pd
         dig = pd.read_csv(digitized)
     figure(data, od / ("arcelin_fig6_target_snr" if target_snr else "arcelin_fig6"), target_snr, dig)
-    first = next(iter(data))
-    single(data[first], first, od / ("arcelin_fig6a_snr_target_snr" if target_snr else "arcelin_fig6a_snr"), target_snr,
-           dig)
+    name, cal = (panel or f"{next(iter(data))}:none,model").split(":")
+    single(data[name], name, cal.split(","),
+           od / ("arcelin_fig6a_snr_target_snr" if target_snr else "arcelin_fig6a_snr"), target_snr, dig)
     f = od / ("arcelin_fig6_target_snr.json" if target_snr else "arcelin_fig6.json")
     f.write_text(json.dumps(res, indent=1, default=float))
     print(f"-> {f}", flush=True)
@@ -224,9 +224,10 @@ def figure(data, stem, target_snr, dig=None):
     plt.close(fig)
 
 
-def single(model, name, stem, target_snr, dig=None):
-    # their panel as it is (Fig. 6a, S/N): one column, their LSST ugrizy (digitised) next to our model before and
-    # after its calibration (reference: the observed VIS of the central)
+def single(model, name, cals, stem, target_snr, dig=None):
+    # their panel as it is (Fig. 6a, S/N): one column, their LSST ugrizy (digitised) next to one of our models, with the
+    # calibrations asked (none / common / model; reference: the observed VIS of the central); calibrated series start at
+    # S/N 20 (the calibration is fitted there only), the range below shaded
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -236,10 +237,11 @@ def single(model, name, stem, target_snr, dig=None):
         series.append(("Arcelin+21, LSST ugrizy (digitised)", "#6b7280",
                        [dict(lo=r["lo"], hi=r["hi"], **{k: r[k] for k in ("p2", "p16", "median", "p84", "p98")})
                         for _, r in dig.iterrows()]))
-    for lab, txt, c in ((COLUMNS[0][2], f"{name}, uncalibrated", COLORS[0]),
-                        (COLUMNS[2][2], f"{name}, model calibration", COLORS[1])):
+    txts = dict(none="uncalibrated", common="common calibration", model="model calibration")
+    for k, cal in enumerate(cals):
+        lab = next(c[2] for c in COLUMNS if c[0] == "vis" and c[1] == cal)
         if lab in cols:
-            series.append((txt, c, bins_of(x, cols[lab]["one"])))
+            series.append((f"{name}, {txts[cal]}", COLORS[k], bins_of(x, cols[lab]["one"])))
     fig, (a0, a1, a2) = plt.subplots(3, 1, figsize=(6.0, 7.4), sharex=True,
                                      gridspec_kw=dict(height_ratios=(1, 2.6, 1.3), hspace=0.05))
     a0.hist(np.clip(x[np.isfinite(x)], 3, 2999), bins=np.logspace(np.log10(3), np.log10(3000), 40), color="#9aa3ad")
@@ -265,10 +267,16 @@ def single(model, name, stem, target_snr, dig=None):
     for a in (a1, a2):
         a.axhline(0, color="k", lw=0.6)
         a.grid(axis="y", lw=0.3, alpha=0.5)
+    if any(c != "none" for c in cals):
+        for a in (a0, a1, a2):
+            a.axvspan(3, 20, color="#9aa3ad", alpha=0.12, lw=0)
+        a1.text(0.02, 0.03, "S/N < 20: no calibration (fitted at S/N >= 20 only)", fontsize=6.5, ha="left",
+                va="bottom", transform=a1.transAxes)
     a1.set_ylim(-0.6, 0.5)
     a1.set_ylabel(r"$\Delta|e|$,  $|e| = (a-b)/(a+b)$")
     a2.set_ylabel("median")
-    a2.set_ylim(-0.35, 0.06)
+    lows = [bb["median"] for _, _, b in series for bb in b if np.isfinite(bb["median"])]
+    a2.set_ylim(min(-0.1, min(lows, default=0) - 0.03), 0.06)
     a2.set_xscale("log")
     a2.set_xlim(3, 3000)
     a2.set_xlabel("S/N of the target (central share of S/N_i)" if target_snr else "S/N_i (DP2 cModel of the blend)")
@@ -288,8 +296,9 @@ def main():
     ap.add_argument("--target-snr", action="store_true")
     ap.add_argument("--digitized")
     ap.add_argument("--out")
+    ap.add_argument("--panel", help="NAME:CAL[,CAL] for the single panel (CAL none|common|model), e.g. \"B':model\"")
     a = ap.parse_args()
-    run(a.eval, dict(p.split("=", 1) for p in a.models.split(",")), a.out, a.draw, a.target_snr, a.digitized)
+    run(a.eval, dict(p.split("=", 1) for p in a.models.split(",")), a.out, a.draw, a.target_snr, a.digitized, a.panel)
 
 
 if __name__ == "__main__":
