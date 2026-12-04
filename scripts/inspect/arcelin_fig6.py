@@ -103,7 +103,7 @@ def bins_of(x, d):
     return out
 
 
-def run(eval_dir, models, out=None, draw=0, target_snr=False, digitized=None, panel=None):
+def run(eval_dir, models, out=None, draw=0, target_snr=False, digitized=None, panel=None, split="d2_val"):
     eval_dir = Path(eval_dir)
     od = Path(out or eval_dir / "arcelin_fig6")
     od.mkdir(parents=True, exist_ok=True)
@@ -118,7 +118,12 @@ def run(eval_dir, models, out=None, draw=0, target_snr=False, digitized=None, pa
     data = {}
     for name, tag in models.items():
         sh = load(eval_dir / f"shapes_eval_{tag}.npz")
-        d2, d1 = sh["d2_val"], sh.get("d1_test")
+        d2, d1 = sh[split], sh.get("d1_test")
+        if split == "d1_test":
+            # the calibrations are fitted on one half of D1 (calibrations, seed 1): D1 is evaluated on the other half
+            n = len(d1["snr_i"])
+            ev = ~(np.random.default_rng(1).permutation(n) < n // 2)
+            d2 = {k: (v[ev] if np.ndim(v) and len(v) == n else v) for k, v in d1.items()}
         key = next(k for k in d2 if k.startswith("rubin_") and k.endswith("_ngmix") and k not in
                    ("rubin_obs_ngmix", "rubin_teacher_ngmix"))
         snr, rv = d2["snr_i"].astype(float), d2["resolution_vis"].astype(float)
@@ -144,11 +149,12 @@ def run(eval_dir, models, out=None, draw=0, target_snr=False, digitized=None, pa
     if digitized and Path(digitized).exists():
         import pandas as pd
         dig = pd.read_csv(digitized)
-    figure(data, od / ("arcelin_fig6_target_snr" if target_snr else "arcelin_fig6"), target_snr, dig)
+    sfx = ("_target_snr" if target_snr else "") + ("" if split == "d2_val" else "_" + split.split("_")[0])
+    figure(data, od / f"arcelin_fig6{sfx}", target_snr, dig)
     name, cal = (panel or f"{next(iter(data))}:none,model").split(":")
-    single(data[name], name, cal.split(","),
-           od / ("arcelin_fig6a_snr_target_snr" if target_snr else "arcelin_fig6a_snr"), target_snr, dig)
-    f = od / ("arcelin_fig6_target_snr.json" if target_snr else "arcelin_fig6.json")
+    single(data[name], name, cal.split(","), od / f"arcelin_fig6a_snr{sfx}", target_snr, dig,
+           blend=split == "d2_val")
+    f = od / f"arcelin_fig6{sfx}.json"
     f.write_text(json.dumps(res, indent=1, default=float))
     print(f"-> {f}", flush=True)
     return res
@@ -224,7 +230,7 @@ def figure(data, stem, target_snr, dig=None):
     plt.close(fig)
 
 
-def single(model, name, cals, stem, target_snr, dig=None):
+def single(model, name, cals, stem, target_snr, dig=None, blend=True):
     # their panel as it is (Fig. 6a, S/N): one column, their LSST ugrizy (digitised) next to one of our models, with the
     # calibrations asked (none / common / model; reference: the observed VIS of the central); calibrated series start at
     # S/N 20 (the calibration is fitted there only), the range below shaded
@@ -279,7 +285,8 @@ def single(model, name, cals, stem, target_snr, dig=None):
     a2.set_ylim(min(-0.1, min(lows, default=0) - 0.03), 0.06)
     a2.set_xscale("log")
     a2.set_xlim(3, 3000)
-    a2.set_xlabel("S/N of the target (central share of S/N_i)" if target_snr else "S/N_i (DP2 cModel of the blend)")
+    a2.set_xlabel("S/N of the target (central share of S/N_i)" if target_snr else
+                  "S/N_i (DP2 cModel of the blend)" if blend else "S/N_i (DP2 cModel, isolated galaxies D1)")
     a2.legend(fontsize=7, frameon=False, loc="lower right")
     a1.text(0.02, 0.97, "boxes: +-1 sigma, whiskers: +-2 sigma; ours: ref. observed VIS, one draw per galaxy",
             fontsize=6.5, ha="left", va="top", transform=a1.transAxes)
@@ -296,9 +303,11 @@ def main():
     ap.add_argument("--target-snr", action="store_true")
     ap.add_argument("--digitized")
     ap.add_argument("--out")
+    ap.add_argument("--set", default="d2_val", choices=("d2_val", "d1_test"),
+                    help="d1_test: the half of D1 not used by the calibrations")
     ap.add_argument("--panel", help="NAME:CAL[,CAL] for the single panel (CAL none|common|model), e.g. \"B':model\"")
     a = ap.parse_args()
-    run(a.eval, dict(p.split("=", 1) for p in a.models.split(",")), a.out, a.draw, a.target_snr, a.digitized, a.panel)
+    run(a.eval, dict(p.split("=", 1) for p in a.models.split(",")), a.out, a.draw, a.target_snr, a.digitized, a.panel, a.set)
 
 
 if __name__ == "__main__":
