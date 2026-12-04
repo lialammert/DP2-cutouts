@@ -31,6 +31,10 @@
 #            fitted Rubin Sérsic (12 parameters), the cross terms F_Rp, F_pp (its marginalisation); the gradients of
 #            the decoded ellipticities (K1: raw VIS moments, vis_raw_eval's convention; K2: the PSF-corrected Rubin i
 #            moments with the true i kernel, shape_proxy); B's draws z_B (mean, covariance), the teacher's variance.
+#   vispt    (after sersic and latent, not in `all`; 2026-12-04, no new Rubin fit) at the VIS point (VIS morphology,
+#            Rubin fluxes refitted linearly per band): chi2 per band on all pixels and on the central's pixels against
+#            the MLE's and the null model's, the isolated central's Fisher matrices; then the latent step again with
+#            the D2 partner's Jacobian at its VIS point (latent_vispt_d2_*.npz). Analysed by fisher_vispt.py.
 #   analyse  (CPU) Cramér-Rao bounds on e1 / e2 of the central: isolated (its own photon noise only), neighbours known
 #            (observed variance, the neighbours' parameters fixed), neighbours unknown (all marginalised), six bands
 #            and i; the degradation factors; n fixed (model dependence); identifiability (infinite bounds are counted,
@@ -482,7 +486,95 @@ def _sersic(cfg, cache, psf_dir, out, batch, n_iter_vis, n_iter, n_profile, n_it
 
 
 # ----------------------------------------------------------------------------- latent
-def latent(cfg, cache, psf_dir, out, batch=16, sets=SETS):
+# ----------------------------------------------------------------------------- vispt
+def vispt(cfg, cache, psf_dir, out, batch=16, sets=SETS):
+    with x64():
+        return _vispt(cfg, cache, psf_dir, out, batch, sets)
+
+
+def _vispt(cfg, cache, psf_dir, out, batch, sets):
+    # No new Rubin fit (2026-12-04, Anna): at the VIS point of the sersic step (theta_vispt: the VIS morphology mapped
+    # to Rubin pixels, the six band fluxes of every source refitted linearly on the Rubin data), against the Rubin MLE
+    # (theta) for reference, per band:
+    #   chi2 on every valid pixel and on the central's pixels (per-pixel S/N of the central's VIS-point model > 1), the
+    #   null chi2 there (no model: sum w d^2, the signal the model has to explain);
+    #   the isolated central's Fisher matrices AT THE VIS POINT (six bands, i alone), the variance without the
+    #   partner's photon noise (slope of the variance plane on the VIS-point model light, as in sersic).
+    import jax
+    import jax.numpy as jnp
+
+    from dp2_cutouts.deblend import fisher as fz
+    T = jnp.asarray(fz.sersic_table())
+    rk, _, R, _ = psf_index(psf_dir, sets)
+    kern_all = np.asarray(R["kernel"])
+    res = {}
+    for dset, sp in sets:
+        name = f"{dset}_{sp}"
+        fs = out / f"sersic_{name}.npz"
+        c = load_cache(cache, dset, sp)
+        if c is None or not fs.exists():
+            continue
+        s = np.load(fs)
+        idx, rows = s["idx"].astype(int), s["rows"].astype(np.int64)
+        S = s["theta"].shape[1]
+        n_r = c["rubin_obs"].shape[1]
+        kr = kern_all[[rk[(name, int(r_))] for r_ in rows]].astype(np.float64)
+        N_r = fz.pad_size(n_r, kr.shape[-1])
+        fish_r = jax.jit(jax.vmap(lambda t, w, ph: fz.fisher(t, w, ph, n_r, T)))
+        rend_r = jax.jit(jax.vmap(lambda t, ph: fz.render(t, ph, n_r, T)))
+        ji = jnp.asarray(np.r_[np.arange(6), 6 + IB])
+        acc = {}
+
+        def put(k, v):
+            acc.setdefault(k, []).append(np.asarray(v))
+        for a in range(0, len(idx), batch):
+            ii = idx[a:a + batch]
+            B = len(ii)
+            d = np.stack([np.moveaxis(np.nan_to_num(c["rubin_obs"][i].astype(np.float64)), -1, 0) for i in ii])
+            w = np.stack([np.moveaxis(np.nan_to_num(c["rubin_w"][i].astype(np.float64)), -1, 0) for i in ii])
+            w = np.where(np.isfinite(d) & (w > 0), w, 0.0)
+            ph = jnp.asarray(np.stack([np.stack([fz.psf_hat(kr[a + j, b], N_r) for b in range(6)]) for j in range(B)]))
+            th_vp, th_ml = s["theta_vispt"][a:a + B], s["theta"][a:a + B]
+            m_vp, m_ml = np.asarray(rend_r(jnp.asarray(th_vp), ph)), np.asarray(rend_r(jnp.asarray(th_ml), ph))
+            m_c = np.asarray(rend_r(jnp.asarray(th_vp[:, :1]), ph))
+            src = (m_c * np.sqrt(w) > 1.0) & (w > 0)
+            ax = (-2, -1)
+            put("chi2_band_vispt", (w * (d - m_vp) ** 2).sum(ax))
+            put("chi2_band_mle", (w * (d - m_ml) ** 2).sum(ax))
+            put("npix_band", (w > 0).sum(ax))
+            put("chi2_src_vispt", (src * w * (d - m_vp) ** 2).sum(ax))
+            put("chi2_src_mle", (src * w * (d - m_ml) ** 2).sum(ax))
+            put("chi2_src_null", (src * w * d ** 2).sum(ax))
+            put("npix_src", src.sum(ax))
+            if S == 2:
+                var = np.where(w > 0, 1.0 / np.maximum(w, 1e-300), 0.0)
+                m_p = np.asarray(rend_r(jnp.asarray(th_vp[:, 1:]), ph))
+                slope = np.stack([fz.poisson_slope(var[j], m_vp[j], w[j] > 0) for j in range(B)])
+                v_iso = np.maximum(var - slope[:, :, None, None] * np.clip(m_p, 0, None), 0.5 * var)
+                w_iso = np.where(w > 0, 1.0 / np.maximum(v_iso, 1e-300), 0.0)
+                put("poisson_slope_vispt", slope)
+            else:
+                w_iso = w
+            tc = jnp.asarray(th_vp[:, :1])
+            wi = jnp.asarray(w_iso)
+            put("F6_iso_vispt", np.asarray(fish_r(tc, wi, ph)))
+            put("Fi_iso_vispt", np.asarray(fish_r(tc[:, :, ji], wi[:, IB:IB + 1], ph[:, IB:IB + 1])))
+            put("idx", ii)
+            put("rows", rows[a:a + B])
+            note(f"vispt {name}: {min(a + batch, len(idx))}/{len(idx)}")
+        r = {k: np.concatenate(v) for k, v in acc.items()}
+        f = out / f"vispt_{name}.npz"
+        np.savez_compressed(f, **r)
+        res[name] = dict(n=int(len(r["idx"])), file=str(f), chi2_dof_vispt_median=float(np.median(
+            r["chi2_band_vispt"].sum(1) / np.maximum(r["npix_band"].sum(1), 1))), chi2_src_dof_vispt_median_i=float(
+            np.median(r["chi2_src_vispt"][:, IB] / np.maximum(r["npix_src"][:, IB], 1))))
+        note(f"-> {f}: {res[name]}")
+    return res
+
+
+def latent(cfg, cache, psf_dir, out, batch=16, sets=SETS, partner="theta", tag=""):
+    # partner: the sersic parameters of the D2 partner whose Jacobian is marginalised ("theta": the Rubin MLE;
+    # "theta_vispt": the VIS point, 2026-12-04); tag: suffix of the output (latent<tag>_<set>.npz)
     import jax
     import jax.numpy as jnp
 
@@ -570,7 +662,7 @@ def latent(cfg, cache, psf_dir, out, batch=16, sets=SETS):
             put("e_K1", e0[:, :2])
             put("e_K2", e0[:, 2:])
             if dset == "d2":
-                th_p = s["theta"][a:a + B, 1:2]                                            # the partner (6 bands)
+                th_p = s[partner][a:a + B, 1:2]                                            # the partner (6 bands)
                 ph = np.stack([np.stack([fz.psf_hat(kr[a + j, b], N_r) for b in range(6)]) for j in range(B)])
                 Jp = np.asarray(fish_p(jnp.asarray(th_p, jnp.float32), jnp.asarray(ph.astype(np.complex64))))
                 Jp = np.moveaxis(Jp, 1, -2)                                             # (B, n, n, 6, P)
@@ -587,7 +679,7 @@ def latent(cfg, cache, psf_dir, out, batch=16, sets=SETS):
             put("rows", c["rows"][ii])
             note(f"latent {name}: {min(a + batch, len(idx))}/{len(idx)}")
         r = {k: np.concatenate(v) for k, v in acc.items()}
-        f = out / f"latent_{name}.npz"
+        f = out / f"latent{tag}_{name}.npz"
         np.savez_compressed(f, **r)
         res[name] = dict(n=int(len(r["idx"])), file=str(f))
         note(f"-> {f}")
@@ -1062,7 +1154,7 @@ def main():
     from dp2_cutouts.mlconfig import MLConfig
     ap = argparse.ArgumentParser()
     ap.add_argument("config")
-    ap.add_argument("step", choices=("select", "sersic", "latent", "analyse", "all"))
+    ap.add_argument("step", choices=("select", "sersic", "latent", "analyse", "all", "vispt"))
     ap.add_argument("--cache", required=True)
     ap.add_argument("--psf-dir")
     ap.add_argument("--shapes-tag", default="B16F")
@@ -1083,6 +1175,11 @@ def main():
         sersic(cfg, a.cache, pdir, out, a.batch, n_profile=a.n_profile)
     if a.step in ("latent", "all"):
         latent(cfg, a.cache, pdir, out, a.batch)
+    if a.step == "vispt":
+        # no new Rubin fit: the VIS point's chi2 and isolated Fisher, the latent with the partner at its VIS point
+        vispt(cfg, a.cache, pdir, out, a.batch)
+        latent(cfg, a.cache, pdir, out, a.batch, sets=tuple(s_ for s_ in SETS if s_[0] == "d2"),
+               partner="theta_vispt", tag="_vispt")
     if a.step in ("analyse", "all"):
         analyse(cfg, a.cache, pdir, out, a.shapes_tag, a.norecon)
 

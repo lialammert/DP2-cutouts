@@ -3013,6 +3013,27 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         R2 = rep["sets"]["d2_val"]
         assert "sigma_unknown6" in R2["strata"]["all"] and "D_blend_6" in R2["strata"]["all"] and "latent" in R2
         assert "B_error_over_expected" in R2["latent"] and (fo / "fisher_report.md").exists()
+        # fisher_info vispt + fisher_vispt (2026-12-04): no new fit, the VIS point's chi2 and isolated Fisher, the
+        # latent with the partner at its VIS point, the analysis (bounds, Laplace, Van Trees, generalised eigen-analysis)
+        rv = fi.vispt(c2, tmp_path / "b", ev, fo, batch=4, sets=st_f)
+        zv_ = np.load(fo / "vispt_d2_val.npz")
+        assert zv_["F6_iso_vispt"].shape[1:] == (12, 12) and zv_["Fi_iso_vispt"].shape[1:] == (7, 7)
+        assert zv_["chi2_band_vispt"].shape[1] == 6 and np.all(zv_["npix_src"] <= zv_["npix_band"])
+        assert np.all(zv_["chi2_band_mle"].sum(1) <= zv_["chi2_band_vispt"].sum(1) * (1 + 1e-6))
+        assert np.array_equal(zv_["rows"], zf["rows"]) and rv["d1_val"]["n"] > 0
+        fi.latent(c2, tmp_path / "b", ev, fo, batch=4, sets=(("d2", "val"),), partner="theta_vispt", tag="_vispt")
+        assert np.load(fo / "latent_vispt_d2_val.npz")["F_Rp"].shape[1:] == (dl, 12)
+        spec = importlib.util.spec_from_file_location("fisher_vispt", d_ / "fisher_vispt.py")
+        mods["fisher_vispt"] = importlib.util.module_from_spec(spec)
+        sys.modules["fisher_vispt"] = mods["fisher_vispt"]
+        spec.loader.exec_module(mods["fisher_vispt"])
+        rvp = mods["fisher_vispt"].run(fo, shapes=ev / "shapes_eval.npz", out=tmp_path / "fv",
+                                       sets=("d2_val", "d1_val"), min_n=2)
+        V2 = rvp["sets"]["d2_val"]
+        assert V2["has_vispt"] and "dchi2_vispt_minus_mle" in V2["model"]["all"]
+        assert {"unknown", "known", "isolated"} <= set(V2["bounds"]["all"]) and "van_trees" in V2["bounds"]["all"]["known"]
+        assert V2["latent"]["partner_at"] == "VIS point" and "rms_expected_shift_optimal" in V2["latent"]["strata"][
+            "all"]["G_K2"] and (tmp_path / "fv" / "fisher_vispt.md").exists()
         # psf_eval --redecode-teacher and k2_recon_eval (2026-12-03, K2'-Shape / -Moments): the teacher decoded again
         res_r = mods["psf_eval"].run(c2, tmp_path / "b", k_draws=2, estimators=("ngmix",), workers=1,
                                      out=tmp_path / "psf_bench", sets=(("d2", "val"), ("d1", "val")), tag="R",
