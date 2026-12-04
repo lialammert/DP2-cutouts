@@ -1,13 +1,25 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
+# .gitignore
+# AstroDeep Project
+# The repository holds code only: no data, no token.
 
-# Virtual environments
-.venv
-test
-data
-tap_cache
+# data and products
+data/
+*.parquet
+*.fits
+*.fits.gz
+*.npz
+*.pkl
+copaings_runs/
+
+# tokens and secrets
+.rsp_token
+*token*
+.env
+
+# python
+__pycache__/
+*.egg-info/
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
