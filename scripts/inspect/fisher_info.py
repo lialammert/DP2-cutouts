@@ -259,6 +259,12 @@ def _sersic(cfg, cache, psf_dir, out, batch, n_iter_vis, n_iter, n_profile, n_it
         c = load_cache(cache, dset, sp)
         if c is None or not fsel.exists():
             continue
+        f_done, f_part = out / f"sersic_{name}.npz", out / f"sersic_{name}_partial.npz"
+        if f_done.exists():
+            # a set already finished (a job resumed after the time limit): kept as is
+            note(f"{name}: {f_done} exists, skipped")
+            res[name] = dict(file=str(f_done), skipped=True)
+            continue
         sel = np.load(fsel)["idx"].astype(int)
         rows = c["rows"].astype(np.int64)
         S = 2 if dset == "d2" else 1
@@ -287,10 +293,18 @@ def _sersic(cfg, cache, psf_dir, out, batch, n_iter_vis, n_iter, n_profile, n_it
         rend_r = jax.jit(jax.vmap(lambda t, ph: fz.render(t, ph, n_r, T)))
 
         acc = {}
+        start = 0
+        if f_part.exists():
+            # resumed: the scenes of the partial file (saved after every batch) are not fitted again
+            zp = np.load(f_part)
+            if np.array_equal(zp["idx"], sel[:len(zp["idx"])]):
+                acc = {k: [zp[k]] for k in zp.files}
+                start = len(zp["idx"])
+                note(f"{name}: resumed after {start} scenes ({f_part})")
 
         def put(k, v):
             acc.setdefault(k, []).append(np.asarray(v))
-        for a in range(0, len(sel), batch):
+        for a in range(start, len(sel), batch):
             ii = sel[a:a + batch]
             B = len(ii)
             # ---------------- VIS: data, weights, starts
@@ -402,6 +416,8 @@ def _sersic(cfg, cache, psf_dir, out, batch, n_iter_vis, n_iter, n_profile, n_it
             put("idx", ii)
             put("rows", rows[ii])
             note(f"{name}: {min(a + batch, len(sel))}/{len(sel)} scenes")
+            acc = {k: [np.concatenate(v)] for k, v in acc.items()}
+            np.savez(f_part, **{k: v[0] for k, v in acc.items()})
         r = {k: np.concatenate(v) for k, v in acc.items()}
         # ---------------- profile likelihood on a random subset
         n_p = min(int(n_profile), len(r["idx"]))
@@ -455,8 +471,9 @@ def _sersic(cfg, cache, psf_dir, out, batch, n_iter_vis, n_iter, n_profile, n_it
             r["profile_pred"] = np.asarray(pred).reshape(sh_)
             r["profile_steps"] = steps
             note(f"{name}: profile likelihood on {n_p} scenes")
-        f = out / f"sersic_{name}.npz"
+        f = f_done
         np.savez_compressed(f, **r)
+        f_part.unlink(missing_ok=True)
         res[name] = dict(n=int(len(r["idx"])), file=str(f),
                          chi2_dof_median=float(np.median(r["chi2"] / np.maximum(r["npix"], 1))),
                          at_bounds_frac=float(np.mean(r["at_bounds"].any(1))))

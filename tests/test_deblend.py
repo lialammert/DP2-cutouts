@@ -2963,6 +2963,14 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert zf["F_vis"].shape[-1] == 7 and zf["theta_starts"].shape[1] == 4 and zf["F6"].dtype == np.float64
         assert zf["profile_dchi2"].shape[1:] == (2, 4) and zf["poisson_slope"].shape[1] == 6
         assert np.load(fo / "sersic_d1_val.npz")["F6"].shape[-1] == 12
+        # resumed after a time limit: a finished set is skipped, a partial one continues after its saved scenes
+        assert not (fo / "sersic_d2_val_partial.npz").exists()
+        zd1 = dict(np.load(fo / "sersic_d1_val.npz"))
+        (fo / "sersic_d1_val.npz").unlink()
+        np.savez(fo / "sersic_d1_val_partial.npz", **{k: v[:2] for k, v in zd1.items() if not k.startswith("profile")})
+        rr = fi.sersic(c2, tmp_path / "b", ev, fo, batch=2, n_iter_vis=2, n_iter=2, n_profile=2, n_iter_prof=2,
+                       sets=st_f)
+        assert rr["d2_val"]["skipped"] and np.array_equal(np.load(fo / "sersic_d1_val.npz")["idx"], zd1["idx"])
         fi.latent(c2, tmp_path / "b", ev, fo, batch=4, sets=st_f)
         zl = np.load(fo / "latent_d2_val.npz")
         dl = int(raw["deblend"]["latent_dim"])
