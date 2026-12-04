@@ -114,11 +114,7 @@ def companion_mask_footprint(detected, shape, ox, oy, target, comp, pad, grow_px
     # - an undetected companion (seen by Euclid only): its half-light ellipse.
     h, w = shape
     det = detected[oy:oy + h, ox:ox + w]
-    labels, _ = label(det, structure=np.ones((3, 3), int))
-    xt, yt = target[0], target[1]
-    it, jt = int(np.floor(yt + 0.5)), int(np.floor(xt + 0.5))
-    lt = labels[it, jt] if (0 <= it < h and 0 <= jt < w) else 0
-    target_fp = labels == lt if lt > 0 else np.zeros(shape, bool)
+    target_fp = target_footprint(det, target[0], target[1], search_px=0)   # only the component at the target pixel
 
     m = det & ~target_fp
     if grow_px > 0 and m.any():
