@@ -1,0 +1,40 @@
+# Lia Lammert
+
+name: dp2_masking
+
+rubin:
+  tap_url: https://data.lsst.cloud/api/tap
+  sia_url: https://data.lsst.cloud/api/sia/dp2/query
+  token_file: ~/Desktop/WORK/.rsp_token
+  table: dp2.Object
+  margin_deg: 0.01
+  # tracts: [4848, 4849, 5063, 5064]
+  CUTOUT_PIX: 59
+
+sky_circle:
+  RA: 53.13
+  DEC: -28.10
+  rad: 0.1
+
+sky_box: [53.00, 53.30, -27.95, -27.70]
+
+euclid:
+  tap_url: "https://eas.esac.esa.int/tap-server/tap"
+  table: "q1.mer_catalogue"
+  margin_deg: 0.01
+
+copaings:
+  friendly_path: ~/src/friendly
+  linking_length: 3.0
+  mag_cut: 35
+  euclid_region: auto
+  eot_dense_max: 0
+  n_eot_tasks: 4
+  n_sb_tasks: 4
+
+reference:
+  n_raw: {LSST: 14045, Euclid: 23932}
+  n_after_cut: {LSST: 14044, Euclid: 23464}
+  fof_groups_Euclid: 10451
+  eot_groups_Euclid: 12531
+  sb_merge_Euclid: {n_one_to_one_zero: 10936, n_no_overlap_minus1: 1279, n_computed: 1829}

@@ -56,6 +56,8 @@ pytest tests
 No row is removed before `package`: each cut writes its continuous quantity (`cutN_value`) and its condition
 (`cutN_pass`). The cuts applied to the final dataset are listed in `package.apply`.
 
+Companion masking can be done with `masks.py` (using binary dilation) or in the stamps routine.
+
 ## Final dataset format
 
 - `image`: list of structs, one per band `ugrizy`, `{band, flux, ivar, mask, scale}` as in
@@ -67,3 +69,5 @@ No row is removed before `package`: each cut writes its continuous quantity (`cu
 ## Notebooks
 
 `notebooks/01_catalogs`, `02_cuts`, `03_masking`. Their outputs show DP2 pixels: clear them before committing.
+
+## Exploration for some masking strategies for DP2-cutouts
