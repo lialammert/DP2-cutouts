@@ -126,14 +126,19 @@ def build(cfg):
     # already passed it, copaings dropped the others. NaN when no criterion is configured.
     t["star_galaxy_value"] = star_galaxy.values(r, cfg)
 
-    # Rubin's own deblending status, a band-independent isolation criterion: Rubin did not split this object
-    # from a neighbour if it was never deblended (detect_isIsolated) or if its blend produced a single child
-    # (deblend_blendNChild == 1). Objects in a blend of 2 or more children fail. On the demo box (tract 5063)
-    # the number of detect_isIsolated objects equals the number with deblend_blendNChild == 0; the meaning of
-    # blendNChild == 1 is inferred from that, not from the DP2 schema documentation: check it when it matters.
+    # Rubin's own blending status, two cuts (recorded here, applied when listed in export.apply):
+    # - rubin_isolated: detect_isIsolated, a single peak in the coadd detection footprint (merged over bands): no
+    #   other source shares the target's footprint. Needed by footprint-based masking ("dilation"), which cannot
+    #   separate sources inside one footprint.
+    # - rubin_deblend: detect_isIsolated or deblend_blendNChild == 1. The DP2 deblender runs in a partially
+    #   deconvolved space (Gaussian seeing, sigma 0.8); blendNChild == 1 means the object's model overlaps no other
+    #   source there, only after convolution back to the observed seeing (Rubin's recommended "not heavily
+    #   blended" sample). Such a target may still share its observed footprint with a neighbour, which must then
+    #   be masked by catalogue ellipse ("footprint" masking, shared_k).
     # i_blendedness is not used: its DP2 values are not on the 0-1 scale.
     t["detect_isIsolated"] = r["detect_isIsolated"].fillna(0).to_numpy(float) == 1
     t["deblend_blendNChild"] = r["deblend_blendNChild"].to_numpy(float)
+    t["rubin_isolated_pass"] = t["detect_isIsolated"]
     t["rubin_deblend_value"] = t["deblend_blendNChild"]
     t["rubin_deblend_pass"] = t["detect_isIsolated"] | (t["deblend_blendNChild"] == 1)
 

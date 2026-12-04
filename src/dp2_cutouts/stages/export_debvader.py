@@ -32,6 +32,7 @@ META = {
     "sb_euclid": "sb_euclid",
     "has_euclid_counterpart": "has_euclid_counterpart",
     "rubin_deblend_pass": "rubin_deblend_pass",
+    "rubin_isolated_pass": "rubin_isolated_pass",       # cut rubin_isolated (single peak in the footprint)
     "star_galaxy_value": "star_galaxy_value",
     "masked_fraction_in_ellipse": "masked_fraction_in_ellipse",  # sky-filled fraction within k_ellipse (cut fill)
     "has_valid_i_moments": "has_valid_i_moments",      # False: copaings isolation by distance only
@@ -99,7 +100,7 @@ def export_isolated(cfg, out_dir):
     # Which objects: every cut of export.apply (cut*_pass columns, in_region, mask_pass).
     check_patch_tables(tables, cfg["export"]["apply"])
     table = pd.concat([pd.read_parquet(f) for f in tables], ignore_index=True)
-    final = table[selection(table, cfg["export"]["apply"], "the stamps patch tables")].reset_index(drop=True)
+    final = table[selection(table, cfg["export"]["apply"])].reset_index(drop=True)
     N = len(final)
     row_of = {int(o): k for k, o in enumerate(final["object_id"])}
     log(f"export isolated: {N:,} objects pass {cfg['export']['apply']} (of {len(table):,} rows in the patch files)")
