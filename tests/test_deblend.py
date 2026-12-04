@@ -3034,6 +3034,34 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert {"unknown", "known", "isolated"} <= set(V2["bounds"]["all"]) and "van_trees" in V2["bounds"]["all"]["known"]
         assert V2["latent"]["partner_at"] == "VIS point" and "rms_expected_shift_optimal" in V2["latent"]["strata"][
             "all"]["G_K2"] and (tmp_path / "fv" / "fisher_vispt.md").exists()
+        # hf_targets analyse (2026-12-04, Anna: Hugging Face targets vs our stamps): a fake Hugging Face plane made of
+        # a stored D1 stamp padded beyond our stamp (identical pixels expected) and an absent object (our cutout)
+        spec = importlib.util.spec_from_file_location("hf_targets", d_ / "hf_targets.py")
+        mods["hf_targets"] = importlib.util.module_from_spec(spec)
+        sys.modules["hf_targets"] = mods["hf_targets"]
+        spec.loader.exec_module(mods["hf_targets"])
+        import pandas as pd
+        from dp2_cutouts.pairs.store import Store
+        st1 = Store(c2.dataset_dir("d1"), ("object_id",))
+        j1 = 0                                 # the toy D1 has no Euclid id: found by its Rubin object id
+        e0, l0 = 999, int(st1.meta["object_id"].iloc[j1])
+        ids_ = pd.DataFrame(dict(index=[1, 2], euclid_id=[e0, 12345], euclid_ra_deg=[0.0, 0.0], euclid_dec_deg=[0.0, 0.0],
+                                 lsst_id=[l0, 678], lsst_ra_deg=[0.0, 0.0], lsst_dec_deg=[0.0, 0.0],
+                                 euclid_vis_r50_arcsec=[1.0, 1.5]))
+        ho = tmp_path / "hf"
+        ho.mkdir()
+        fl_ = np.pad(st1.take("euclid_flux", [j1])[0, ..., 0], 20)
+        iv_ = np.pad(st1.take("euclid_ivar", [j1])[0, ..., 0], 20)
+        ok_ = np.pad(~st1.take("euclid_mask", [j1])[0, ..., 0], 20)
+        np.savez(ho / "hf_raw.npz", euclid_id=ids_["euclid_id"].to_numpy(), found=np.array([True, True]),
+                 t0_flux=fl_, t0_ivar=iv_, t0_mmu_mask=ok_, t0_scale=np.float64(0.1),
+                 t1_flux=fl_[::-1].copy(), t1_ivar=iv_, t1_mmu_mask=ok_, t1_scale=np.float64(0.1))
+        rh = mods["hf_targets"].analyse(c2, ids_, ho, k1d="none")
+        t0_, t1_ = rh["targets"]
+        assert t0_["location"]["d1"] and t0_["checks"]["hf_vs_stored"]["identical_fraction"] == 1.0
+        assert t0_["checks"]["truncation"]["native_px"] > fl_.shape[0] - 41 and "percentile_in" in t0_
+        assert t1_["our_source"].startswith("not in D1") and (ho / "hf_targets.png").exists()
+        assert (ho / "hf_targets_dist.png").exists() and (ho / "hf_targets.md").exists()
         # psf_eval --redecode-teacher and k2_recon_eval (2026-12-03, K2'-Shape / -Moments): the teacher decoded again
         res_r = mods["psf_eval"].run(c2, tmp_path / "b", k_draws=2, estimators=("ngmix",), workers=1,
                                      out=tmp_path / "psf_bench", sets=(("d2", "val"), ("d1", "val")), tag="R",
