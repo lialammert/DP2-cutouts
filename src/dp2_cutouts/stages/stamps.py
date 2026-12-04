@@ -134,6 +134,43 @@ def companion_mask_footprint(detected, shape, ox, oy, target, comp, pad, grow_px
             m |= radius_map(shape, x, y, r.a, r.b, r.theta) <= 1.0
     return m
 
+
+def target_footprint(det, xt, yt, search_px=2):
+    """8-connected component of `det` that contains the target pixel; if that pixel is not detected, the component
+    nearest to it within search_px pixels (Chebyshev distance); empty if there is none."""
+    h, w = det.shape
+    labels, _ = label(det, structure=np.ones((3, 3), int))
+    it, jt = int(np.floor(yt + 0.5)), int(np.floor(xt + 0.5))
+    if 0 <= it < h and 0 <= jt < w and labels[it, jt] > 0:
+        return labels == labels[it, jt]
+    i0, i1, j0, j1 = max(0, it - search_px), min(h, it + search_px + 1), max(0, jt - search_px), min(w, jt + search_px + 1)
+    ii, jj = np.nonzero(labels[i0:i1, j0:j1])
+    if len(ii) == 0:
+        return np.zeros(det.shape, bool)
+    k = np.argmin(np.hypot(ii + i0 - yt, jj + j0 - xt))
+    return labels == labels[ii[k] + i0, jj[k] + j0]
+
+
+def companion_mask_dilation(detected, shape, ox, oy, target, dilate_px, protect_px, search_px=2):
+    # "dilation" method (L. Lammert, branch masking-exploration, dp2_masking/masks.py: mask_neighbors), on the
+    # DETECTED plane in at least one band (the branch used each band's own plane; here one mask for all bands):
+    # - target footprint: the detected component at the target centre, or the nearest within search_px pixels;
+    # - pixels replaced: every other detected pixel, grown by dilate_px, minus the target footprint grown by
+    #   protect_px (dilate(all sources) & ~dilate(target) in the branch, where both use the same n_iter).
+    # The protected ring keeps the target's faint outskirts beyond its footprint; neighbour flux inside that ring
+    # stays. Unlike "footprint", no catalogue object is used: a companion inside the target footprint or seen by
+    # Euclid only is not masked.
+    h, w = shape
+    det = detected[oy:oy + h, ox:ox + w]
+    target_fp = target_footprint(det, target[0], target[1], search_px)
+    others = det & ~target_fp
+    if not others.any():
+        return np.zeros(shape, bool)
+    m = binary_dilation(others, iterations=int(dilate_px)) if dilate_px > 0 else others
+    protected = binary_dilation(target_fp, iterations=int(protect_px)) if (protect_px > 0 and target_fp.any()) \
+        else target_fp
+    return m & ~protected
+
 # ----------------------------------------------------------------------------- empty sky
 class SkyBank:
     # Sky windows of the region with no detected, damaged or unexposed pixel, in any band.
@@ -170,6 +207,68 @@ def fill(img, ox, oy, size, need, window):
         var[:, need] = img["var"][ws][:, need]
         mbits[:, need] = img["mask"][ws][:, need] | masks.FILLED_BIT
     return flux, var, mbits
+
+
+FILL_MIN_BG_PX = 50     # fewer background pixels in the stamp: fall back to the variance plane (gaussian)
+
+
+def fill_local(img, ox, oy, size, need, unusable, method, rng, bg_grow_px):
+    """
+    masking.fill "gaussian" or "shuffle" (branch masking-exploration, dp2_masking/masks.py: mask_neighbors): the
+    sky comes from the stamp itself instead of a clean window elsewhere in the patch.
+
+    Background pixels: in the stamp, not masked, not unusable in any band (DETECTED, NO_DATA, bad planes) and
+    farther than bg_grow_px from any detected pixel (the branch: outside the dilated sources).
+      gaussian  per band, N(0, sigma) with sigma from the MAD of the background pixels (the branch used their
+                standard deviation; MAD is this pipeline's noise estimator); the variance plane of the filled
+                pixels is set to sigma^2 and their mask bits to FILLED_SKY only. White noise: the pixel-to-pixel
+                correlation of the coadd noise is not reproduced.
+      shuffle   background pixels drawn with replacement, the same draws in every band (a drawn pixel keeps its
+                colours); flux, variance and mask bits are copied from it, plus FILLED_SKY. The values follow the
+                real sky distribution, their spatial correlation is lost.
+    With fewer than FILL_MIN_BG_PX background pixels both fall back to gaussian with sigma^2 the median of the
+    variance plane over the usable pixels (the branch fell back to the standard deviation of the whole stamp,
+    sources included).
+    Returns flux, variance, mask bits (C, size, size) and {fill_bg_px, fill_fallback}.
+    """
+    sl = np.s_[:, oy:oy + size, ox:ox + size]
+    flux0, var0, bits0 = img["flux"][sl], img["var"][sl], img["mask"][sl]
+    flux, var, mbits = flux0.copy(), var0.copy(), bits0.copy()
+    info = dict(fill_bg_px=0, fill_fallback=False)
+    if not need.any():
+        return flux, var, mbits, info
+    usable = ~unusable[oy:oy + size, ox:ox + size]
+    det = img["detected"][oy:oy + size, ox:ox + size]
+    bg = usable & ~need
+    if bg_grow_px > 0 and det.any():
+        bg &= ~binary_dilation(det, iterations=int(bg_grow_px))
+    info["fill_bg_px"] = n_bg = int(bg.sum())
+    k = int(need.sum())
+    C = flux.shape[0]
+
+    if method == "shuffle" and n_bg >= FILL_MIN_BG_PX:
+        pick = rng.choice(np.flatnonzero(bg.ravel()), size=k)
+        flux[:, need] = flux0.reshape(C, -1)[:, pick]
+        var[:, need] = var0.reshape(C, -1)[:, pick]
+        mbits[:, need] = bits0.reshape(C, -1)[:, pick] | masks.FILLED_BIT
+        return flux, var, mbits, info
+    if method not in ("gaussian", "shuffle"):
+        raise ValueError(f'fill_local: method must be "gaussian" or "shuffle", got {method!r}')
+
+    info["fill_fallback"] = n_bg < FILL_MIN_BG_PX
+    for b in range(C):
+        if not info["fill_fallback"]:
+            v = flux0[b][bg]
+            sigma = 1.4826 * float(np.median(np.abs(v - np.median(v))))
+        else:
+            ref = usable & ~need & np.isfinite(var0[b]) & (var0[b] > 0)
+            if not ref.any():
+                ref = np.isfinite(var0[b]) & (var0[b] > 0)
+            sigma = float(np.sqrt(np.median(var0[b][ref]))) if ref.any() else np.nan
+        flux[b, need] = rng.normal(0.0, sigma, k)
+        var[b, need] = sigma ** 2
+    mbits[:, need] = masks.FILLED_BIT
+    return flux, var, mbits, info
 
 
 # ----------------------------------------------------------------------------- one target
@@ -271,7 +370,26 @@ def process_target(row, img, cfg, rubin, euclid, banks, rng):
         if mc["method"] == "footprint":
             return companion_mask_footprint(img["detected"], (size, size), bx, by, (x - bx, y - by, a, b, th),
                                             comp, pad, mc["grow_px"], mc["shared_k"])
-        raise ValueError('masking.method must be "ellipse" or "footprint"')
+        if mc["method"] == "dilation":
+            return companion_mask_dilation(img["detected"], (size, size), bx, by, (x - bx, y - by),
+                                           mc.get("dilate_px", 5), mc.get("protect_px", mc.get("dilate_px", 5)),
+                                           mc.get("search_px", 2))
+        raise ValueError('masking.method must be "ellipse", "footprint" or "dilation"')
+
+    # How the masked pixels are filled (masking.fill): "sky_window" (default) copies a clean sky window of the
+    # patch; "gaussian" and "shuffle" take the sky from the stamp itself (see fill_local).
+    fill_method = mc.get("fill", "sky_window")
+    bg_grow = mc.get("fill_bg_grow_px", mc.get("dilate_px", 5))
+
+    def do_fill(size, bx, by, need_):
+        if fill_method == "sky_window":
+            win, nbad = banks[size].find(need_, rng, cc["sky_tries"]) if need_.any() else (None, 0)
+            f, v, mb = fill(img, bx, by, size, need_, win)
+            return f, v, mb, dict(window=win, bad_frac=float(nbad / need_.sum()) if need_.any() else 0.0)
+        if fill_method in ("gaussian", "shuffle"):
+            f, v, mb, info = fill_local(img, bx, by, size, need_, banks[size].unusable, fill_method, rng, bg_grow)
+            return f, v, mb, dict(window=None, bad_frac=0.0, **info)
+        raise ValueError('masking.fill must be "sky_window", "gaussian" or "shuffle"')
 
     need = make_need(n, ox, oy)
     out["masked_fraction"] = float(need.mean())
@@ -282,9 +400,11 @@ def process_target(row, img, cfg, rubin, euclid, banks, rng):
     out["fill_pass"] = bool(not np.isfinite(masked_frac) or masked_frac <= cc["fill_center_max"])
     out["n_companions"] = int(((comp["x"] - ox + 0.5).between(0, n) & (comp["y"] - oy + 0.5).between(0, n)).sum())
 
-    window, nbad = banks[n].find(need, rng, cc["sky_tries"]) if need.any() else (None, 0)
-    flux, var, mbits = fill(img, ox, oy, n, need, window)
-    out["sky_fill_bad_frac"] = float(nbad / need.sum()) if need.any() else 0.0
+    flux, var, mbits, finfo = do_fill(n, ox, oy, need)
+    window = finfo["window"]
+    out["sky_fill_bad_frac"] = finfo["bad_frac"]
+    if fill_method != "sky_window":
+        out["fill_bg_px"], out["fill_fallback"] = finfo["fill_bg_px"], finfo["fill_fallback"]
     if window is not None:
         out["sky_window_x_tract"], out["sky_window_y_tract"] = img["x0"] + window[1], img["y0"] + window[0]
 
@@ -315,8 +435,7 @@ def process_target(row, img, cfg, rubin, euclid, banks, rng):
     out["cut8_evaluated"] = False
     if 0 <= dox and dox + nd <= W and 0 <= doy and doy + nd <= H:
         dneed = make_need(nd, dox, doy)
-        dwin, dbad = banks[nd].find(dneed, rng, cc["sky_tries"]) if dneed.any() else (None, 0)
-        dflux, _, dbits = fill(img, dox, doy, nd, dneed, dwin)
+        dflux, _, dbits, dinfo = do_fill(nd, dox, doy, dneed)
         dxc, dyc = x - dox, y - doy
         dok = ((dbits[ib] & nodata) == 0)
         r_in, r_out = cc["aperture_radii"]
@@ -324,7 +443,7 @@ def process_target(row, img, cfg, rubin, euclid, banks, rng):
         mb = adaptive_moments(dflux[ib], circular_weight((nd, nd), dxc, dyc, r_out) * dok, (dxc, dyc))
         out["cut8_value"] = delta_e(ma, mb) if (ma["ok"] and mb["ok"]) else np.nan
         out["cut8_evaluated"] = bool(np.isfinite(out["cut8_value"]))
-        out["diag_sky_fill_bad_frac"] = float(dbad / dneed.sum()) if dneed.any() else 0.0
+        out["diag_sky_fill_bad_frac"] = dinfo["bad_frac"]
         diag = dict(diag_flux=dflux[ib].astype(np.float32).ravel(), diag_need=dneed.ravel())
     out["cut8_pass"] = bool(not out["cut8_evaluated"] or out["cut8_value"] <= cc["delta_e_max"])
 
@@ -362,7 +481,8 @@ def patch_list(cfg, cat):
 # written by an older version are then recomputed instead of being silently reused.
 #   1  "ok" marker, before the fingerprint (any done marker that is not JSON counts as 1)
 #   2  fill cut (fill_pass, masked_fraction_in_ellipse), FILLED_SKY bit, INEXACT_PSF columns
-STAMPS_FORMAT = 2
+#   3  masking.method "dilation", masking.fill "gaussian" / "shuffle" (columns fill_bg_px, fill_fallback)
+STAMPS_FORMAT = 3
 
 
 def _stamps_input_paths(cfg):
