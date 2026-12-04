@@ -38,14 +38,7 @@ def selection_column(name):
     return "in_region" if name == "in_region" else f"{name}_pass"
 
 
-def selection(table, apply, source="the table"):
-    """True for the rows that pass every cut of `apply`. A cut without its column is an error, not a rejection:
-    it means the table was made by an older version of the code or with other settings."""
-    missing = [selection_column(n) for n in apply if selection_column(n) not in table]
-    if missing:
-        raise KeyError(f"{source} has no column {missing} for the cuts in export.apply {list(apply)}: it was made "
-                       "before these cuts existed or with other settings. Recompute it (for the stamps patch "
-                       "files: delete their done_* marker and re-run the stamps step).")
+def selection(table, apply):
     keep = np.ones(len(table), bool)
     for name in apply:
         keep &= table[selection_column(name)].astype("boolean").fillna(False).to_numpy(dtype=bool)
