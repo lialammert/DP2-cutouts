@@ -180,7 +180,7 @@ def axes_of(d1, d2, csnr=None):
     s1, s2 = d1["snr_i"].astype(float), d2["snr_i"].astype(float)
     ax = {"blend": (s1, s2, "S/N_i (DP2 cModel; D2: the blend)"),
           "contrast": (s1, s2 / (1 + d2["contrast"].astype(float)),
-                       "S/N of the central: S/N_i / (1 + contrast) (D1: S/N_i)")}
+                       "S/N central: S/N_i / (1 + contrast)")}
     if csnr is not None and Path(csnr).exists():
         z = np.load(csnr)
         xs = []
@@ -189,7 +189,7 @@ def axes_of(d1, d2, csnr=None):
             pos = {int(r): i for i, r in enumerate(z[f"{k}__rows"])}
             v = z[f"{k}__snr_teacher"]
             xs.append(np.array([v[pos[int(r)]] if int(r) in pos else np.nan for r in d["rows"]], float))
-        ax["teacher"] = (xs[0], xs[1], "S/N of the central, Arcelin eq. 7 on the teacher (Rubin i, observed variance)")
+        ax["teacher"] = (xs[0], xs[1], "S/N central (Arcelin eq. 7, teacher, Rubin i)")
     return ax
 
 
