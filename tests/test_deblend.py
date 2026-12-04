@@ -2908,6 +2908,32 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert {"calibration common (teacher D1)", "calibration model (B on D1)"} <= set(R)
         z_ = np.load(ev / "shapes_eval.npz")
         assert z_["d2_val__rubin_B_ngmix"].shape[1:] == (2, 2)
+        # central_snr + arcelin_compare (2026-12-04, Arcelin+21 Fig. 6a): the central's S/N from the cached teacher,
+        # then every series on the toy shape files (the same file standing for B, B' and DebVaderReal's draws)
+        for name in ("central_snr", "arcelin_fig6", "arcelin_compare"):
+            sp_ = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(sp_)
+            sys.modules[name] = mods[name]
+            sp_.loader.exec_module(mods[name])
+        summ = mods["central_snr"].run(tmp_path / "b", out=ev, tag="T", sets=("d2_val", "d1_val"))
+        cz = np.load(ev / "central_snr_T.npz")
+        assert set(summ) == {"d2_val", "d1_val"} and np.isfinite(cz["d1_val__snr_teacher"]).all()
+        t_, o_, w_ = np.ones((1, 4, 4)), 2 * np.ones((1, 4, 4)), np.full((1, 4, 4), 4.0)
+        r_ = mods["central_snr"].snr_of(t_, o_, w_)
+        assert np.isclose(r_["snr_teacher"][0], 8.0) and np.isclose(r_["flux_ratio"][0], 2.0)
+        assert np.isclose(r_["snr_obs"][0], np.sqrt(16 * 16 - 16))
+        import shutil
+        for t_ in ("B16F", "Bp"):
+            shutil.copy(ev / "shapes_eval.npz", ev / f"shapes_eval_{t_}.npz")
+        za = dict(np.load(ev / "shapes_eval.npz"))
+        np.savez(ev / "shapes_eval_DVR.npz", **{k.replace("rubin_B_", "rubin_A_"): v for k, v in za.items()})
+        ac_ = mods["arcelin_compare"].run(ev, out=ev / "cmp", csnr=ev / "central_snr_T.npz", rubin_ref=True)
+        assert {"VIS reference, S/N axis: blend", "VIS reference, S/N axis: teacher",
+                "D1, Rubin obs reference, S/N axis: blend"} <= set(ac_)
+        assert "DebVaderReal (D2)" in ac_["VIS reference, S/N axis: blend"]
+        assert (ev / "cmp" / "arcelin_compare_teacher.png").exists() and (ev / "cmp" / "arcelin_compare.md").exists()
+        w8 = mods["arcelin_compare"].wpct(np.array([0.0, 1.0]), np.array([1.0, 3.0]), [50])
+        assert 0.5 < w8[0] <= 1.0
         # shape_proxy_check (2026-12-03): the JAX ellipticity against ngmix under latent perturbations (the toy K2
         # is untrained: only the mechanics are checked, not the verdict)
         spec = importlib.util.spec_from_file_location("shape_proxy_check", d_ / "shape_proxy_check.py")
