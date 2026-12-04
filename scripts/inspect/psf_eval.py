@@ -37,6 +37,8 @@
 # Rubin shape: both noiseless; and the VIS observed shape, whose noise the draws lack: a lower bound).
 # Writes <psf_bench>/eval/psf_eval.json, shapes_eval.npz (shapes only, no pixels) and figures. GPU for the decoding
 # (seconds), CPU pool for the measurements.
+# --rubin-vae (2026-12-04): the observed Rubin image (D1 isolated, D2 blend) through the frozen Rubin VAE, K posterior
+# draws decoded by its own decoder (rubin_RV_<est>); --no-students: the cached A / B draws not measured.
 # --set: config overrides (2026-12-03, B': deblend.runs.k1=dbl4_k1d deblend.runs.k2=dbl4_k2d, the draws decoded by K1' /
 # K2'); --tag: psf_eval_<tag>.json / shapes_eval_<tag>.npz next to the step-2 files (same PSF folder), not over them.
 # Usage: python scripts/inspect/psf_eval.py <ML config> --cache DIR_AB_PREDICT [--k-draws 16] [--estimators REGAUSS
@@ -140,7 +142,8 @@ def _pool_map(jobs, workers):
     return list(_POOL.map(measure, jobs, chunksize=16))
 
 
-def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=None, chunk=32, redecode=False):
+def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=None, chunk=32, redecode=False,
+                rubin_vae=False, students=True, seed=0):
     # shapes of every image of one evaluation set -> dict of arrays (n, 2) / (n, K, 2) per image kind and estimator
     from dp2_cutouts.deblend import data
     from dp2_cutouts.deblend.evaluate import Campaign
@@ -156,17 +159,24 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
         keep &= np.arange(len(rows)) < int(max_n)
     idx = np.flatnonzero(keep)
     note(f"{tag}: {len(rows)} galaxies in the cache, {len(idx)} with both true PSFs")
-    runs = [r for r in ("A", "B") if f"z_{r}" in c]
+    runs = [r for r in ("A", "B") if f"z_{r}" in c] if students else []
     camp = Campaign(cfg, students=False)
+    if rubin_vae and "rvae" not in camp.parts:
+        raise RuntimeError("--rubin-vae: no finished Rubin VAE run (deblend.runs.rubin_vae)")
+    rv_rng = np.random.default_rng(seed)
     k1e, k1d = camp.parts["k1"]
     k2d = camp.parts["k2"]
     cls, key = (data.D2Batches, "x") if dset == "d2" else (data.D1Batches, "r")
     fields = ("blend",) if dset == "d2" else ("rubin",)
     ds = cls(cfg, sp, int(chunk), False, indices=rows[idx], fields=fields)
     n_r, n_e = int(cfg["rubin"]["stamp_px"]), int(cfg["euclid"]["stamp_px"])
-    K = min(int(k_draws), *(c[f"z_{r}"].shape[1] for r in runs)) if runs else 0
+    K = min(int(k_draws), *(c[f"z_{r}"].shape[1] for r in runs)) if runs else int(k_draws)
     kinds = ["rubin_obs", "vis_obs", "rubin_teacher", "vis_teacher"] + [f"{s}_{r}" for r in runs for s in ("rubin", "vis")]
-    out = {f"{kd}_{est}": np.full((len(idx), K, 2) if kd.split("_")[-1] in runs else (len(idx), 2), np.nan)
+    draws = list(runs)
+    if rubin_vae:
+        kinds.append("rubin_RV")
+        draws.append("RV")
+    out = {f"{kd}_{est}": np.full((len(idx), K, 2) if kd.split("_")[-1] in draws else (len(idx), 2), np.nan)
            for kd in kinds for est in estimators}
     out["vis_raw_sigma_px"] = np.full(len(idx), np.nan)
     pos = 0
@@ -193,6 +203,16 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
                 imr = ac.to_rc_frame(imr, c["meta_rc_offset_x_px"][gi], c["meta_rc_offset_y_px"][gi], axes=(-2, -1))
             imv = camp.decode(k1d, z.reshape(-1, z.shape[-1]), camp.se).reshape(len(br), K, n_e, n_e)
             dec[r] = (imr, imv)
+        # Rubin VAE alone (2026-12-04, Anna): the observed Rubin image (D1: the isolated galaxy; D2: the blend) through
+        # the frozen Rubin VAE (deblend.runs.rubin_vae), K draws of its posterior q(z | x) decoded by its own decoder,
+        # in the frame of its input (the frame of the observation): an isolated-galaxy VAE as an implicit deblender
+        if rubin_vae:
+            rv_e, rv_d = camp.parts["rvae"]
+            mu_, lv_ = camp.post(rv_e, np.asarray(x[f"{key}_in"], np.float32), cond=cond, w=x.get(f"{key}_w"))
+            zz = mu_[:, None] + np.exp(0.5 * lv_)[:, None] * rv_rng.standard_normal((len(br), K, mu_.shape[-1]))
+            imv_ = camp.decode(rv_d, zz.reshape(-1, mu_.shape[-1]).astype(np.float32), camp.sr,
+                               None if cond is None else np.repeat(np.asarray(cond), K, 0))
+            dec["RV"] = (np.asarray(imv_).reshape(len(br), K, n_r, n_r, -1)[..., ac.IB], None)
         # redecode (2026-12-03, K2'-Shape / -Moments): the teacher decoded again from the cached z_teacher_mu by the
         # configured K2 / K1 decoders (deblend.runs.k2 / k1), not the images the cache stored
         tdec = None
@@ -221,6 +241,9 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
                 for kk in range(K):
                     add(f"rubin_{r}", j, kk, dec[r][0][j, kk], rw, nob, tr, kr, 1)
                     add(f"vis_{r}", j, kk, dec[r][1][j, kk], viv, np.zeros_like(vbad), te, kv, 2)
+            if rubin_vae:
+                for kk in range(K):
+                    add("rubin_RV", j, kk, dec["RV"][0][j, kk], rw, nob, tr, kr, 1)
             e1, e2, sig, _ = pb.raw_moments(np.nan_to_num(c["vis_raw"][g]), vbad, te)
             out["vis_raw_sigma_px"][pos + j] = sig
         res = _pool_map(jobs, workers)
@@ -401,7 +424,7 @@ def print_res(res):
 
 
 def run(cfg, cache, k_draws=16, estimators=("ngmix", "REGAUSS"), workers=None, max_n=None, measure_only=False,
-        analyse_only=False, out=None, sets=SETS, tag=None, redecode=False):
+        analyse_only=False, out=None, sets=SETS, tag=None, redecode=False, rubin_vae=False, students=True):
     d = pb.out_dir(cfg, out) / "eval"
     d.mkdir(parents=True, exist_ok=True)
     w = int(workers or os.environ.get("SLURM_CPUS_PER_TASK") or 4)
@@ -414,7 +437,7 @@ def run(cfg, cache, k_draws=16, estimators=("ngmix", "REGAUSS"), workers=None, m
         for dset, sp in sets:
             if ac.cache_path(cache, dset, sp).exists():
                 for k, v in measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, w, max_n,
-                                        redecode=redecode).items():
+                                        redecode=redecode, rubin_vae=rubin_vae, students=students).items():
                     flat[f"{dset}_{sp}__{k}"] = v
         np.savez_compressed(fs, **flat, estimators=np.asarray(estimators))
         note(f"shapes -> {fs}")
@@ -450,9 +473,13 @@ def main():
     ap.add_argument("--tag", help="suffix of the output files (psf_eval_<tag>.json)")
     ap.add_argument("--redecode-teacher", action="store_true",
                     help="decode the teacher again from z_teacher_mu with deblend.runs.k2 / k1 (another decoder)")
+    ap.add_argument("--rubin-vae", action="store_true",
+                    help="also the observed Rubin image through the frozen Rubin VAE (rubin_RV_<est>: K posterior draws)")
+    ap.add_argument("--no-students", action="store_true", help="do not decode / measure the cached A / B draws")
     a = ap.parse_args()
     run(MLConfig.load(a.config, a.set), a.cache, a.k_draws, tuple(a.estimators), a.workers, a.max_n, a.measure_only,
-        a.analyse_only, a.out, tag=a.tag, redecode=a.redecode_teacher)
+        a.analyse_only, a.out, tag=a.tag, redecode=a.redecode_teacher, rubin_vae=a.rubin_vae,
+        students=not a.no_students)
 
 
 if __name__ == "__main__":

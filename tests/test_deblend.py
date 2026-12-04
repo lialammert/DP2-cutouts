@@ -2815,7 +2815,7 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
     raw["deblend"]["boracle"] = dict(train=dict(learning_rate=1e-3, warmup_frac=0.0))
     raw["deblend"]["norecon"] = dict(unphysical_batches=1, unphysical_k=4, unphysical_nfe=4)
     c2 = MLConfig(raw=raw, path=cfg.path)
-    for st_ in ("k1", "k2", "B"):
+    for st_ in ("rubin_vae", "k1", "k2", "B"):
         if not (train.run_dir(c2, st_) / "DONE").exists():
             train.train(c2, st_, max_steps=2)
     rb = train.run_dir(c2, "B")
@@ -2908,6 +2908,12 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert {"calibration common (teacher D1)", "calibration model (B on D1)"} <= set(R)
         z_ = np.load(ev / "shapes_eval.npz")
         assert z_["d2_val__rubin_B_ngmix"].shape[1:] == (2, 2)
+        # --rubin-vae --no-students (2026-12-04): the observed Rubin image through the frozen Rubin VAE only
+        mods["psf_eval"].run(c2, tmp_path / "b", k_draws=2, estimators=("ngmix",), workers=1,
+                             out=tmp_path / "psf_bench", sets=(("d2", "val"), ("d1", "val")), tag="RVAE",
+                             rubin_vae=True, students=False)
+        zr_ = np.load(ev / "shapes_eval_RVAE.npz")
+        assert zr_["d2_val__rubin_RV_ngmix"].shape[1:] == (2, 2) and "d2_val__rubin_B_ngmix" not in zr_.files
         # central_snr + arcelin_compare (2026-12-04, Arcelin+21 Fig. 6a): the central's S/N from the cached teacher,
         # then every series on the toy shape files (the same file standing for B, B' and DebVaderReal's draws)
         for name in ("central_snr", "arcelin_fig6", "arcelin_compare"):
@@ -2930,7 +2936,8 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         ac_ = mods["arcelin_compare"].run(ev, out=ev / "cmp", csnr=ev / "central_snr_T.npz", rubin_ref=True)
         assert {"VIS reference, S/N axis: blend", "VIS reference, S/N axis: teacher",
                 "D1, Rubin obs reference, S/N axis: blend"} <= set(ac_)
-        assert "DebVaderReal (D2)" in ac_["VIS reference, S/N axis: blend"]
+        assert {"DebVaderReal (D2)", "Rubin VAE alone (D2)"} <= set(ac_["VIS reference, S/N axis: blend"])
+        assert "Rubin VAE alone (D1)" in ac_["D1, Rubin obs reference, S/N axis: blend"]
         assert (ev / "cmp" / "arcelin_compare_teacher.png").exists() and (ev / "cmp" / "arcelin_compare.md").exists()
         w8 = mods["arcelin_compare"].wpct(np.array([0.0, 1.0]), np.array([1.0, 3.0]), [50])
         assert 0.5 < w8[0] <= 1.0

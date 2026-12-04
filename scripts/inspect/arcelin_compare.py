@@ -7,6 +7,8 @@
 #   teacher K1-K2 (D2)          K2(mu_K1) in Rubin i (shapes_eval_<B tag>), no inference from the blend;
 #   teacher K1'-K2' (D2)        the same with K1' / K2' (shapes_eval_<B' tag>; K1' reads the VIS scene in D2);
 #   DebVaderReal (D2)           shapes_eval_<DVR tag> (its draws: rubin_A_ngmix), when the file exists;
+#   Rubin VAE alone (D2)        the observed Rubin image through the frozen Rubin VAE (psf_eval --rubin-vae,
+#                               shapes_eval_<RVAE tag>: rubin_RV_ngmix), an isolated-galaxy VAE as implicit deblender;
 #   B, B' (D2)                  their CFM draws;
 #   B' 25 % D1 / 75 % D2        Arcelin's scenes hold 1 to 4 galaxies (uniform, independent of the target's S/N): a
 #                               quarter of every S/N bin is isolated; B' on the held-out half of D1 and on D2,
@@ -43,7 +45,7 @@ from arcelin_fig6 import EDGES, g_mod, load, point  # noqa: E402
 
 Q = (2.275, 15.865, 50.0, 84.135, 97.725)
 # fixed categorical order (one hue per series, never cycled)
-PALETTE = ("#2a9d5c", "#8e6bbf", "#c0617a", "#d99a1e", "#257de0", "#f47230", "#1b9aaa")
+PALETTE = ("#2a9d5c", "#8e6bbf", "#c0617a", "#d99a1e", "#7a8c1c", "#257de0", "#f47230", "#1b9aaa")
 MODES = (("one", False, "1 draw, uncalibrated"), ("one", True, "1 draw, calibrated"),
          ("mean", False, "mean of draws, uncalibrated"), ("mean", True, "mean of draws, calibrated"))
 
@@ -139,7 +141,7 @@ def series_errors(pred1, ref1, pred2, ref2, d1, d2, draw=0):
     return out
 
 
-def build(eval_dir, b="B16F", bp="Bp", dvr=None, draw=0):
+def build(eval_dir, b="B16F", bp="Bp", dvr=None, draw=0, rvae=None):
     eval_dir = Path(eval_dir)
     shb, shp = load(eval_dir / f"shapes_eval_{b}.npz"), load(eval_dir / f"shapes_eval_{bp}.npz")
     d1, d2 = sets_of(shb)
@@ -159,6 +161,12 @@ def build(eval_dir, b="B16F", bp="Bp", dvr=None, draw=0):
         if not (np.array_equal(q1["rows"], d1["rows"]) and np.array_equal(q2["rows"], d2["rows"])):
             raise RuntimeError("the DebVaderReal shape file holds other galaxies than B's")
         S["DebVaderReal (D2)"] = ("d2", series_errors(q1["rubin_A_ngmix"], v1, q2["rubin_A_ngmix"], v2, d1, d2, draw))
+    if rvae and (eval_dir / f"shapes_eval_{rvae}.npz").exists():
+        u1, u2 = sets_of(load(eval_dir / f"shapes_eval_{rvae}.npz"))
+        if not (np.array_equal(u1["rows"], d1["rows"]) and np.array_equal(u2["rows"], d2["rows"])):
+            raise RuntimeError("the Rubin VAE shape file holds other galaxies than B's")
+        S["Rubin VAE alone (D2)"] = ("d2", series_errors(u1["rubin_RV_ngmix"], v1, u2["rubin_RV_ngmix"], v2, d1, d2,
+                                                         draw))
     S["B (D2)"] = ("d2", series_errors(d1["rubin_B_ngmix"], v1, d2["rubin_B_ngmix"], v2, d1, d2, draw))
     S["B' (D2)"] = ("d2", series_errors(p1["rubin_B_ngmix"], v1, p2["rubin_B_ngmix"], v2, d1, d2, draw))
     S["B' 25 % D1 / 75 % D2 per bin"] = ("mix", S["B' (D2)"][1])
@@ -170,6 +178,8 @@ def build(eval_dir, b="B16F", bp="Bp", dvr=None, draw=0):
     R["teacher K1'-K2' (D1)"] = ("d1", series_errors(p1["rubin_teacher_ngmix"], rr, None, None, d1, d2, draw))
     if "DebVaderReal (D2)" in S:
         R["DebVaderReal (D1)"] = ("d1", series_errors(q1["rubin_A_ngmix"], rr, None, None, d1, d2, draw))
+    if "Rubin VAE alone (D2)" in S:
+        R["Rubin VAE alone (D1)"] = ("d1", series_errors(u1["rubin_RV_ngmix"], rr, None, None, d1, d2, draw))
     R["B (D1)"] = ("d1", series_errors(d1["rubin_B_ngmix"], rr, None, None, d1, d2, draw))
     R["B' (D1)"] = ("d1", series_errors(p1["rubin_B_ngmix"], rr, None, None, d1, d2, draw))
     return S, R, d1, d2
@@ -310,11 +320,12 @@ def table(allres):
     return "\n".join(L) + "\n"
 
 
-def run(eval_dir, out=None, b="B16F", bp="Bp", dvr="DVR", csnr=None, digitized=None, rubin_ref=False, draw=0):
+def run(eval_dir, out=None, b="B16F", bp="Bp", dvr="DVR", csnr=None, digitized=None, rubin_ref=False, draw=0,
+        rvae="RVAE"):
     eval_dir = Path(eval_dir)
     od = Path(out or eval_dir / "arcelin_compare")
     od.mkdir(parents=True, exist_ok=True)
-    S, R, d1, d2 = build(eval_dir, b, bp, dvr, draw)
+    S, R, d1, d2 = build(eval_dir, b, bp, dvr, draw, rvae)
     dig = None
     if digitized and Path(digitized).exists():
         import pandas as pd
@@ -346,13 +357,14 @@ def main():
     ap.add_argument("--b", default="B16F")
     ap.add_argument("--bp", default="Bp")
     ap.add_argument("--dvr", default="DVR")
+    ap.add_argument("--rvae", default="RVAE", help="tag of the psf_eval --rubin-vae shape file")
     ap.add_argument("--csnr", help="central_snr_<tag>.npz (central_snr.py) for the teacher-based S/N axis")
     ap.add_argument("--digitized")
     ap.add_argument("--rubin-ref", action="store_true")
     ap.add_argument("--draw", type=int, default=0)
     ap.add_argument("--out")
     a = ap.parse_args()
-    run(a.eval, a.out, a.b, a.bp, a.dvr, a.csnr, a.digitized, a.rubin_ref, a.draw)
+    run(a.eval, a.out, a.b, a.bp, a.dvr, a.csnr, a.digitized, a.rubin_ref, a.draw, a.rvae)
 
 
 if __name__ == "__main__":
