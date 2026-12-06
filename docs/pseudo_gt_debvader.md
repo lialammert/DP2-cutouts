@@ -362,6 +362,43 @@ Every `panel_every` epochs, it logs the image panels:
 * Qualitative examples are chosen by quantiles of a per-galaxy score (5, 50 and 95 %), not the best cases, plus the
   brightest blends with sep < 1 FWHM. The procedure is reproducible with a fixed seed.
 
+**Implementation (2026-12-06, after the `dbl5_dvg_base` launch).** The chain, in order:
+
+1. `ab_predict.py --d2-splits holdout --d1-split holdout --n-d2 3000 --n-d1 3000 --students A B --set
+   deblend.runs.A=dbl3_dvreal --k 16 --k-cal 1 --out $D/ab_eval_holdout`: the holdout galaxies, B-CFM and
+   DebVAder-Real (standing for A) sampled on them.
+2. `psf_benchmark.py <cfg> export-eval --cache $D/ab_eval_holdout --sets d2_holdout d1_holdout --suffix holdout`
+   writes `targets_eval_holdout.csv`. The true PSFs are not on Jean Zay: `scripts/rsp/fetch_psf_bands.py
+   targets_eval_holdout.csv psf_bands_eval_holdout.npz` on the Rubin Science Platform, and `psf_benchmark.py - vis-psf
+   --targets targets_eval_holdout.csv --out vis_psf_eval_holdout.npz` (public Euclid Q1 data), both copied to
+   `psf_bench/eval/`.
+3. `pseudo_gt.py --option K --draws 16 --splits holdout --images all --subpixel rubin --tag k2img_N16_s0_subrubin`:
+   the holdout pseudo ground truths, for the evaluation only (same tag and settings as the training targets).
+4. `psf_eval.py --cache $D/ab_eval_holdout --sets d2_holdout d1_holdout --psf-suffix holdout --dvg --rubin-vae
+   --pseudo-gt k2img_N16_s0_subrubin --tag holdout_dvg`: ngmix / REGAUSS with the true PSFs on the observations, the
+   teacher, B-CFM (`rubin_B`), DebVAder-Real (`rubin_A`), the Rubin VAE alone (`rubin_RV`), the Gaussian DebVAder
+   (`rubin_DVG` draws, `rubin_DVGmu` = D(μ); its draws are seeded per galaxy, `default_rng([0, row, 77])`) and the
+   pseudo-GT draws (`rubin_PG`, D2 only). The comparisons that use the pseudo-GT are labelled `[generated]`. D1 adds
+   every model against the true isolated Rubin galaxy (`D1 <model> vs Rubin obs`).
+5. `shape_compare.py --predict` for NoRecon's draws on the same galaxies (its own convention, kept apart).
+6. `dvg_eval.py --cache ... --pseudo-gt ... --psf-suffix holdout` (GPU + CPU, shardable), then `dvg_eval.py --analyse
+   --shapes shapes_eval_holdout_dvg.npz --norecon DIR`. It writes:
+   * per-band photometry, colours, sizes, centroids and ngmix shapes, against three kinds of reference:
+     * the true isolated galaxy on D1 [independent];
+     * the pseudo-GT mean and the teacher [generated];
+     * the blend [observation, contaminated upper bound];
+   * coverage and PIT of B's draws: on D1 the posterior predictive with the observation's noise; on D2 against the
+     pseudo-GT mean, with the spread ratio B / pseudo-GT;
+   * the D2 difficulty bins: separation / FWHM, contrast, S/N_i, masked neighbours, masked VIS flux fraction and
+     pseudo-GT aperture fraction, each with its counts;
+   * e1 / e2 against VIS per S/N_i bin for B (one draw, mean of draws, D(μ)) and the baselines: R², Theil-Sen slope,
+     bias, RMSE and NMAD dispersion, before and after calibration;
+   * the paired bootstrap of RMSE(B) − RMSE(baseline);
+   * `dvg_eval.md` / `.json`, figures, and W&B group `dvg_eval`.
+
+The calibrations are fitted on one half of D1 holdout and evaluated on the other half and on D2. This departs from
+"fit on D1 val", which would need true PSFs for D1 val as well. It is still independent of every evaluated galaxy.
+
 ## 7. Risks and the simplest answers
 
 | risk | how it is measured | simplest answer if it bites |

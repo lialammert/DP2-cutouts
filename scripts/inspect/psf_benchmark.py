@@ -137,7 +137,10 @@ def select(cfg, n=500, split="test", seed=0, out=None):
     return t
 
 
-def export_eval(cfg, cache, out=None):
+def export_eval(cfg, cache, out=None, sets=(("d2", "val"), ("d1", "test")), suffix=None):
+    # sets / suffix (2026-12-06, the final evaluation on the holdout): --sets d2_holdout d1_holdout --suffix holdout
+    # writes targets_eval_holdout.csv; the PSF files fetched from it are then psf_bands_eval_holdout.npz and
+    # vis_psf_eval_holdout.npz (psf_eval.py --psf-suffix holdout)
     import pandas as pd
     import pyarrow.parquet as pq
 
@@ -145,7 +148,7 @@ def export_eval(cfg, cache, out=None):
     d = out_dir(cfg, out) / "eval"
     d.mkdir(parents=True, exist_ok=True)
     parts = []
-    for dset, sp in (("d2", "val"), ("d1", "test")):
+    for dset, sp in sets:
         p = Path(cache) / f"cache_{dset}_{sp}.npz"
         if not p.exists():
             print(f"no {p}: skipped", flush=True)
@@ -167,9 +170,12 @@ def export_eval(cfg, cache, out=None):
         parts.append(t)
         print(f"{dset} {sp}: {len(t)} galaxies, {t[['tract', 'patch']].drop_duplicates().shape[0]} patches", flush=True)
     t = pd.concat(parts, ignore_index=True)
-    t.to_csv(d / "targets_eval.csv", index=False)
-    print(f"-> {d / 'targets_eval.csv'} ({len(t)} galaxies): run scripts/rsp/fetch_psf_bands.py on it on the Rubin "
-          f"Science Platform, and psf_benchmark.py - vis-psf --targets targets_eval.csv", flush=True)
+    name = f"targets_eval_{suffix}.csv" if suffix else "targets_eval.csv"
+    t.to_csv(d / name, index=False)
+    sfx = f"_{suffix}" if suffix else ""
+    print(f"-> {d / name} ({len(t)} galaxies): run scripts/rsp/fetch_psf_bands.py {name} psf_bands_eval{sfx}.npz on "
+          f"the Rubin Science Platform, and psf_benchmark.py - vis-psf --targets {name} --out vis_psf_eval{sfx}.npz",
+          flush=True)
     return t
 
 
@@ -771,6 +777,8 @@ def main():
     ap.add_argument("--split", default="test")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out")
+    ap.add_argument("--sets", nargs="+", default=["d2_val", "d1_test"], help="export-eval: <d1|d2>_<split> caches")
+    ap.add_argument("--suffix", help="export-eval: targets_eval_<suffix>.csv")
     a = ap.parse_args()
     if a.step == "vis-psf":
         vis_psf(a.targets, a.out or "vis_psf.npz", a.cache)
@@ -782,7 +790,7 @@ def main():
     elif a.step == "export-eval":
         if not a.cache or a.cache == "vis_psf_tiles":
             raise SystemExit("export-eval needs --cache DIR (the ab_predict cache directory)")
-        export_eval(cfg, a.cache, a.out)
+        export_eval(cfg, a.cache, a.out, tuple(tuple(v.split("_", 1)) for v in a.sets), a.suffix)
     elif a.step == "bench":
         bench(cfg, a.out, tuple(a.estimators), a.workers, a.max_n, a.vis_upsample)
 

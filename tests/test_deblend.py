@@ -3389,6 +3389,69 @@ def test_pseudo_gt_generation_and_gaussian_debvader(cfg, monkeypatch, tmp_path):
     assert len(list((rd / "panels").glob("val_fixed_*.png"))) == 2 and list((rd / "panels").glob("train_random_*.png"))
     media = list((tmp_path / "wb").rglob("media/images/**/*.png"))
     assert any("dvg_panels" in str(p_) for p_ in media) and any("panels" in str(p_) for p_ in media), media[:5]
+    # post-training evaluation (2026-12-06): ab_predict cache (no student), psf_eval --dvg --pseudo-gt with a PSF
+    # suffix, dvg_eval measure + analyse (references apart), on the toy val split standing for the holdout
+    import importlib.util
+    import sys
+    _partner_table(c3)
+    d_ = Path(__file__).parents[1] / "scripts" / "inspect"
+    sys.path.insert(0, str(d_))
+    mods = {}
+    try:
+        for name in ("ab_common", "teacher_bands", "psf_benchmark", "psf_eval", "k2_draws", "ab_predict",
+                     "dvg_eval"):
+            spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
+            mods[name] = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mods[name]
+            spec.loader.exec_module(mods[name])
+        cache = tmp_path / "ev_cache"
+        mods["ab_predict"].run(c3, n_d2=6, n_d1=5, d2_splits=("val",), d1_split="val", k=2, k_cal=1, chunk=4,
+                               students=(), out=cache)
+        from dp2_cutouts.deblend import shapes as shp_
+        pbd = tmp_path / "psf_bench"
+        ev = pbd / "eval"
+        ev.mkdir(parents=True)
+        # (psf_benchmark export-eval --sets / --suffix needs the tract positions, absent from the toy metadata)
+        keys = [(f"{a}_{b}", int(r_)) for a, b in (("d2", "val"), ("d1", "val"))
+                for r_ in np.load(cache / f"cache_{a}_{b}.npz")["rows"]]
+        nk = len(keys)
+        np.savez(ev / "psf_bands_eval_ho.npz", dataset=np.array([k[0] for k in keys]),
+                 row=np.array([k[1] for k in keys]), bands=np.array(list("ugrizy")), ok=np.ones((nk, 6), bool),
+                 kernel=np.stack([np.stack([np.pad(shp_.gaussian_psf_image(1.6, 0, 0), 5)] * 6)] * nk),
+                 wcs_jacobian_arcsec=np.tile(np.array([[-0.2, 0.0], [0.0, 0.2]]), (nk, 6, 1, 1)))
+        np.savez(ev / "vis_psf_eval_ho.npz", dataset=np.array([k[0] for k in keys]),
+                 row=np.array([k[1] for k in keys]), ok=np.ones(nk, bool),
+                 psf=np.stack([shp_.gaussian_psf_image(0.9, 0, 0, n=21)] * nk))
+        res = mods["psf_eval"].run(c3, cache, k_draws=3, estimators=("ngmix",), workers=1, out=pbd,
+                                   sets=(("d2", "val"), ("d1", "val")), tag="DVG", students=False, dvg=True,
+                                   pgt="tKs", psf_suffix="ho")
+        z_ = np.load(ev / "shapes_eval_DVG.npz")
+        assert z_["d2_val__rubin_DVG_ngmix"].shape[1:] == (3, 2) and z_["d2_val__rubin_DVGmu_ngmix"].shape[1:] == (2,)
+        assert z_["d2_val__rubin_PG_ngmix"].shape[1:] == (3, 2) and np.isfinite(z_["d2_val__rubin_PG_ngmix"]).any()
+        assert "d1_val__rubin_PG_ngmix" not in z_.files and np.isfinite(z_["d1_val__dvg_lv"]).all()
+        R = res["ngmix"]
+        assert {"D2 DVG vs VIS obs", "D1 DVG vs Rubin obs", "D2 [generated] PG mean vs DVG",
+                "calibration model (DVG on D1)"} <= set(R)
+        out = tmp_path / "dvg_eval"
+        for dset in ("d2", "d1"):
+            for k in range(2):
+                mods["dvg_eval"].measure(c3, cache, dset, "val", out, psf_suffix="ho", pgt="tKs", K=4, Ks=2, Kp=2,
+                                         workers=1, chunk=4, shard=(k, 2), psf_bench=pbd)
+        r = mods["dvg_eval"].analyse(out, shapes=ev / "shapes_eval_DVG.npz", norecon=None)
+        m2, m1 = r["measures"]["d2_val"], r["measures"]["d1_val"]
+        assert "generated: pseudo-GT mean" in m2 and "independent: observed isolated Rubin" in m1
+        assert "independent: observed isolated Rubin" not in m2 and "generated: pseudo-GT mean" not in m1
+        assert np.isfinite(m1["independent: observed isolated Rubin"]["flux"]["i"]["mean image"]["all"]["median"])
+        assert "difficulty" in m2 and "sep_over_fwhm" in m2["difficulty"]
+        assert {"B (DVG) mean of draws", "pseudo-GT mean [generated]"} <= set(r["shapes"]["D2"]["models"])
+        assert "calibrated" in r["shapes"]["D2"]["models"]["B (DVG) mean of draws"]
+        assert (out / "dvg_eval.md").exists() and list(out.glob("shapes_vs_snr_D2_*.png"))
+        assert (out / "photometry_d2_val.png").exists() and (out / "difficulty.png").exists()
+    finally:
+        for name in mods:
+            sys.modules.pop(name, None)
+        if str(d_) in sys.path:
+            sys.path.remove(str(d_))
 
 
 def test_hrvae_masks_check_runs(cfg, tmp_path):

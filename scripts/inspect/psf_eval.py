@@ -41,8 +41,18 @@
 # draws decoded by its own decoder (rubin_RV_<est>); --no-students: the cached A / B draws not measured.
 # --set: config overrides (2026-12-03, B': deblend.runs.k1=dbl4_k1d deblend.runs.k2=dbl4_k2d, the draws decoded by K1' /
 # K2'); --tag: psf_eval_<tag>.json / shapes_eval_<tag>.npz next to the step-2 files (same PSF folder), not over them.
+# --dvg (2026-12-06, the Gaussian DebVAder baseline, train stage dvg, deblend.runs.dvg): its encoder on the observed
+# Rubin image (D2 blend, D1 isolated galaxy), K draws of q(z | x) and its posterior mean decoded by its frozen decoder
+# (run.json: the Rubin VAE's or K2), in the K2 frame, moved into the frame of the input on D2 like A / B
+# (rubin_DVG_<est> draws, rubin_DVGmu_<est> = D(mu)); per galaxy the posterior mean and log variance (dvg_mu, dvg_lv).
+# --pseudo-gt TAG (D2 only): the stored K2 pseudo ground truths of the cache galaxies (pseudo_gt.py, same split,
+# e.g. the holdout generated for the evaluation only), K draws in the input frame (rubin_PG_<est>): GENERATED
+# references, reported apart from the observed ones (comparisons labelled [generated]).
+# --sets d2_holdout d1_holdout (default d2_val d1_test) and --psf-suffix holdout (psf_bands_eval_holdout.npz /
+# vis_psf_eval_holdout.npz, from targets_eval_holdout.csv: psf_benchmark.py export-eval --sets ... --suffix holdout).
 # Usage: python scripts/inspect/psf_eval.py <ML config> --cache DIR_AB_PREDICT [--k-draws 16] [--estimators REGAUSS
 #        ngmix] [--workers N] [--max-n N] [--measure-only | --analyse-only] [--set KEY=VALUE] [--tag NAME]
+#        [--dvg] [--pseudo-gt TAG] [--sets d2_holdout d1_holdout] [--psf-suffix holdout]
 
 import argparse
 import json
@@ -79,10 +89,11 @@ def datasets_of(z, d1="d1_test", d2="d2_val"):
         return np.where(np.asarray(z["d1_row"]) >= 0, d1, d2)
 
 
-def psf_maps(d):
+def psf_maps(d, suffix=None):
     # {(dataset, row): (Rubin i kernel, VIS psf)} for the galaxies whose two PSFs are valid
-    R = np.load(d / "psf_bands_eval.npz")
-    V = np.load(d / "vis_psf_eval.npz")
+    sfx = f"_{suffix}" if suffix else ""
+    R = np.load(d / f"psf_bands_eval{sfx}.npz")
+    V = np.load(d / f"vis_psf_eval{sfx}.npz")
     ib = list(R["bands"]).index("i")
     # every array read ONCE (an NpzFile decompresses the whole array at each item access: 2026-12-02, job 1138923
     # spent its time re-reading the 309 MB Rubin file once per galaxy)
@@ -142,8 +153,25 @@ def _pool_map(jobs, workers):
     return list(_POOL.map(measure, jobs, chunksize=16))
 
 
+def load_dvg(cfg):
+    # the trained Gaussian DebVAder (deblend.runs.dvg): (encoder, frozen decoder, run folder, decoder name)
+    from dp2_cutouts.deblend import train
+    rd = train.run_dir(cfg, "dvg")
+    if not (rd / "DONE").exists():
+        raise RuntimeError(f"--dvg: {rd} is not a finished run")
+    rj = json.loads((rd / "run.json").read_text())
+    m, deps = rj["settings"]["model"], rj.get("dependencies") or {}
+    dname = str(m.get("decoder") or ("k2" if m.get("option") == "K" else "rubin_vae"))
+    d = int(cfg["deblend"]["latent_dim"])
+    n_r, b_r, _ = train.sizes(cfg)
+    enc = train.load_rubin_encoder(cfg, rd, d)
+    dec = train.load_decoder(Path(deps[dname]) / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+    return enc, dec, rd, dname
+
+
 def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=None, chunk=32, redecode=False,
-                rubin_vae=False, students=True, seed=0):
+                rubin_vae=False, students=True, seed=0, dvg=None, pgt=None):
+    # dvg: load_dvg(cfg) or None; pgt: the pseudo-GT tag (D2 sets only) or None
     # shapes of every image of one evaluation set -> dict of arrays (n, 2) / (n, K, 2) per image kind and estimator
     from dp2_cutouts.deblend import data
     from dp2_cutouts.deblend.evaluate import Campaign
@@ -176,8 +204,24 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
     if rubin_vae:
         kinds.append("rubin_RV")
         draws.append("RV")
+    if dvg is not None:
+        kinds += ["rubin_DVG", "rubin_DVGmu"]
+        draws.append("DVG")
+    pg = None
+    if pgt and dset == "d2":
+        from dp2_cutouts.deblend.pseudo_gt import PseudoGT
+        pg = PseudoGT(cfg, pgt, sp, images=True)
+        if not pg.has_images:
+            raise RuntimeError(f"pseudo-GT {pgt} {sp}: no stored images")
+        has_pg = np.isin(rows[idx], pg.rows)
+        note(f"{tag}: {int(has_pg.sum())}/{len(idx)} galaxies with a pseudo-GT ({pgt}, N {pg.N})")
+        kinds.append("rubin_PG")
+        draws.append("PG")
     out = {f"{kd}_{est}": np.full((len(idx), K, 2) if kd.split("_")[-1] in draws else (len(idx), 2), np.nan)
            for kd in kinds for est in estimators}
+    if dvg is not None:
+        out["dvg_mu"] = np.full((len(idx), int(cfg["deblend"]["latent_dim"])), np.nan, np.float32)
+        out["dvg_lv"] = np.full_like(out["dvg_mu"], np.nan)
     out["vis_raw_sigma_px"] = np.full(len(idx), np.nan)
     pos = 0
     for bi in range(len(ds)):
@@ -213,6 +257,32 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
             imv_ = camp.decode(rv_d, zz.reshape(-1, mu_.shape[-1]).astype(np.float32), camp.sr,
                                None if cond is None else np.repeat(np.asarray(cond), K, 0))
             dec["RV"] = (np.asarray(imv_).reshape(len(br), K, n_r, n_r, -1)[..., ac.IB], None)
+        to_in = (lambda a: ac.to_rc_frame(a, c["meta_rc_offset_x_px"][gi], c["meta_rc_offset_y_px"][gi],
+                                          axes=(-2, -1))) if dset == "d2" and "meta_rc_offset_x_px" in c else \
+            (lambda a: a)
+        # Gaussian DebVAder (2026-12-06): its encoder on the input, its frozen decoder, K2 frame -> input frame;
+        # draws seeded per galaxy (default_rng([seed, row, 77]): the same draws at every run)
+        if dvg is not None:
+            dv_e, dv_d = dvg[0], dvg[1]
+            mu_, lv_ = camp.post(dv_e, np.asarray(x[f"{key}_in"], np.float32), cond=cond, w=x.get(f"{key}_w"))
+            out["dvg_mu"][pos:pos + len(br)], out["dvg_lv"][pos:pos + len(br)] = mu_, lv_
+            eps = np.stack([np.random.default_rng([seed, int(r_), 77]).standard_normal((K, mu_.shape[-1]))
+                            for r_ in br])
+            zz = np.concatenate([mu_[:, None], mu_[:, None] + np.exp(0.5 * lv_)[:, None] * eps], 1)
+            im_ = camp.decode(dv_d, zz.reshape(-1, mu_.shape[-1]).astype(np.float32), camp.sr,
+                              None if cond is None else np.repeat(np.asarray(cond), K + 1, 0))
+            im_ = to_in(np.asarray(im_).reshape(len(br), K + 1, n_r, n_r, -1)[..., ac.IB])
+            dec["DVG"], dec["DVGmu"] = (im_[:, 1:], None), im_[:, 0]
+        # pseudo ground truths (generated): K stored draws, decoder units x the Rubin scale, K2 frame -> input frame
+        if pg is not None:
+            sel = np.flatnonzero(np.isin(br, pg.rows))
+            imp = np.full((len(br), K, n_r, n_r), np.nan, np.float32)
+            Kp = min(K, pg.N)
+            for kk in range(Kp):
+                if len(sel):
+                    t_ = pg.take(br[sel], np.full(len(sel), kk))["img"][..., ac.IB] * camp.sr[ac.IB]
+                    imp[sel, kk] = t_
+            dec["PG"] = (to_in(imp), None)
         # redecode (2026-12-03, K2'-Shape / -Moments): the teacher decoded again from the cached z_teacher_mu by the
         # configured K2 / K1 decoders (deblend.runs.k2 / k1), not the images the cache stored
         tdec = None
@@ -244,6 +314,14 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
             if rubin_vae:
                 for kk in range(K):
                     add("rubin_RV", j, kk, dec["RV"][0][j, kk], rw, nob, tr, kr, 1)
+            if dvg is not None:
+                add("rubin_DVGmu", j, None, dec["DVGmu"][j], rw, nob, tr, kr, 1)
+                for kk in range(K):
+                    add("rubin_DVG", j, kk, dec["DVG"][0][j, kk], rw, nob, tr, kr, 1)
+            if pg is not None:
+                for kk in range(K):
+                    if np.isfinite(dec["PG"][0][j, kk]).all():
+                        add("rubin_PG", j, kk, dec["PG"][0][j, kk], rw, nob, tr, kr, 1)
             e1, e2, sig, _ = pb.raw_moments(np.nan_to_num(c["vis_raw"][g]), vbad, te)
             out["vis_raw_sigma_px"][pos + j] = sig
         res = _pool_map(jobs, workers)
@@ -269,6 +347,11 @@ def measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, workers, max_n=
                                           c["meta_euclid_vis_mag"][idx].astype(float)))
                            if "meta_partner_vis_mag" in c and "meta_euclid_vis_mag" in c else nan)
     out["k_draws"] = np.int64(K)
+    if dvg is not None:
+        out["dvg_run"] = np.array(str(dvg[2]))
+        out["dvg_decoder"] = np.array(str(dvg[3]))
+    if pg is not None:
+        out["pseudo_gt_tag"] = np.array(str(pgt))
     return out
 
 
@@ -343,7 +426,8 @@ def analyse(sh, estimators, seed=0):
     res = {}
     d1 = next((v for k, v in sh.items() if k.startswith("d1_")), None)
     d2 = next((v for k, v in sh.items() if k.startswith("d2_")), None)
-    runs = [r for r in ("A", "B") if d2 is not None and f"rubin_{r}_{estimators[0]}" in d2]
+    runs = [r for r in ("A", "B", "RV", "DVG") if d2 is not None and f"rubin_{r}_{estimators[0]}" in d2]
+    has_pg = d2 is not None and f"rubin_PG_{estimators[0]}" in d2
     for est in estimators:
         g = lambda S, k: point(S[f"{k}_{est}"])  # noqa: E731
         R = {}
@@ -355,7 +439,13 @@ def analyse(sh, estimators, seed=0):
             R["D1 teacher Rubin vs Rubin obs"] = compare(g(d1, "rubin_teacher"), g(d1, "rubin_obs"), s1, r1, rng)
             R["D1 K1 VIS vs VIS obs"] = compare(g(d1, "vis_teacher"), g(d1, "vis_obs"), s1, r1, rng)
             for r in runs:
+                if f"rubin_{r}_{est}" not in d1:
+                    continue
                 R[f"D1 {r} vs VIS obs"] = compare(g(d1, f"rubin_{r}"), g(d1, "vis_obs"), s1, r1, rng)
+                # the true isolated Rubin galaxy (observed, noisy: on y) against the model (2026-12-06)
+                R[f"D1 {r} vs Rubin obs"] = compare(g(d1, f"rubin_{r}"), g(d1, "rubin_obs"), s1, r1, rng)
+            if f"rubin_DVGmu_{est}" in d1:
+                R["D1 DVGmu vs Rubin obs"] = compare(g(d1, "rubin_DVGmu"), g(d1, "rubin_obs"), s1, r1, rng)
         if d2 is not None:
             s2, r2 = d2["snr_i"], d2["resolution_vis"]
             R["D2 teacher Rubin vs VIS obs"] = compare(g(d2, "rubin_teacher"), g(d2, "vis_obs"), s2, r2, rng, extra2)
@@ -365,6 +455,19 @@ def analyse(sh, estimators, seed=0):
                 R[f"D2 {r} vs VIS obs"] = compare(g(d2, f"rubin_{r}"), g(d2, "vis_obs"), s2, r2, rng, extra2)
                 R[f"D2 {r} coverage of teacher Rubin"] = cover(d2[f"rubin_{r}_{est}"], g(d2, "rubin_teacher"))
                 R[f"D2 {r} coverage of VIS obs (lower bound)"] = cover(d2[f"rubin_{r}_{est}"], g(d2, "vis_obs"))
+                R[f"D2 blend Rubin obs vs {r}"] = compare(g(d2, "rubin_obs"), g(d2, f"rubin_{r}"), s2, r2, rng,
+                                                          extra2)
+            if f"rubin_DVGmu_{est}" in d2:
+                R["D2 DVGmu vs VIS obs"] = compare(g(d2, "rubin_DVGmu"), g(d2, "vis_obs"), s2, r2, rng, extra2)
+            # GENERATED references (the K2 pseudo ground truths): never mixed with the observed ones
+            if has_pg:
+                pgm = g(d2, "rubin_PG")
+                R["D2 [generated] PG mean vs VIS obs"] = compare(pgm, g(d2, "vis_obs"), s2, r2, rng, extra2)
+                for r in runs:
+                    R[f"D2 [generated] PG mean vs {r}"] = compare(pgm, g(d2, f"rubin_{r}"), s2, r2, rng, extra2)
+                    R[f"D2 [generated] {r} coverage of PG mean"] = cover(d2[f"rubin_{r}_{est}"], pgm)
+                R["D2 [generated] PG coverage of VIS obs (lower bound)"] = cover(d2[f"rubin_PG_{est}"],
+                                                                                 g(d2, "vis_obs"))
         # calibrations on half of D1, evaluated on the other half and on D2 (S/N_i >= 20)
         if d1 is not None:
             n1 = len(d1["snr_i"])
@@ -374,8 +477,9 @@ def analyse(sh, estimators, seed=0):
             def fit_on(kind):
                 return calib_fit(g(d1, kind)[half], g(d1, "vis_obs")[half], d1["snr_i"][half],
                                  d1["resolution_vis"][half])
-            plan = [("common (teacher D1)", fit_on("rubin_teacher"), ["rubin_teacher"] + [f"rubin_{r}" for r in runs])]
-            plan += [(f"model ({r} on D1)", fit_on(f"rubin_{r}"), [f"rubin_{r}"]) for r in runs]
+            r1s = [r for r in runs if f"rubin_{r}_{est}" in d1]
+            plan = [("common (teacher D1)", fit_on("rubin_teacher"), ["rubin_teacher"] + [f"rubin_{r}" for r in r1s])]
+            plan += [(f"model ({r} on D1)", fit_on(f"rubin_{r}"), [f"rubin_{r}"]) for r in r1s]
             for label, fit, kinds in plan:
                 C = {"fit": {f"snr{a}_res{b}": v for (a, b), v in fit.items()}, "n_fit": int(half.sum())}
                 for kind in kinds:
@@ -424,20 +528,25 @@ def print_res(res):
 
 
 def run(cfg, cache, k_draws=16, estimators=("ngmix", "REGAUSS"), workers=None, max_n=None, measure_only=False,
-        analyse_only=False, out=None, sets=SETS, tag=None, redecode=False, rubin_vae=False, students=True):
+        analyse_only=False, out=None, sets=SETS, tag=None, redecode=False, rubin_vae=False, students=True,
+        dvg=False, pgt=None, psf_suffix=None):
     d = pb.out_dir(cfg, out) / "eval"
     d.mkdir(parents=True, exist_ok=True)
     w = int(workers or os.environ.get("SLURM_CPUS_PER_TASK") or 4)
     sfx = f"_{tag}" if tag else ""
     fs = d / f"shapes_eval{sfx}.npz"
     if not analyse_only:
-        psfs = psf_maps(d)
+        psfs = psf_maps(d, psf_suffix)
         note(f"{len(psfs)} galaxies with both true PSFs")
+        dv = load_dvg(cfg) if dvg else None
+        if dv is not None:
+            note(f"DVG {dv[2]} (decoder {dv[3]})")
         flat = {}
         for dset, sp in sets:
             if ac.cache_path(cache, dset, sp).exists():
                 for k, v in measure_set(cfg, cache, dset, sp, psfs, k_draws, estimators, w, max_n,
-                                        redecode=redecode, rubin_vae=rubin_vae, students=students).items():
+                                        redecode=redecode, rubin_vae=rubin_vae, students=students, dvg=dv,
+                                        pgt=pgt).items():
                     flat[f"{dset}_{sp}__{k}"] = v
         np.savez_compressed(fs, **flat, estimators=np.asarray(estimators))
         note(f"shapes -> {fs}")
@@ -476,10 +585,16 @@ def main():
     ap.add_argument("--rubin-vae", action="store_true",
                     help="also the observed Rubin image through the frozen Rubin VAE (rubin_RV_<est>: K posterior draws)")
     ap.add_argument("--no-students", action="store_true", help="do not decode / measure the cached A / B draws")
+    ap.add_argument("--dvg", action="store_true", help="the Gaussian DebVAder (deblend.runs.dvg): rubin_DVG_<est>")
+    ap.add_argument("--pseudo-gt", help="pseudo-GT tag: its stored draws of the D2 cache galaxies (rubin_PG_<est>)")
+    ap.add_argument("--sets", nargs="+", default=[f"{a}_{b}" for a, b in SETS],
+                    help="evaluation sets <d1|d2>_<split> (caches cache_<set>.npz), e.g. d2_holdout d1_holdout")
+    ap.add_argument("--psf-suffix", help="true PSF files psf_bands_eval_<suffix>.npz / vis_psf_eval_<suffix>.npz")
     a = ap.parse_args()
+    sets = tuple(tuple(v.split("_", 1)) for v in a.sets)
     run(MLConfig.load(a.config, a.set), a.cache, a.k_draws, tuple(a.estimators), a.workers, a.max_n, a.measure_only,
-        a.analyse_only, a.out, tag=a.tag, redecode=a.redecode_teacher, rubin_vae=a.rubin_vae,
-        students=not a.no_students)
+        a.analyse_only, a.out, sets=sets, tag=a.tag, redecode=a.redecode_teacher, rubin_vae=a.rubin_vae,
+        students=not a.no_students, dvg=a.dvg, pgt=a.pseudo_gt, psf_suffix=a.psf_suffix)
 
 
 if __name__ == "__main__":
