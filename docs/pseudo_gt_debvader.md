@@ -163,6 +163,36 @@ only with `DP2_WANDB_IMAGES=1`).
 * the K1 posterior is computed from the loader's input of the masked central, as in DVReal's cache, and stored
   (`post.npy`): any draw is then mu + σ ε_k exactly.
 
+**Sub-pixel correction (2026-12-06, `--subpixel none|rubin|frame`, chosen by `scripts/inspect/subpixel_check.py`).**
+K2's centroids are 0.06" off the observation at every S/N. The suspected cause is the Rubin stamp, which is cut at
+the integer pixel nearest the target. The galaxy then lies `rubin_subpixel_dx / dy` (uniform in ±0.5 px) from the
+stamp centre. K2 reads only the VIS stamp and cannot see that position: rms 1/√12 px = 0.058".
+
+The correction translates every K2 image before it is stored or re-projected (Option R). It uses
+`pseudo_gt.fourier_shift`: zero padding to an odd size, a phase ramp, then a crop. The flux is exactly conserved
+and the light moves by +dx columns / +dy rows. Two models give the shift, in Rubin pixels:
+
+* `rubin`: K2 draws the galaxy at the stamp centre, so the shift is the target's sub-pixel position in the Rubin
+  grid. On D1 the Euclid − Rubin astrometric offset is added, so that D1 and D2 both place the galaxy at the Euclid
+  position.
+* `frame`: K2 copies the VIS position, so the shift is the VIS-to-Rubin stamp-centre offset
+  (`data.frame_offset_raw`, K2 frame).
+
+The K2 frame is the Euclid-target-centred stamp; `rc_offset` stays an integer shift applied by the loaders. The
+sub-pixel shift is therefore applied once, in the K2 frame, and never recentres anything. Each row's shift is stored
+in `shift.npy`, and the re-decoding check applies it. Option K with an image loss needs the stored train images:
+decoding the latents again would lose the translation, and `build_dvg` refuses to run that way.
+
+`subpixel_check.py` runs the following:
+
+* D1 (the k2_draws galaxies):
+  * regressions of the obs − model centroid offsets on the sub-pixel positions, with the VIS sub-pixel term and the
+    astrometric offset as extra regressors;
+  * the translation that best matches K2 to the observation (grid search, free amplitude);
+  * before / after comparisons of χ², fluxes, shapes, sizes and coverage;
+  * the Rubin VAE: amortised, MAP with and without the prior, and the MAP of the corrected K2.
+* D2 val: the translation that best matches K2, moved into the blend frame, to the real blend, against both models.
+
 ## 5. B: Gaussian DebVAder
 
 **Architecture (all existing code).**

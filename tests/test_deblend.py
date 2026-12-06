@@ -2951,6 +2951,24 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert set(kr["colours"]) == {"u-g", "g-r", "r-i", "i-z", "z-y"} and "masks" in kr and kr["rubin_vae"]
         assert (tmp_path / "kd" / "k2_draws.md").exists() and (tmp_path / "kd" / "k2_draws_summary.png").exists()
         assert list((tmp_path / "kd" / "panels").glob("panel_*.png"))
+        # subpixel_check (2026-12-06): K2 before / after the two shift models, the Rubin VAE (amortised, MAP with and
+        # without the prior, MAP of the corrected K2), the best shift; D1 in two shards, D2 val, then the analysis
+        sp_ = importlib.util.spec_from_file_location("subpixel_check", d_ / "subpixel_check.py")
+        mods["subpixel_check"] = importlib.util.module_from_spec(sp_)
+        sys.modules["subpixel_check"] = mods["subpixel_check"]
+        sp_.loader.exec_module(mods["subpixel_check"])
+        sc_ = mods["subpixel_check"]
+        for sh_ in ((0, 2), (1, 2)):
+            sc_.run_part(c2, "d1", sh_, tmp_path / "sp", tmp_path / "b", K=2, workers=1, chunk=4, map_steps=3,
+                         psf_dir=ev, n_panels=2)
+        sc_.run_part(c2, "d2", (0, 1), tmp_path / "sp", n_d2=6, min_sep=0.0, chunk=4, n_panels=1)
+        zs_ = sc_.load(tmp_path / "sp", "d1")
+        assert zs_["ng_draw_frame"].shape[1:] == (2, 6, sc_.NF) and np.isfinite(zs_["best_shift"]).all()
+        assert not any(np.ndim(v_) >= 3 and v_.shape[-2:] == (n_px, n_px) for v_ in zs_.values())   # no pixels
+        rs_ = sc_.run_analyse(c2, tmp_path / "sp")
+        assert rs_["d1"]["n"] == len(zc_["rows"]) and "before_after" in rs_["d1"] and rs_["d2"]["n"] > 0
+        assert (tmp_path / "sp" / "subpixel.md").exists() and (tmp_path / "sp" / "subpixel_regressions.png").exists()
+        assert list((tmp_path / "sp" / "panels").glob("subpixel_d1_*.png"))
         # central_snr + arcelin_compare (2026-12-04, Arcelin+21 Fig. 6a): the central's S/N from the cached teacher,
         # then every series on the toy shape files (the same file standing for B, B' and DebVaderReal's draws)
         for name in ("central_snr", "arcelin_fig6", "arcelin_compare"):
@@ -3236,6 +3254,40 @@ def test_dvreal_pseudo_targets_frames_and_training(cfg, tmp_path):
             sys.modules.pop(name, None)
 
 
+def test_fourier_shift_and_subpixel_models(cfg):
+    # pseudo_gt.fourier_shift (2026-12-06): light moves by +dx columns / +dy rows, the flux is kept, the inverse shift
+    # gives the image back; subpixel_shift: "rubin" = the sub-pixel position (+ the astrometric offset on D1),
+    # "frame" = data.frame_offset_raw in Rubin pixels
+    from dp2_cutouts.deblend import data
+    from dp2_cutouts.deblend import pseudo_gt as pg
+    from dp2_cutouts.pairs.common import RUBIN_SCALE
+    n = 31
+    yy, xx = np.indices((n, n))
+    g = lambda x0, y0: np.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * 1.8 ** 2))  # noqa: E731
+    a = np.stack([g(15, 15), g(14.5, 15.2)], -1)[None].astype(np.float32)
+    b = pg.fourier_shift(np.repeat(a, 2, 0), [0.3, -0.45], [-0.2, 0.0])
+    for k_, (dx, dy) in enumerate(((0.3, -0.2), (-0.45, 0.0))):
+        ref = np.stack([g(15 + dx, 15 + dy), g(14.5 + dx, 15.2 + dy)], -1)
+        assert np.abs(b[k_] - ref).max() < 2e-3 * ref.max()
+        assert np.allclose(b[k_].sum((0, 1)), a[0].sum((0, 1)), rtol=1e-4)
+    back = pg.fourier_shift(b[:1], -0.3, 0.2)
+    assert np.abs(back - a).max() < 1e-4
+    assert np.array_equal(pg.fourier_shift(a, 0.0, 0.0), a) or np.abs(pg.fourier_shift(a, 0.0, 0.0) - a).max() < 1e-6
+    meta = pd.DataFrame(dict(rubin_subpixel_dx=[0.3, -0.1], rubin_subpixel_dy=[-0.2, 0.4],
+                             euclid_subpixel_dx=[0.1, 0.2], euclid_subpixel_dy=[-0.3, 0.0],
+                             astrometric_west_arcsec=[0.02, -0.01], astrometric_north_arcsec=[0.0, 0.03],
+                             rc_offset_x_px=[1.0, 0.0], rc_offset_y_px=[0.0, -2.0]))
+    rows = np.array([0, 1])
+    rs, vs = float(RUBIN_SCALE), float(cfg["euclid"]["pixel_scale"])
+    assert np.allclose(pg.subpixel_shift(cfg, meta, rows, "none", "d2"), 0)
+    assert np.allclose(pg.subpixel_shift(cfg, meta, rows, "rubin", "d2"), [[0.3, -0.2], [-0.1, 0.4]], atol=1e-6)
+    r1 = pg.subpixel_shift(cfg, meta, rows, "rubin", "d1")
+    assert np.allclose(r1[:, 0], [0.3 + 0.02 / rs, -0.1 - 0.01 / rs], atol=1e-5)
+    f2 = pg.subpixel_shift(cfg, meta, rows, "frame", "d2")
+    assert np.allclose(f2, data.frame_offset_raw(meta, cfg, "d2", centering="euclid") * vs / rs, atol=1e-6)
+    assert np.allclose(f2[:, 0], [0.3 - 0.1 * vs / rs, -0.1 - 0.2 * vs / rs], atol=1e-5)    # rc_offset not used
+
+
 def test_pseudo_gt_generation_and_gaussian_debvader(cfg):
     # Gaussian DebVAder (2026-12-06): (1) pseudo-GT Option K: N draws kept apart, the eps rule and the re-decoding
     # checked, resumable (a second call does nothing), other settings on the same tag refused; the reader gives one
@@ -3256,6 +3308,10 @@ def test_pseudo_gt_generation_and_gaussian_debvader(cfg):
         assert i["complete"] and i["checks"]["redecode_ok"] and i["checks"]["eps_rule_ok"], i
         assert i["checks"]["rows_in_other_splits"] == 0
     pg.generate(c2, k1, k2, option="K", N=3, chunk=4, block=8, tag="tK")
+    for i in pg.generate(c2, k1, k2, option="K", N=2, chunk=4, block=8, tag="tKs", subpixel="frame",
+                         splits=("val",)).values():        # sub-pixel correction: stored shift, re-decoding check
+        assert i["complete"] and i["checks"]["redecode_ok"] and i["subpixel"] == "frame", i
+    assert np.abs(pg.PseudoGT(c2, "tKs", "val").take(pg.PseudoGT(c2, "tKs", "val").rows[:2], [0, 1])["img"]).sum() > 0
     with pytest.raises(RuntimeError):
         pg.generate(c2, k1, k2, option="K", N=4, chunk=4, block=8, tag="tK")
     r = pg.PseudoGT(c2, "tK", "val")

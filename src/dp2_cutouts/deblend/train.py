@@ -686,6 +686,11 @@ def build_dvg(cfg, s, seed, deps, noise):
     dec = load_decoder((deps["k2"] if opt_ == "K" else rd_rv) / "decoder_best.weights.h5", n_r, b_r, d, cfg)
     for r in readers.values():
         r.check(dec)
+    if opt_ == "K" and loss != "latent" and readers["train"].info.get("subpixel", "none") != "none" and \
+            not readers["train"].has_images:
+        # without stored images the target would be K2(z_k) decoded here, without the sub-pixel translation
+        raise RuntimeError(f"{tag}: Option K with a sub-pixel correction needs the stored train images for an "
+                           "image loss")
     # B's encoder: the Rubin VAE encoder's architecture (recorded for the reloads)
     m.update(encoder=encoder_of(rd_rv), head_hidden=head_hidden_of(rd_rv), latent_res_hidden=res_hidden_of(rd_rv),
              embed_proj=embed_proj_of(rd_rv), ivar_scale=ivar_scale_of(rd_rv))

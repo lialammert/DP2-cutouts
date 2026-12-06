@@ -49,8 +49,9 @@ def root(cfg):
     return deblend_dir(cfg) / "pseudo_gt"
 
 
-def default_tag(option, N, seed, k1_dir, k2_dir, map_steps=None):
+def default_tag(option, N, seed, k1_dir, k2_dir, map_steps=None, subpixel="none"):
     t = f"{option}_N{int(N)}_s{int(seed)}_{Path(k1_dir).name}_{Path(k2_dir).name}"
+    t += "" if subpixel == "none" else f"_sub{subpixel}"
     return t + (f"_map{int(map_steps)}" if option == "R" else "")
 
 
@@ -80,17 +81,77 @@ def decode(dec, z, cond, chunk=512):
     return np.concatenate(out)
 
 
-def make_map_fitter(dec, scale, steps, lr=0.05, chunk=512):
+def fourier_shift(a, dx, dy, pad=8, chunk=256):
+    # Sub-pixel translation of noiseless model images by a phase ramp: a (B, n, n, C), dx / dy (B,) in pixels;
+    # out(x, y) = a(x - dx, y - dy), i.e. the light moves by +dx columns (x) and +dy rows (y). Zero padding by `pad`
+    # pixels (the padded side made odd: no Nyquist term, so the result is exactly real) against the circular wrap;
+    # the total flux is kept exactly (the k = 0 term is untouched) up to what leaves the padded frame. Meant for
+    # band-limited images (PSF-convolved models), not for noisy observations.
+    import scipy.fft as sfft
+    a = np.asarray(a, np.float32)
+    B, n, m, C = a.shape
+    dx, dy = np.broadcast_to(np.asarray(dx, np.float64), (B,)), np.broadcast_to(np.asarray(dy, np.float64), (B,))
+    p = int(pad) + int((n + 2 * int(pad)) % 2 == 0)
+    N = n + 2 * p
+    ky = np.fft.fftfreq(N)[:, None]
+    kx = np.fft.fftfreq(N)[None, :]
+    out = np.empty_like(a)
+    for s in range(0, B, int(chunk)):
+        e = min(B, s + int(chunk))
+        ap = np.zeros((e - s, N, N, C), np.float32)
+        ap[:, p:p + n, p:p + m] = a[s:e]
+        F = sfft.fft2(ap, axes=(1, 2), workers=-1)
+        ph = np.exp(-2j * np.pi * (kx[None] * dx[s:e, None, None] + ky[None] * dy[s:e, None, None]))
+        r = sfft.ifft2(F * ph[..., None].astype(np.complex64), axes=(1, 2), workers=-1)
+        out[s:e] = np.real(r[:, p:p + n, p:p + m])
+    return out
+
+
+SUBPIXEL_MODES = ("none", "rubin", "frame")
+
+
+def subpixel_shift(cfg, meta, rows, mode, which="d2"):
+    # (len(rows), 2) float32, Rubin pixels (x column, y row): where the galaxy lies in the K2 frame stamp minus where
+    # K2 puts it, under one of two models of what K2 learnt (subpixel_check.py measures which holds):
+    #   "rubin"  K2 puts the galaxy at the stamp centre: the shift is the galaxy's sub-pixel position in the Rubin
+    #            grid: D2 (K2 frame = the Rubin stamp centred on the Euclid target, integer rc_offset excluded) the
+    #            Euclid position through the Rubin WCS (rubin_subpixel_dx / dy of D2); D1 (stamp centred on the
+    #            Rubin object) its sub-pixel position + the Euclid - Rubin astrometric offset;
+    #   "frame"  K2 copies the galaxy's position in the VIS stamp: the shift is the offset of the VIS stamp centre
+    #            from the Rubin stamp centre (data.frame_offset_raw, rc_offset = 0: the K2 frame), in Rubin pixels.
+    # The integer rc_offset of a Rubin-centred D2 blend is never included: it is applied apart (pseudo.to_k2_frame).
+    from ..pairs.common import RUBIN_SCALE
+    from . import data
+    rows = np.asarray(rows, np.int64)
+    if mode == "none":
+        return np.zeros((len(rows), 2), np.float32)
+    if mode not in SUBPIXEL_MODES:
+        raise ValueError(f"sub-pixel mode {mode!r}: one of {SUBPIXEL_MODES}")
+    m = meta.iloc[rows]
+    rs, vs = float(RUBIN_SCALE), float(cfg["euclid"]["pixel_scale"])
+    g = lambda c: m[c].to_numpy(np.float64) if c in m else np.zeros(len(m))  # noqa: E731
+    if mode == "frame":
+        off = data.frame_offset_raw(m, cfg, which, centering="euclid") * vs / rs
+        return np.asarray(off, np.float32)
+    sx, sy = g("rubin_subpixel_dx"), g("rubin_subpixel_dy")
+    if which == "d1":
+        sx, sy = sx + g("astrometric_west_arcsec") / rs, sy + g("astrometric_north_arcsec") / rs
+    return np.nan_to_num(np.stack([sx, sy], 1)).astype(np.float32)
+
+
+def make_map_fitter(dec, scale, steps, lr=0.05, chunk=512, prior=1.0):
     # MAP fit of z under the frozen decoder (JAX, the whole Adam loop compiled once per chunk size; the last chunk is
-    # padded with zero weights). -> fit(z0, y, w, c) -> z
+    # padded with zero weights). prior: weight of 1/2 |z|^2 (0: maximum likelihood, the decoder's own reach).
+    # -> fit(z0, y, w, c) -> z
     import jax
     import jax.numpy as jnp
     sc = jnp.asarray(np.asarray(scale, np.float32))
     steps = int(steps)
+    pw = float(prior)
 
     def loss(z, y, w, c):
         img = dec(z, cond=c) * sc
-        return jnp.sum(0.5 * jnp.sum(w * (y - img) ** 2, axis=(1, 2, 3)) + 0.5 * jnp.sum(z * z, axis=1))
+        return jnp.sum(0.5 * jnp.sum(w * (y - img) ** 2, axis=(1, 2, 3)) + 0.5 * pw * jnp.sum(z * z, axis=1))
 
     g_fn = jax.grad(loss)
 
@@ -182,7 +243,10 @@ def _cell_pick(snr, sep, frac, cell):
 # ----------------------------------------------------------------------------- generation
 def generate(cfg, k1_dir, k2_dir, rvae_dir=None, option="K", N=16, splits=("train", "val"), seed=0, images="all",
              chunk=128, block=1024, map_steps=200, map_lr=0.05, map_chunk=512, shard=(0, 1), tag=None, max_n=None,
-             time_budget_s=None, log=print):
+             time_budget_s=None, subpixel="none", log=print):
+    # subpixel (2026-12-06, subpixel_check.py): "none", "rubin" or "frame": every K2 image translated by
+    # subpixel_shift (fourier_shift) before it is stored or re-projected (Option R): the central where it lies in
+    # the Rubin grid of its blend, not where K2 puts it. Stored in shift.npy.
     # images: "all" (every split), "val" (only the non-train splits: the light layout, B decodes its train targets
     # on the fly from the latents), "none". Returns {split: info}. Resumable: the same call continues.
     from ..ml.debvader_bridge import weights_fingerprint
@@ -194,6 +258,8 @@ def generate(cfg, k1_dir, k2_dir, rvae_dir=None, option="K", N=16, splits=("trai
         raise ValueError(f"option {option!r}: K or R")
     if images not in ("all", "val", "none"):
         raise ValueError(f"images {images!r}: all, val or none")
+    if subpixel not in SUBPIXEL_MODES:
+        raise ValueError(f"subpixel {subpixel!r}: one of {SUBPIXEL_MODES}")
     if int(block) % int(chunk):
         raise ValueError(f"block ({block}) must be a multiple of chunk ({chunk})")
     t_start = time.time()
@@ -215,7 +281,7 @@ def generate(cfg, k1_dir, k2_dir, rvae_dir=None, option="K", N=16, splits=("trai
         dec_rv = train.load_decoder(rvae_dir / "decoder_best.weights.h5", n_r, b_r, d, cfg)
         fitter = make_map_fitter(dec_rv, sr, map_steps, map_lr, map_chunk)
     dec_b = dec_k2 if option == "K" else dec_rv
-    tag = tag or default_tag(option, N, seed, k1_dir, k2_dir, map_steps)
+    tag = tag or default_tag(option, N, seed, k1_dir, k2_dir, map_steps, subpixel)
     fp = dict(k1_encoder=weights_fingerprint(enc_k1), k1_decoder=weights_fingerprint(dec_k1),
               k2=weights_fingerprint(dec_k2))
     if option == "R":
@@ -227,7 +293,8 @@ def generate(cfg, k1_dir, k2_dir, rvae_dir=None, option="K", N=16, splits=("trai
                     fingerprints=fp, decoder="K2" if option == "K" else "Rubin VAE",
                     decoder_fingerprint=fp["k2"] if option == "K" else fp["rvae_decoder"],
                     config_fingerprint=cfg.fingerprint(["rubin", "euclid", "datasets", "deblend"]),
-                    d2_selection=cfg["deblend"].get("d2_selection"), d2_centering=cfg["deblend"]["d2_centering"])
+                    d2_selection=cfg["deblend"].get("d2_selection"), d2_centering=cfg["deblend"]["d2_centering"],
+                    subpixel=subpixel)
     out = {}
     for sp in splits:
         st = data.Store(cfg.dataset_dir("d2"), None, shared=True)
@@ -266,6 +333,7 @@ def _open_arrays(pdir, rows, info, n_r, b_r, nc, with_img):
     n, N, d = len(rows), info["N"], info["latent_dim"]
     nb = -(-n // info["block"])
     shapes = dict(latents=((n, N, d), np.float32), post=((n, 2, d), np.float32), cond=((n, nc), np.float32),
+                  shift=((n, 2), np.float32),
                   extra=((n, 2 + b_r), np.float32), done=((nb,), bool))
     if with_img:
         shapes["images"] = ((n, N, n_r, n_r, b_r), np.float16)
@@ -280,7 +348,8 @@ def _open_arrays(pdir, rows, info, n_r, b_r, nc, with_img):
         (pdir / "info.json").write_text(json.dumps(info, indent=1, default=str))
     else:
         old = json.loads((pdir / "info.json").read_text())
-        keys = ("option", "N", "seed", "latent_dim", "block", "map_steps", "map_lr", "fingerprints", "images")
+        keys = ("option", "N", "seed", "latent_dim", "block", "map_steps", "map_lr", "fingerprints", "images",
+                "subpixel")
         diff = {k: (old.get(k), info.get(k)) for k in keys if old.get(k) != info.get(k)}
         if diff or not np.array_equal(np.load(pdir / "rows.npy"), rows):
             raise RuntimeError(f"{pdir} exists with other settings or rows ({diff}): choose another tag")
@@ -329,6 +398,10 @@ def _generate_part(cfg, pdir, rows, meta, info, enc_k1, dec_k1, dec_k2, enc_rv, 
             c = np.asarray(x["x_psf"], np.float32) if "x_psf" in x else None
             c_rep = None if c is None else np.repeat(c, N, axis=0)
             y = decode(dec_k2, z, c_rep)                                        # decoder units, K2 frame
+            sh = subpixel_shift(cfg, meta, br, info["subpixel"], "d2")
+            if info["subpixel"] != "none":
+                y = fourier_shift(y, np.repeat(sh[:, 0], N), np.repeat(sh[:, 1], N))
+            arr["shift"][J] = sh
             w = np.asarray(x["x_w"], np.float32)
             if rc_all is not None:
                 w = to_k2_frame(w, data.offset_features(rc_all[br], np.zeros(B, int), np.zeros(B, bool)))
@@ -436,6 +509,9 @@ def finalise(cfg, pdir, rows, meta, arr, info, dec_b, log=print, n_check=None):
     c_rep = None if cond is None else np.repeat(cond, N, axis=0)
     if "images" in arr:
         img = decode(dec_b, lat.reshape(-1, d), c_rep)
+        if info["option"] == "K" and info.get("subpixel", "none") != "none":
+            sh = np.repeat(np.asarray(arr["shift"][idx]), N, axis=0)
+            img = fourier_shift(img, sh[:, 0], sh[:, 1])
         st = np.asarray(arr["images"][idx], np.float32).reshape(img.shape)
         sky = np.repeat(np.asarray(arr["extra"][idx, 2:], np.float32), N, axis=0)[:, None, None, :]
         sky = np.where(np.isfinite(sky) & (sky > 0), sky, np.nanmedian(sky))

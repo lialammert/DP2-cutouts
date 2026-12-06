@@ -32,6 +32,8 @@ def main():
     ap.add_argument("--block", type=int, default=1024)
     ap.add_argument("--time-budget-h", type=float, default=None)
     ap.add_argument("--max-n", type=int, default=None, help="first N rows of each split (tests)")
+    ap.add_argument("--subpixel", choices=["none", "rubin", "frame"], default="none",
+                    help="sub-pixel translation of the K2 images (subpixel_check.py decides which model)")
     ap.add_argument("--set", action="append", default=[])
     a = ap.parse_args()
     if "holdout" in a.splits or "test" in a.splits:
@@ -45,7 +47,7 @@ def main():
     out = pseudo_gt.generate(cfg, runs["k1"], runs["k2"], runs.get("rubin_vae"), option=a.option, N=a.draws,
                              splits=tuple(a.splits), seed=a.seed, images=a.images, chunk=a.chunk, block=a.block,
                              map_steps=a.map_steps, map_lr=a.map_lr, map_chunk=a.map_chunk, shard=(k - 1, n),
-                             tag=a.tag, max_n=a.max_n,
+                             tag=a.tag, max_n=a.max_n, subpixel=a.subpixel,
                              time_budget_s=a.time_budget_h * 3600 if a.time_budget_h else None)
     for sp, info in out.items():
         print(f"{sp}: complete={info.get('complete')} n={info.get('n')} checks={info.get('checks')}")
