@@ -2930,6 +2930,27 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
         assert np.array_equal(ztb["flux_K1K2"], ztb["flux_K1pK2p"], equal_nan=True)
         assert (tmp_path / "tb" / "teacher_bands.png").exists() and (tmp_path / "tb" / "teacher_bands.md").exists()
         mods["teacher_bands"].run(c2, {}, out=tmp_path / "tb", analyse_only=True)
+        # k2_draws (2026-12-06): K1 -> K2 draws (clean in two shards, masked with real D2 masks), the Rubin VAE
+        # compatibility, the analysis and the image panels (kept apart from the measurements)
+        sp_ = importlib.util.spec_from_file_location("k2_draws", d_ / "k2_draws.py")
+        mods["k2_draws"] = importlib.util.module_from_spec(sp_)
+        sys.modules["k2_draws"] = mods["k2_draws"]
+        sp_.loader.exec_module(mods["k2_draws"])
+        kd = dict(out=tmp_path / "kd", workers=1, K=6, Ks=4, Kv=2, rvae_steps=3, psf_dir=ev, chunk=4, n_panels=2)
+        for sh_ in ((0, 2), (1, 2)):
+            mods["k2_draws"].run(c2, tmp_path / "b", "clean", sh_, **kd)
+        mods["k2_draws"].run(c2, tmp_path / "b", "masked", (0, 1), **dict(kd, rvae_steps=-1))
+        zc_ = mods["k2_draws"].load_all(tmp_path / "kd", "clean")
+        assert bool(zc_["_complete"]) and zc_["ng_draw"].shape[1:] == (4, 6, mods["k2_draws"].NF)
+        assert zc_["F_draw"].shape[1:] == (6, 6) and zc_["chi2_rv"].shape[1:] == (6, 6)
+        zm_ = mods["k2_draws"].load_all(tmp_path / "kd", "masked")
+        assert np.array_equal(np.sort(zm_["rows"]), np.sort(zc_["rows"])) and "frac_flux" in zm_
+        n_px = int(c2["rubin"]["stamp_px"])
+        assert not any(np.ndim(v_) >= 3 and v_.shape[-2:] == (n_px, n_px) for v_ in zc_.values())   # no pixels
+        kr = mods["k2_draws"].run(c2, out=tmp_path / "kd", analyse_only=True)
+        assert set(kr["colours"]) == {"u-g", "g-r", "r-i", "i-z", "z-y"} and "masks" in kr and kr["rubin_vae"]
+        assert (tmp_path / "kd" / "k2_draws.md").exists() and (tmp_path / "kd" / "k2_draws_summary.png").exists()
+        assert list((tmp_path / "kd" / "panels").glob("panel_*.png"))
         # central_snr + arcelin_compare (2026-12-04, Arcelin+21 Fig. 6a): the central's S/N from the cached teacher,
         # then every series on the toy shape files (the same file standing for B, B' and DebVaderReal's draws)
         for name in ("central_snr", "arcelin_fig6", "arcelin_compare"):
