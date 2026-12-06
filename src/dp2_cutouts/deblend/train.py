@@ -624,14 +624,20 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
         mx = tr.get("val_max_examples")
         if mx and len(rows) > int(mx):
             rows = np.sort(np.random.default_rng(seed).choice(rows, int(mx), replace=False))
-        rows = _trim(rows, g)
         ps = s.get("pseudo") or {}
-        # Gaussian DebVAder (2026-12-06): the pseudo-GT readers, whether the images are read, whether D4 is applied
+        # Gaussian DebVAder (2026-12-06): the pseudo-GT readers, whether the images are read, whether D4 is applied;
+        # eligible: the rows kept by deblend.dvg.max_masked_ap_frac (train and val), the others left in D2
         dv = s.get("_dvg") or {}
         gkw = (lambda sp: dict(pseudo_gt=dv["pseudo_gt"][sp], pgt_images=dv["images"])) if dv else (lambda sp: {})
+        tkw = {}
+        if dv.get("eligible") is not None:
+            rows = rows[np.isin(rows, dv["eligible"]["val"])]
+            r_tr = data.d2_rows(st.meta, "train", cfg["deblend"]["d2_centering"], keep)
+            tkw = dict(indices=r_tr[np.isin(r_tr, dv["eligible"]["train"])])
+        rows = _trim(rows, g)
         return (data.D2Batches(cfg, "train", bs, True, seed, fields=f2, meta_columns=cols, shape_targets=shp,
                                geometry=geo, pseudo=ps.get("train"), hr=hr, augment=dv.get("augment", True),
-                               **gkw("train"), **ckw, **kw),
+                               **gkw("train"), **tkw, **ckw, **kw),
                 data.D2Batches(cfg, "val", bs, False, seed, indices=rows, fields=f2, meta_columns=cols,
                                val_noise=noise.get("d2"), shape_targets=shp, geometry=geo, pseudo=ps.get("val"),
                                hr=hr, **gkw("val"), **ckw, **vkw))
@@ -659,8 +665,13 @@ def inherit_encoder(stage, m, s_src, src):
 def build_dvg(cfg, s, seed, deps, noise):
     # Gaussian DebVAder on real D2 blends with K2 pseudo ground truths (2026-12-06, Anna; docs/pseudo_gt_debvader.md
     # section 5; models.RunDVGModel). deblend.dvg:
-    #   pseudo_gt_tag   the generated pseudo-GT (scripts/inspect/pseudo_gt.py), required; its option (K / R) sets the
-    #                   frozen decoder: K2 (Option K) or the Rubin VAE's (Option R), checked by fingerprint
+    #   pseudo_gt_tag   the generated pseudo-GT (scripts/inspect/pseudo_gt.py), required
+    #   decoder         auto (the pseudo-GT's: K2 for Option K, the Rubin VAE's for Option R, checked by fingerprint) |
+    #                   rubin_vae | k2. 2026-12-06 evening (Anna's baseline): the K2 images (Option K generation,
+    #                   --subpixel rubin) as image targets of B = the Rubin VAE encoder + its frozen decoder; the
+    #                   stored latents (K1 space) are then traceability only: image loss and stored images required
+    #   max_masked_ap_frac   eligibility (default 0.15): rows whose masked VIS pixel fraction in the aperture is larger
+    #                   are left out of training and validation (counted in run.json, kept in D2)
     #   loss            image (a) | latent (b) | both; lambda_latent (both), beta (image term, default 1),
     #                   analytic (Option K only: KL(q_K1 || q) instead of the NLL of the stored draw)
     #   init            rubin_vae (the whole Rubin VAE encoder; Option R default) | trunk (its embedding, a new head;
@@ -683,9 +694,26 @@ def build_dvg(cfg, s, seed, deps, noise):
         raise RuntimeError(f"deblend.dvg.option {m.get('option')!r} vs the pseudo-GT's {opt_!r}")
     m["option"] = opt_
     rd_rv = deps["rubin_vae"]
-    dec = load_decoder((deps["k2"] if opt_ == "K" else rd_rv) / "decoder_best.weights.h5", n_r, b_r, d, cfg)
-    for r in readers.values():
-        r.check(dec)
+    dname = str(m.get("decoder") or "auto")
+    if dname == "auto":
+        dname = "k2" if opt_ == "K" else "rubin_vae"
+    if dname not in ("k2", "rubin_vae"):
+        raise ValueError(f"deblend.dvg.decoder {m.get('decoder')!r}: auto, k2 or rubin_vae")
+    m["decoder"] = dname
+    # the stored latents are in the frozen decoder's space only when it is the pseudo-GT's own decoder
+    latent_match = (dname == "k2") == (opt_ == "K")
+    m["latent_targets_valid"] = latent_match
+    dec = load_decoder((deps["k2"] if dname == "k2" else rd_rv) / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+    if latent_match:
+        for r in readers.values():
+            r.check(dec)
+    else:
+        if loss != "image":
+            raise RuntimeError(f"deblend.dvg: decoder {dname} with Option {opt_} pseudo-GT: the stored latents are "
+                               "not in its space, only loss: image is possible")
+        if not all(r.has_images for r in readers.values()):
+            raise RuntimeError(f"{tag}: decoder {dname} with Option {opt_}: the targets must be the stored images "
+                               "(generate with --images all)")
     if opt_ == "K" and loss != "latent" and readers["train"].info.get("subpixel", "none") != "none" and \
             not readers["train"].has_images:
         # without stored images the target would be K2(z_k) decoded here, without the sub-pixel translation
@@ -698,7 +726,7 @@ def build_dvg(cfg, s, seed, deps, noise):
                            side="rubin", proj=m["embed_proj"], ivar_scale=m["ivar_scale"], name="encoder")
     wkw = {} if m["ivar_scale"] is None else dict(w=ops.ones((1, n_r, n_r, b_r)))
     encoder(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg), **wkw)
-    init = str(m.get("init") or ("rubin_vae" if opt_ == "R" else "trunk"))
+    init = str(m.get("init") or ("rubin_vae" if dname == "rubin_vae" else "trunk"))
     m["init"] = init
     if init in ("rubin_vae", "trunk"):
         src = load_rubin_encoder(cfg, rd_rv, d)
@@ -715,7 +743,14 @@ def build_dvg(cfg, s, seed, deps, noise):
     aug = loss == "image" and readers["train"].has_images and bool(m.get("augment", True))
     m["augment_d2"] = aug
     w_d1 = float(m.get("weight_d1", 0.0))
-    s["_dvg"] = dict(pseudo_gt=readers, augment=aug, images=loss != "latent")
+    thr = m.get("max_masked_ap_frac", 0.15)
+    elig = {sp: r.eligible(thr) for sp, r in readers.items()}
+    s["eligibility"] = dict(max_masked_ap_frac=thr, **{
+        sp: dict(generated=int(len(r.rows)), eligible=int(len(elig[sp])),
+                 excluded=int(len(r.rows) - len(elig[sp])), not_measured=int(np.isnan(r.frac_ap).sum()))
+        for sp, r in readers.items()})
+    print(f"dvg eligibility (masked VIS aperture pixels <= {thr}): {s['eligibility']}", flush=True)
+    s["_dvg"] = dict(pseudo_gt=readers, augment=aug, images=loss != "latent", eligible=elig)
     s["fields"], s["d2_fields"] = ("rubin",), ("blend",)
     loaders = _loaders(cfg, s, "mixed" if w_d1 > 0 else "d2", seed, noise=noise)
     s.pop("_dvg")
@@ -728,7 +763,8 @@ def build_dvg(cfg, s, seed, deps, noise):
     s["_dvg_readers"] = readers
     model = RunDVGModel(encoder, dec, data.load_norm_stats(cfg)["rubin"]["scale"], loss, float(m.get("beta", 1.0)),
                         float(m.get("lambda_latent", 1.0)), bool(m.get("analytic", False)), w_d1,
-                        float(m.get("weight_d2", 1.0)), seed, k1_space=opt_ == "K", name="run_dvg")
+                        float(m.get("weight_d2", 1.0)), seed, k1_space=dname == "k2" and opt_ == "K",
+                        latent_targets=latent_match, name="run_dvg")
     return model, loaders, dict(dec=dec), dict(encoder=encoder)
 
 
@@ -2271,8 +2307,10 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
     if stage == "dvg":
         # before the W&B logger: its epoch scalars (dvg_*) then go into the epoch logs
         from .dvg import DVGMonitor
-        raw = raw + [DVGMonitor(cfg, va, rd, dvg_readers, m["option"], s["d"], wb, int(m.get("monitor_batches", 8)),
-                                int(m.get("panel_every", 5)), seed_v)]
+        k1sp = "K" if (m.get("decoder", "k2") == "k2" and m["option"] == "K") else "R"
+        raw = raw + [DVGMonitor(cfg, va, rd, dvg_readers, k1sp, s["d"], wb, int(m.get("monitor_batches", 8)),
+                                int(m.get("panel_every", 5)), seed_v, max_frac_ap=m.get("max_masked_ap_frac", 0.15),
+                                n_fixed=int(m.get("panel_fixed", 4)), n_random=int(m.get("panel_random", 2)))]
     first = [GradNormLogger(rd)] + raw + [wb] + ([EMAValidation()] if ema else []) + extra
     cbs = callbacks(rd, subs, t["early_stopping_patience"], resumable, t.get("backup_every_steps"),
                     monitor=monitor, start_epoch=start_epoch, ema=(lambda: EMAWeights(opt)) if ema else None,

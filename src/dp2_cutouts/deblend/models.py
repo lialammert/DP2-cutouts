@@ -2177,7 +2177,7 @@ class RunDVGModel(Tracked):
     LOSSES = ("image", "latent", "both")
 
     def __init__(self, encoder, dec, scale, loss="latent", beta=1.0, lambda_latent=1.0, analytic=False, w_d1=0.0,
-                 w_d2=1.0, seed=0, k1_space=False, **kw):
+                 w_d2=1.0, seed=0, k1_space=False, latent_targets=True, **kw):
         super().__init__(**kw)
         if loss not in self.LOSSES:
             raise ValueError(f"deblend.dvg.loss {loss!r}: one of {self.LOSSES}")
@@ -2186,14 +2186,20 @@ class RunDVGModel(Tracked):
         # k1_space (Option K): B's latent is in K1's space, so KL(q_K1 || q) and |mu - mu_K1| are tracked (meaningless
         # with Option R, whose latent is the Rubin VAE's)
         self.k1_space = bool(k1_space)
+        # latent_targets False (2026-12-06 evening): the stored latents are not in the frozen decoder's space (K2
+        # images as targets of the Rubin VAE decoder): no latent term, not even tracked
+        self.latent_targets = bool(latent_targets)
+        if not self.latent_targets and loss != "image":
+            raise ValueError("without latent targets in the decoder's space only the image loss is possible")
         self.encoder, self.dec = encoder, dec
         self.dec.trainable = False
         self.scale = _t(scale)
         self.loss, self.beta, self.lam, self.analytic = loss, float(beta), float(lambda_latent), bool(analytic)
         self.w = dict(d1=float(w_d1), d2=float(w_d2))
         self.seed_gen = keras.random.SeedGenerator(seed)
-        names = ["total_loss", "loss_d2", "nll_d2", "chi2_d2", "kl_d2", "znll_d2", "sigma_mean_d2", "lv_mean_d2",
-                 "active_dims_d2"] + (["kl_teacher_d2", "dmu_rms_d2"] if self.k1_space else [])
+        names = ["total_loss", "loss_d2", "nll_d2", "chi2_d2", "kl_d2", "sigma_mean_d2", "lv_mean_d2",
+                 "active_dims_d2"] + (["znll_d2"] if self.latent_targets else []) + \
+            (["kl_teacher_d2", "dmu_rms_d2"] if self.k1_space else [])
         if self.w["d1"] > 0:
             names += ["loss_d1", "nll_d1", "chi2_d1", "kl_d1"]
         self.setup_trackers(names)
@@ -2239,7 +2245,8 @@ class RunDVGModel(Tracked):
                     if self.loss != "latent":
                         term = term + t["nll_d2"] + self.beta * kl
                 zk, post = x[p + "pgt_z"], x[p + "pgt_post"]
-                t["znll_d2"] = ops.mean(0.5 * ops.sum(lv + (zk - mu) ** 2 / ops.exp(lv), axis=-1))
+                if self.latent_targets:
+                    t["znll_d2"] = ops.mean(0.5 * ops.sum(lv + (zk - mu) ** 2 / ops.exp(lv), axis=-1))
                 if self.k1_space:
                     t["kl_teacher_d2"] = ops.mean(kl_diag_diag(post[:, 0], post[:, 1], mu, lv))
                     t["dmu_rms_d2"] = ops.sqrt(ops.mean((mu - post[:, 0]) ** 2))

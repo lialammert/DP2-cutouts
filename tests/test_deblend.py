@@ -3288,12 +3288,14 @@ def test_fourier_shift_and_subpixel_models(cfg):
     assert np.allclose(f2[:, 0], [0.3 - 0.1 * vs / rs, -0.1 - 0.2 * vs / rs], atol=1e-5)    # rc_offset not used
 
 
-def test_pseudo_gt_generation_and_gaussian_debvader(cfg):
+def test_pseudo_gt_generation_and_gaussian_debvader(cfg, monkeypatch, tmp_path):
     # Gaussian DebVAder (2026-12-06): (1) pseudo-GT Option K: N draws kept apart, the eps rule and the re-decoding
     # checked, resumable (a second call does nothing), other settings on the same tag refused; the reader gives one
     # draw per row; (2) Option R in two shards, MAP fit, images of val only; (3) the dvg stage trains with each loss
     # (latent analytic and image on K, both with D1 replay and latent on R), the decoder frozen, the monitor written,
     # the encoder starting as the Rubin VAE's (Option R).
+    from pathlib import Path
+
     from dp2_cutouts.deblend import pseudo_gt as pg
     from dp2_cutouts.deblend import train
     from dp2_cutouts.mlconfig import MLConfig
@@ -3308,10 +3310,24 @@ def test_pseudo_gt_generation_and_gaussian_debvader(cfg):
         assert i["complete"] and i["checks"]["redecode_ok"] and i["checks"]["eps_rule_ok"], i
         assert i["checks"]["rows_in_other_splits"] == 0
     pg.generate(c2, k1, k2, option="K", N=3, chunk=4, block=8, tag="tK")
-    for i in pg.generate(c2, k1, k2, option="K", N=2, chunk=4, block=8, tag="tKs", subpixel="frame",
-                         splits=("val",)).values():        # sub-pixel correction: stored shift, re-decoding check
-        assert i["complete"] and i["checks"]["redecode_ok"] and i["subpixel"] == "frame", i
-    assert np.abs(pg.PseudoGT(c2, "tKs", "val").take(pg.PseudoGT(c2, "tKs", "val").rows[:2], [0, 1])["img"]).sum() > 0
+    # the baseline's pseudo-GT (2026-12-06 evening): K2 images moved by the "rubin" sub-pixel shift, every split
+    monkeypatch.setenv("DP2_WANDB", "1")
+    monkeypatch.setenv("DP2_WANDB_IMAGES", "1")
+    monkeypatch.setenv("DP2_WANDB_LIB", str(Path.home() / "wbtest" / "lib"))
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    monkeypatch.setenv("WANDB_DIR", str(tmp_path / "wb"))
+    (tmp_path / "wb").mkdir()
+    for i in pg.generate(c2, k1, k2, option="K", N=4, chunk=4, block=8, tag="tKs", subpixel="rubin").values():
+        ch = i["checks"]
+        assert i["complete"] and ch["redecode_ok"] and i["subpixel"] == "rubin", i
+        assert ch["shift_matches_mode"] and ch.get("rc_offset_integer", True) and ch["shift_abs_max_px"] <= 0.5 + 1e-6
+    rs_ = pg.PseudoGT(c2, "tKs", "val")
+    assert np.abs(rs_.take(rs_.rows[:2], [0, 1])["img"]).sum() > 0 and np.isfinite(rs_.frac_ap).all()
+    assert len(rs_.eligible(0.15)) <= len(rs_.rows) and len(rs_.eligible(None)) == len(rs_.rows)
+    pdir_ = next((pg.root(c2) / "tKs" / "val").glob("part_*"))
+    man_ = pd.read_parquet(pdir_ / "manifest.parquet")
+    assert {"masked_vis_pix_frac_ap", "shift_x_px", "draw_seeds", "euclid_original_key"} <= set(man_.columns)
+    assert list((pdir_ / "panels").glob("panel_*.png"))
     with pytest.raises(RuntimeError):
         pg.generate(c2, k1, k2, option="K", N=4, chunk=4, block=8, tag="tK")
     r = pg.PseudoGT(c2, "tK", "val")
@@ -3348,6 +3364,31 @@ def test_pseudo_gt_generation_and_gaussian_debvader(cfg):
             assert (rd / "start_val.json").exists() and s["model"]["init"] == "rubin_vae"
         else:
             assert "kl_teacher_d2" in h and s["model"]["init"] == "trunk"
+    # the baseline (2026-12-06 evening, Anna): K2 image targets, the frozen Rubin VAE decoder, the encoder from the
+    # Rubin VAE's, image loss, eligibility cut; panels (six bands + RGB) written and logged to W&B (offline) from
+    # the start
+    raw3 = json.loads(json.dumps(cfg.raw))
+    raw3["deblend"]["runs"]["dvg"] = "t_dvg_base"
+    raw3["deblend"]["dvg"] = dict(pseudo_gt_tag="tKs", loss="image", decoder="rubin_vae", init="rubin_vae",
+                                  max_masked_ap_frac=0.15, monitor_batches=2, panel_every=1, panel_fixed=2,
+                                  panel_random=1, train=dict(batch_size=4, epochs=2))
+    c3 = MLConfig(raw=raw3, path=cfg.path)
+    with pytest.raises(RuntimeError):            # the stored latents are not the Rubin VAE's: no latent loss
+        c4 = MLConfig(raw=json.loads(json.dumps(raw3)), path=cfg.path)
+        c4.raw["deblend"]["dvg"]["loss"] = "latent"
+        c4.raw["deblend"]["runs"]["dvg"] = "t_dvg_base_latent"
+        train.train(c4, "dvg", max_steps=2)
+    rd = train.train(c3, "dvg", max_steps=6)
+    assert (rd / "DONE").exists() and json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+    s = json.loads((rd / "run.json").read_text())["settings"]
+    assert s["model"]["decoder"] == "rubin_vae" and not s["model"]["latent_targets_valid"]
+    assert s["model"]["init"] == "rubin_vae" and s["eligibility"]["val"]["eligible"] > 0
+    h = pd.read_csv(rd / "history.csv")
+    assert "znll_d2" not in h and "kl_teacher_d2" not in h and np.isfinite(h["val_nll_d2"]).all()
+    assert any(c.startswith("grad_norm") for c in h.columns)
+    assert len(list((rd / "panels").glob("val_fixed_*.png"))) == 2 and list((rd / "panels").glob("train_random_*.png"))
+    media = list((tmp_path / "wb").rglob("media/images/**/*.png"))
+    assert any("dvg_panels" in str(p_) for p_ in media) and any("panels" in str(p_) for p_ in media), media[:5]
 
 
 def test_hrvae_masks_check_runs(cfg, tmp_path):

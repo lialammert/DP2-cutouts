@@ -195,6 +195,34 @@ decoding the latents again would lose the translation, and `build_dvg` refuses t
 
 ## 5. B: Gaussian DebVAder
 
+**Baseline retained by Anna (2026-12-06 evening).** This setup supersedes the K / R choice below for the first
+experiment. It reproduces DebVAder; only the origin of the ground truths changes.
+
+* **Targets.** For every D2 central: 16 K1 posterior draws of the masked VIS stamp, decoded by the frozen K2 and
+  translated by the `rubin` sub-pixel shift. Generation command: `pseudo_gt.py --option K --draws 16
+  --subpixel rubin --images all`, tag `k2img_N16_s0_subrubin`, splits train and val. There is no MAP projection.
+  The stored K1 latents are kept for traceability only.
+* **B.** The flat8 Rubin VAE encoder, including its Gaussian heads, is the only trainable part. The decoder is
+  `dbl2_rubin_vae_flat8_mlphead`, frozen (`deblend.dvg.decoder: rubin_vae`). The instrumental conditioning is the
+  existing one (Rubin PSF features).
+* **Loss.** DebVAder's: a Gaussian NLL of the stored draw with the blend's inverse variance (moved into the K2
+  frame), plus β = 1 × KL(q || N(0, I)), with z sampled by reparameterisation. One of the 16 draws is drawn per
+  presentation; validation uses a fixed draw per galaxy. Six bands, no D1 replay.
+* **Eligibility.** Galaxies whose masked VIS pixel fraction in the aperture is above 0.15 are left out of training
+  and validation (`deblend.dvg.max_masked_ap_frac`). The aperture is r ≤ 3 σ_VIS, as `frac_pix_ap` in k2_draws.
+  The counts go into `run.json` (`eligibility`); D2 is not modified.
+* **Frame.** The targets live in the K2 frame, centred on the Euclid target. The blend's weights reach that frame
+  by the integer `rc_offset` (checked: `rc_offset_integer`). The stored shift equals the mode's (checked:
+  `shift_matches_mode`) and is applied once, before storage.
+* **W&B.** Panels with six bands plus an RGB composite (`deblend/panels.py`), on one photometric scale per band,
+  the blend's, in the blend's frame. They are logged:
+  * during the generation, one galaxy per block;
+  * at the start of training and every `panel_every` epochs, for fixed train and val galaxies plus random ones.
+
+  The panels show the blend, the Euclid original and masked stamps, the pseudo-GT draws, the selected target,
+  D(μ_B), B's draws with their mean and pixel std, and the residuals in sky σ. The usual scalars are logged too:
+  loss terms, KL, the σ and μ histograms, gradient norms and the collapse alarm.
+
 **Architecture (all existing code).**
 
 * The encoder is `ImageEncoder(arch="flat8", head_hidden=128, side="rubin")` with the Rubin PSF as condition. This is

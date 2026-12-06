@@ -358,7 +358,7 @@ deblend:
          c2: dbl3_c2, c3: dbl3_c3, k12: dbl3_k12, b2: dbl3_b2, b3: dbl3_b3,
          a2: dbl3_a2, boracle: dbl3_boracle, norecon: dbl3_norecon, dvreal: dbl3_dvreal, hr1a: hr_1a,
          k1d: dbl4_k1d, bclip: dbl4_bclip, bjac: dbl4_bjac, bherm: dbl4_bherm,
-         bes: dbl4_bes, k2f: dbl4_k2shape, k1s: dbl4_k1shape, battn: dbl4_battn, dvg: dbl5_dvg}
+         bes: dbl4_bes, k2f: dbl4_k2shape, k1s: dbl4_k1shape, battn: dbl4_battn, dvg: dbl5_dvg_base}
   student_checkpoint: best         # the students' checkpoint read by the evaluations (train.load_student): best | last
   campaign:                        # self-advancing Slurm campaign (deblend/campaign.py, submit_deblend.sh)
     qos: qos_gpu_a100-dev          # QoS whose queued jobs are counted (overridden by --qos= in DP2_GPU_EXTRA)
@@ -644,14 +644,18 @@ deblend:
            train: {batch_size: 192, learning_rate: 3.0e-5, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 40,
                    early_stopping_patience: 6, global_clipnorm: 2.985e+5}}
   # Gaussian DebVAder on real blends with K2 pseudo ground truths (2026-12-06, Anna; by hand: dp2-ml <cfg>
-  # deblend-train dvg, NOT before Anna's go; docs/pseudo_gt_debvader.md, train.build_dvg, models.RunDVGModel). The
-  # Rubin VAE encoder reads the D2 blend; frozen decoder = the pseudo-GT's option (K: K2, R: Rubin VAE); one of the N
-  # stored draws per presentation. pseudo_gt_tag: the folder written by scripts/inspect/pseudo_gt.py (required).
-  # loss: latent (b, proposed main B) | image (a, the DebVAder control) | both. global_clipnorm: from a pilot.
-  dvg: {pseudo_gt_tag: null, loss: latent, init: null, weight_d1: 0.0, weight_d2: 1.0, beta: 1.0, lambda_latent: 1.0,
-        analytic: false, augment: true, monitor_batches: 8, panel_every: 5, keep_start_if_best: true, ema: 0.999,
-        train: {batch_size: 128, learning_rate: 1.0e-4, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 60,
-                early_stopping_patience: 8, global_clipnorm: null}}
+  # deblend-train dvg; docs/pseudo_gt_debvader.md, train.build_dvg, models.RunDVGModel). The Rubin VAE encoder reads
+  # the D2 blend; one of the N stored draws per presentation.
+  # Baseline of 2026-12-06 evening (Anna): targets = the 16 K2 images per D2 central (pseudo_gt.py --option K
+  # --draws 16 --subpixel rubin --images all, tag k2img_N16_s0_subrubin), decoder = the frozen Rubin VAE decoder
+  # (flat8), the encoder (with its Gaussian heads) from the Rubin VAE encoder, DebVAder's loss in image space
+  # (Gaussian NLL with the blend's ivar + KL to N(0, I), beta 1), six bands, no D1 replay, masked VIS aperture pixel
+  # fraction <= 0.15. Learning rate and clipping as DVReal (the same summed-pixel NLL: lr 1e-4 unclipped diverged).
+  dvg: {pseudo_gt_tag: k2img_N16_s0_subrubin, loss: image, decoder: rubin_vae, init: rubin_vae, weight_d1: 0.0,
+        weight_d2: 1.0, beta: 1.0, lambda_latent: 1.0, analytic: false, augment: true, max_masked_ap_frac: 0.15,
+        monitor_batches: 8, panel_every: 2, panel_fixed: 4, panel_random: 2, keep_start_if_best: true, ema: 0.999,
+        train: {batch_size: 128, learning_rate: 3.0e-5, warmup_frac: 0.02, final_lr_frac: 0.01, epochs: 60,
+                early_stopping_patience: 8, global_clipnorm: 2.985e+5}}
   # HR-VAE Stage 1A (2026-12-01, Anna; by hand: dp2-ml <cfg> deblend-train hr1a): hierarchical Euclid deblending VAE
   # from scratch (models.HRVAE1AModel, deblend/hrdata.py): central z_c (32) from the whole VIS scene, residual z_r (32)
   # from [scene, scene - E_c^] and z_c, two positive VIS decoders; scene NLL + central NLL (M_c = ~dilate(fill, 2))

@@ -24,8 +24,11 @@
 #   K2's frame (centred on the Euclid target, as D1 and every K2 decoding); absent with images="none"
 #   fit.npy (n, N, 3) float32, Option R only: MAP chi2 per valid pixel against the K2 draw, flux ratio MAP / draw
 #   (sum over the valid pixels and bands), steps
-#   extra.npy (n, 2 + bands) float32: masked VIS flux fraction (K1's VIS model of the central, decoded from mu_K1),
-#   masked VIS pixel fraction, sky sigma per band in decoder units (from the blend's ivar)
+#   extra.npy (n, 3 + bands) float32: masked VIS flux fraction (K1's VIS model of the central, decoded from mu_K1),
+#   masked VIS pixel fraction (stamp), masked VIS pixel fraction in the aperture (r <= 3 sigma_vis_px around the
+#   target, k2_draws' frac_pix_ap: the eligibility cut of B, deblend.dvg.max_masked_ap_frac), sky sigma per band in
+#   decoder units (from the blend's ivar)
+#   shift.npy (n, 2) float32: the sub-pixel translation applied to every K2 image (Rubin pixels, x column, y row)
 #   done.npy (n_blocks,) bool: blocks of `block` galaxies written; a restart skips them (resumable)
 #   manifest.parquet (written when every block is done): D2 row, catalogue columns, extra columns
 #   info.json: settings, runs and weight fingerprints, config hash, git commit, units, frame, timings, checks
@@ -42,6 +45,8 @@ MANIFEST_COLUMNS = ("split", "group_id", "euclid_object_id", "rubin_object_id", 
                     "rc_offset_x_px", "rc_offset_y_px", "snr_i", "snr_vis", "euclid_vis_mag", "partner_vis_mag",
                     "partner_sep_arcsec", "sigma_vis_px", "n_rubin_in_group", "n_euclid_in_group")
 BAND_I = 3
+N_EXTRA = 3                     # extra.npy columns before the sky sigmas
+AP_SIGMA, AP_DEFAULT_PX = 3.0, 9.0   # aperture of the masked-pixel fraction: 3 sigma_vis_px (9 VIS px without it)
 
 
 def root(cfg):
@@ -240,6 +245,76 @@ def _cell_pick(snr, sep, frac, cell):
     return int(np.argmin(((r - tgt) ** 2).sum(1)))
 
 
+def masked_ap_frac(msk, meta, rows, cfg):
+    # (B,) fraction of the VIS pixels with no weight in the central's input (masked partner or invalid) within
+    # AP_SIGMA sigma_vis_px of the target (VIS stamp centre + its sub-pixel position): k2_draws' frac_pix_ap
+    n_e = msk.shape[-1]
+    c = (n_e - 1) / 2.0
+    g = lambda col: meta[col].to_numpy(float)[rows] if col in meta else np.full(len(rows), np.nan)  # noqa: E731
+    sig = g("sigma_vis_px")
+    rad = np.where(np.isfinite(sig) & (sig > 0), AP_SIGMA * sig, AP_DEFAULT_PX)
+    ex, ey = np.nan_to_num(g("euclid_subpixel_dx")), np.nan_to_num(g("euclid_subpixel_dy"))
+    yy, xx = np.indices((n_e, n_e))
+    ap = np.hypot(xx[None] - (c + ex)[:, None, None], yy[None] - (c + ey)[:, None, None]) <= rad[:, None, None]
+    return ((msk & ap).sum((1, 2)) / np.maximum(ap.sum((1, 2)), 1)).astype(np.float32)
+
+
+def gen_panel(path, cfg, ds, x, q, row, draws, msk, sky, rc, title):
+    # one galaxy of the generation: blend, Euclid original and masked, mask, 4 pseudo-GT draws, their mean and pixel
+    # std, blend - mean (sky sigmas); the pseudo-GT moved into the blend's frame (-rc_offset, integer), six bands + RGB
+    from .panels import band_scales, grid_png
+    from .pseudo import shift_int
+    vis_b = list(cfg["euclid"]["bands"]).index(cfg["deblend"]["euclid_band"])
+    key = "euclid_flux_unmasked" if "euclid_flux_unmasked" in ds.st.names() else "euclid_flux"
+    v_orig = np.asarray(ds.st.take(key, np.array([row])))[0, ..., vis_b]
+    to_b = (lambda a: shift_int(a, -rc[0], -rc[1])) if rc is not None else (lambda a: a)
+    dr = np.stack([to_b(a) for a in draws])
+    blend = np.asarray(x["x_flux"][q], np.float32)
+    n = blend.shape[0]
+    centre = ((n - 1) / 2.0 - (rc[0] if rc is not None else 0), (n - 1) / 2.0 - (rc[1] if rc is not None else 0))
+    sc = band_scales(blend, centre)
+    vm = np.where(msk, 0.0, np.asarray(x["e_flux"][q, ..., 0]))
+    rows = [("blend", blend, "img"), ("Euclid VIS", v_orig, "vis"), ("VIS masked", vm, "vis"),
+            ("mask", msk.astype(float), "mask")]
+    rows += [(f"pseudo-GT {k}", dr[k], "img") for k in range(min(4, len(dr)))]
+    rows += [("mean draws", dr.mean(0), "img"), ("std draws", dr.std(0), "std"),
+             ("blend - mean", blend - dr.mean(0), "resid")]
+    vs = float(np.nanpercentile(np.abs(v_orig), 99.5) or 1.0)
+    return grid_png(path, rows, title, sc, np.where(np.isfinite(sky) & (sky > 0), sky, 1.0), vis_scale=vs)
+
+
+def frame_checks(cfg, meta, rows, arr, info, idx):
+    # the stored images in the frame B's targets live in: rc_offset integer (to_k2_frame moves the blend's weights by
+    # whole pixels only), the stored shift equal to the mode's (applied once: the light centroid of the mean draw of
+    # bright centrals, i band, moves by the stored shift from the stamp centre, slope ~ 1, never ~ 2 or 0)
+    out = {}
+    if cfg["deblend"]["d2_centering"] == "rubin":
+        rc = np.stack([meta["rc_offset_x_px"].to_numpy(float)[rows], meta["rc_offset_y_px"].to_numpy(float)[rows]], 1)
+        out["rc_offset_integer"] = bool(np.all(np.abs(rc - np.round(rc)) < 1e-6))
+    sh = np.asarray(arr["shift"])
+    exp = subpixel_shift(cfg, meta, rows, info.get("subpixel", "none"), "d2")
+    out["shift_matches_mode"] = bool(np.allclose(sh, exp, atol=1e-5))
+    out["shift_abs_max_px"] = float(np.abs(sh).max()) if len(sh) else 0.0
+    if "images" in arr and len(idx) >= 8:
+        img = np.asarray(arr["images"][idx], np.float32).mean(1)[..., BAND_I]           # (m, n, n) decoder units
+        n = img.shape[-1]
+        c = (n - 1) / 2.0
+        yy, xx = np.indices((n, n))
+        ap = np.hypot(xx - c, yy - c) <= 4.0
+        wgt = np.clip(np.where(ap, img, 0.0), 0, None)
+        tot = wgt.sum((1, 2))
+        ok = tot > 0
+        cx = (wgt * xx).sum((1, 2)) / np.where(ok, tot, 1) - c
+        cy = (wgt * yy).sum((1, 2)) / np.where(ok, tot, 1) - c
+        s = sh[idx]
+        if ok.sum() >= 8 and np.std(s[ok, 0]) > 0:
+            out["centroid_vs_shift_slope_x"] = float(np.polyfit(s[ok, 0], cx[ok], 1)[0])
+            out["centroid_vs_shift_slope_y"] = float(np.polyfit(s[ok, 1], cy[ok], 1)[0])
+            out["centroid_minus_shift_rms_px"] = float(np.sqrt(np.mean((cx[ok] - s[ok, 0]) ** 2 +
+                                                                     (cy[ok] - s[ok, 1]) ** 2) / 2))
+    return out
+
+
 # ----------------------------------------------------------------------------- generation
 def generate(cfg, k1_dir, k2_dir, rvae_dir=None, option="K", N=16, splits=("train", "val"), seed=0, images="all",
              chunk=128, block=1024, map_steps=200, map_lr=0.05, map_chunk=512, shard=(0, 1), tag=None, max_n=None,
@@ -334,7 +409,7 @@ def _open_arrays(pdir, rows, info, n_r, b_r, nc, with_img):
     nb = -(-n // info["block"])
     shapes = dict(latents=((n, N, d), np.float32), post=((n, 2, d), np.float32), cond=((n, nc), np.float32),
                   shift=((n, 2), np.float32),
-                  extra=((n, 2 + b_r), np.float32), done=((nb,), bool))
+                  extra=((n, N_EXTRA + b_r), np.float32), done=((nb,), bool))
     if with_img:
         shapes["images"] = ((n, N, n_r, n_r, b_r), np.float16)
     if info["option"] == "R":
@@ -438,22 +513,20 @@ def _generate_part(cfg, pdir, rows, meta, info, enc_k1, dec_k1, dec_k2, enc_rv, 
             msk = ~(np.asarray(x["e_w"])[..., 0] > 0)
             ff = (vis * msk).sum((1, 2)) / np.maximum(vis.sum((1, 2)), 1e-30)
             fpix = msk.mean((1, 2))
+            fap = masked_ap_frac(msk, meta, br, cfg)
             wpos = np.where(w > 0, w, np.nan)
             with np.errstate(all="ignore"):
                 ssky = 1.0 / np.sqrt(np.nanmedian(wpos.reshape(B, -1, b_r), axis=1)) / sr
-            arr["extra"][J] = np.concatenate([ff[:, None], fpix[:, None], ssky], 1).astype(np.float32)
+            arr["extra"][J] = np.concatenate([ff[:, None], fpix[:, None], fap[:, None], ssky], 1).astype(np.float32)
             n_new += B
             if i == b * bpb and (run is not None or tracking.images_enabled()):
                 q = _cell_pick(snr_all[br], sep_all[br], ff, b % 8)
-                imgs = img.reshape(B, N, n_r, n_r, b_r)[q]
-                items = [("blend i", x["x_flux"][q, ..., BAND_I]), ("VIS (filled)", x["e_flux"][q, ..., 0]),
-                         ("masked VIS", np.where(msk[q], 0.0, x["e_flux"][q, ..., 0])), ("mask", msk[q].astype(float))]
-                items += [(f"draw {k} i", imgs[k, ..., BAND_I]) for k in range(min(4, N))]
-                items += [("mean i", imgs.mean(0)[..., BAND_I]), ("std i", imgs.std(0)[..., BAND_I])]
                 ttl = (f"{info['split']} row {br[q]}  S/N_i {snr_all[br[q]]:.0f}  sep {sep_all[br[q]]:.2f}\"  "
-                       f"masked flux {ff[q]:.2f}  option {option}")
+                       f"masked flux {ff[q]:.2f}  masked ap. pix {fap[q]:.2f}  shift {np.round(sh[q], 2)} px")
                 if tracking.images_enabled():
-                    p = panel_png(pdir / "panels" / f"panel_{br[q]}.png", items, ttl)
+                    p = gen_panel(pdir / "panels" / f"panel_{br[q]}.png", cfg, ds, x, q, int(br[q]),
+                                  img.reshape(B, N, n_r, n_r, b_r)[q] * sr, msk[q], ssky[q] * sr,
+                                  None if rc_all is None else rc_all[br[q]], ttl)
                     if show:
                         try:
                             run.log({"panels": tracking._import_wandb().Image(str(p), caption=ttl)})
@@ -513,7 +586,7 @@ def finalise(cfg, pdir, rows, meta, arr, info, dec_b, log=print, n_check=None):
             sh = np.repeat(np.asarray(arr["shift"][idx]), N, axis=0)
             img = fourier_shift(img, sh[:, 0], sh[:, 1])
         st = np.asarray(arr["images"][idx], np.float32).reshape(img.shape)
-        sky = np.repeat(np.asarray(arr["extra"][idx, 2:], np.float32), N, axis=0)[:, None, None, :]
+        sky = np.repeat(np.asarray(arr["extra"][idx, N_EXTRA:], np.float32), N, axis=0)[:, None, None, :]
         sky = np.where(np.isfinite(sky) & (sky > 0), sky, np.nanmedian(sky))
         r = np.abs(img - st) / (1e-3 * np.abs(img) + 1e-2 * sky)
         chk["redecode_max_ratio"] = float(np.nanmax(r))
@@ -528,6 +601,7 @@ def finalise(cfg, pdir, rows, meta, arr, info, dec_b, log=print, n_check=None):
         fr = np.asarray(arr["fit"][..., 1])
         chk["map_chi2_quantiles"] = {str(q): float(np.nanquantile(ch, q)) for q in (0.05, 0.25, 0.5, 0.75, 0.95)}
         chk["map_flux_ratio_quantiles"] = {str(q): float(np.nanquantile(fr, q)) for q in (0.05, 0.5, 0.95)}
+    chk.update(frame_checks(cfg, meta, rows, arr, info, idx))
     chk["rows_unique"] = bool(len(np.unique(rows)) == n)
     chk["rows_in_split"] = bool((meta["split"].to_numpy()[rows] == info["split"]).all())
     others = []
@@ -536,7 +610,8 @@ def finalise(cfg, pdir, rows, meta, arr, info, dec_b, log=print, n_check=None):
             others.append(np.load(p))
     chk["rows_in_other_splits"] = int(np.isin(rows, np.concatenate(others)).sum()) if others else 0
     ok = chk["rows_unique"] and chk["rows_in_split"] and chk["rows_in_other_splits"] == 0 and \
-        chk.get("redecode_ok", True) and chk.get("eps_rule_ok", True)
+        chk.get("redecode_ok", True) and chk.get("eps_rule_ok", True) and chk.get("rc_offset_integer", True) and \
+        chk.get("shift_matches_mode", True)
     if not ok:
         raise RuntimeError(f"pseudo-GT {pdir}: checks failed {chk}")
     man = pd.DataFrame({"d2_row": rows})
@@ -548,10 +623,20 @@ def finalise(cfg, pdir, rows, meta, arr, info, dec_b, log=print, n_check=None):
                                                       man["euclid_vis_mag"].astype(float)))
     ex = np.asarray(arr["extra"])
     man["masked_vis_flux_frac"], man["masked_vis_pix_frac"] = ex[:, 0], ex[:, 1]
+    man["masked_vis_pix_frac_ap"] = ex[:, 2]
+    sh = np.asarray(arr["shift"])
+    man["shift_x_px"], man["shift_y_px"] = sh[:, 0], sh[:, 1]
     for j, bnd in enumerate(cfg["rubin"]["bands"]):
-        man[f"sky_sigma_{bnd}"] = ex[:, 2 + j]
+        man[f"sky_sigma_{bnd}"] = ex[:, N_EXTRA + j]
+    man["n_draws"] = int(N)
+    man["draw_seeds"] = f"default_rng([{int(seed)}, d2_row, k]), k = 0..{int(N) - 1}"
+    man["part"] = pdir.name
+    man["index_in_part"] = np.arange(n)
     man["seed"] = int(seed)
     man["d2_store"] = str(cfg.dataset_dir("d2"))
+    man["euclid_masked_key"] = "euclid_flux (masked central E_c), euclid_fill, euclid_mask"
+    man["euclid_original_key"] = "euclid_flux_unmasked"
+    man["rubin_blend_key"] = "rubin_flux_rc" if cfg["deblend"]["d2_centering"] == "rubin" else "rubin_flux"
     man.to_parquet(pdir / "manifest.parquet", index=False)
     gib = sum(p.stat().st_size for p in pdir.glob("*.npy")) / 2 ** 30
     log(f"pseudo-GT {pdir}: complete, {n} galaxies, {gib:.2f} GiB, checks {chk}")
@@ -567,7 +652,7 @@ class PseudoGT:
         parts = sorted(d.glob("part_*"))
         if not parts:
             raise RuntimeError(f"no pseudo-GT {d}: run scripts/inspect/pseudo_gt.py first")
-        self.parts, rows = [], []
+        self.parts, rows, fr_ap = [], [], []
         infos = [json.loads((p / "info.json").read_text()) for p in parts]
         nparts = {i["shard"][1] for i in infos}
         if len(nparts) != 1 or len(parts) != nparts.pop():
@@ -578,6 +663,11 @@ class PseudoGT:
             if not info.get("n"):
                 continue                              # an empty shard
             a = dict(latents=np.load(p / "latents.npy", mmap_mode="r"), post=np.load(p / "post.npy", mmap_mode="r"))
+            ex = np.load(p / "extra.npy", mmap_mode="r")
+            b_r = len(info.get("rubin_scale") or [])
+            # masked VIS pixel fraction in the aperture (absent from the parts written before 2026-12-06 evening)
+            fr_ap.append(np.asarray(ex[:, 2], np.float32) if ex.shape[1] == N_EXTRA + b_r else
+                         np.full(len(ex), np.nan, np.float32))
             if images and info.get("images"):
                 a["images"] = np.load(p / "images.npy", mmap_mode="r")
             self.parts.append(a)
@@ -597,12 +687,20 @@ class PseudoGT:
         allr = np.concatenate(rows)
         o = np.argsort(allr)
         self.sorted, self.part, self.local = allr[o], part[o], local[o]
+        self.frac_ap = np.concatenate(fr_ap)[o]
         if len(np.unique(allr)) != len(allr):
             raise RuntimeError(f"pseudo-GT {d}: a row appears twice")
 
     @property
     def rows(self):
         return self.sorted
+
+    def eligible(self, max_frac_ap=None):
+        # rows usable for training / validation: masked VIS pixel fraction in the aperture <= max_frac_ap (None: all;
+        # NaN, i.e. not measured, counts as eligible)
+        if max_frac_ap is None:
+            return self.sorted
+        return self.sorted[~(self.frac_ap > float(max_frac_ap))]
 
     def check(self, dec):
         from ..ml.debvader_bridge import weights_fingerprint
