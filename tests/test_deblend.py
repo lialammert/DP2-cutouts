@@ -2963,7 +2963,7 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
                          psf_dir=ev, n_panels=2)
         sc_.run_part(c2, "d2", (0, 1), tmp_path / "sp", n_d2=6, min_sep=0.0, chunk=4, n_panels=1)
         zs_ = sc_.load(tmp_path / "sp", "d1")
-        assert zs_["ng_draw_frame"].shape[1:] == (2, 6, sc_.NF) and np.isfinite(zs_["best_shift"]).all()
+        assert zs_["ng_draw_euclid"].shape[1:] == (2, 6, sc_.NF) and np.isfinite(zs_["best_shift"]).all()
         assert not any(np.ndim(v_) >= 3 and v_.shape[-2:] == (n_px, n_px) for v_ in zs_.values())   # no pixels
         rs_ = sc_.run_analyse(c2, tmp_path / "sp")
         assert rs_["d1"]["n"] == len(zc_["rows"]) and "before_after" in rs_["d1"] and rs_["d2"]["n"] > 0

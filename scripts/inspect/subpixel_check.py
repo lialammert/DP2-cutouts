@@ -6,9 +6,10 @@
 # [-0.5, 0.5) px) from the centre; K2 reads only the VIS stamp (its own grid), cannot know that sub-pixel position and
 # draws the galaxy at a mean place: rms 1/sqrt(12) px = 0.058" per axis. Nothing is retrained.
 #   D1 (the 3 000 galaxies of k2_draws: the ab_predict cache, D1 test; the same K1 input and eps as k2_draws clean)
-#     ngmix (true PSF, every band) on the observation, K2(mu), K draws, each translated by the two shift models of
-#     pseudo_gt.subpixel_shift ("rubin": the galaxy's sub-pixel position + the Euclid - Rubin astrometric offset;
-#     "frame": the VIS / Rubin stamp-centre offset, i.e. K2 copies the VIS position), by pseudo_gt.fourier_shift; the
+#     ngmix (true PSF, every band) on the observation, K2(mu), K draws, each translated (pseudo_gt.fourier_shift) to
+#     "rubin": the Rubin position (rubin_subpixel_dx / dy, D1 only) or "euclid": the Euclid position in the Rubin grid
+#     (+ the astrometric offset: pseudo_gt.subpixel_shift "rubin", what D2 gets). The first run (2026-12-06) also had
+#     "frame" (K2 copies the VIS position): it is "rubin" + 0.25 px (constant VIS half-pixel), dropped on D1; the
 #     Rubin VAE (flat8): amortised reconstruction of the observation, MAP with and without the prior (the decoder's
 #     own reach), MAP of the corrected K2(mu) (what Option R would store); the shift that best matches K2(mu) to the
 #     observation (grid search, free amplitude, i band) as a measurement independent of ngmix; chi2 per pixel (stamp,
@@ -45,8 +46,9 @@ import teacher_bands as tb  # noqa: E402
 BANDS = kd.BANDS
 IB = kd.IB
 NF, DX, DY, E1, E2, T_, SDX, SDY, SE1 = kd.NF, kd.DX, kd.DY, kd.E1, kd.E2, kd.T_, kd.SDX, kd.SDY, kd.SE1
-MODELS = ("before", "rubin", "frame")
-RV_KINDS = ("rv_amort", "rv_map", "rv_map_noprior", "rv_k2rubin", "rv_k2frame")
+MODELS = ("before", "rubin", "euclid")          # D1: rubin = the Rubin position, euclid = + the astrometric offset
+MODELS_D2 = ("before", "rubin", "frame")       # D2: the pseudo_gt.subpixel_shift modes
+RV_KINDS = ("rv_amort", "rv_map", "rv_map_noprior", "rv_k2rubin", "rv_k2euclid")
 SNR_B = (0, 10, 30, 100, 1e9)
 RADIUS = kd.RADIUS
 T0 = time.time()
@@ -149,7 +151,10 @@ def measure_d1(cfg, cache, shard=(0, 1), K=8, workers=4, max_n=None, chunk=32, s
     meta = st.meta
     n, n_r = len(idx), int(cfg["rubin"]["stamp_px"])
     g = lambda col: meta[col].to_numpy(float)[rows_sh] if col in meta else np.full(n, np.nan)  # noqa: E731
-    shifts = {m: subpixel_shift(cfg, meta, rows_sh, m, "d1") for m in ("rubin", "frame")}
+    # rubin: the Rubin position (what K2 cannot know, D1 only); euclid: the Euclid position in the Rubin grid, i.e.
+    # pseudo_gt.subpixel_shift "rubin" on D1 (what D2 gets: its rubin_subpixel_dx / dy is the Euclid target's)
+    shifts = {"rubin": np.nan_to_num(np.stack([g("rubin_subpixel_dx"), g("rubin_subpixel_dy")], 1)).astype(np.float32),
+              "euclid": subpixel_shift(cfg, meta, rows_sh, "rubin", "d1")}
     snr_all = c["meta_snr_i"][idx_all].astype(float)
     order = np.argsort(-np.nan_to_num(snr_all, nan=-1.0))
     pick = list(order[:max(1, n_panels // 2)]) + [order[int(q * (len(order) - 1))] for q in
@@ -159,7 +164,7 @@ def measure_d1(cfg, cache, shard=(0, 1), K=8, workers=4, max_n=None, chunk=32, s
     out = dict(rows=rows_sh, snr_i=c["meta_snr_i"][idx].astype(float), pos_t_r=c["pos_t_r"][idx],
                xr=g("rubin_subpixel_dx"), yr=g("rubin_subpixel_dy"), ex=g("euclid_subpixel_dx"),
                ey=g("euclid_subpixel_dy"), west=g("astrometric_west_arcsec"), north=g("astrometric_north_arcsec"),
-               shift_rubin=shifts["rubin"], shift_frame=shifts["frame"], vis_scale=np.float64(vis_scale(cfg)),
+               shift_rubin=shifts["rubin"], shift_euclid=shifts["euclid"], vis_scale=np.float64(vis_scale(cfg)),
                F_obs=A(n, 6), sF=A(n, 6), best_shift=A(n, 2), chi2_best=A(n), chi2_best0=A(n))
     sets = ("obs",) + tuple(f"mu_{m}" for m in MODELS) + RV_KINDS
     for s_ in sets:
@@ -173,7 +178,7 @@ def measure_d1(cfg, cache, shard=(0, 1), K=8, workers=4, max_n=None, chunk=32, s
     for k_ in RV_KINDS:
         for q in ("chi2", "chi2ap", "core", "F"):
             out[f"{q}_{k_}"] = A(n, 6)
-    out["chi2_rvk2frame_vs_k2frame"] = A(n, 6)
+    out["chi2_rvk2euclid_vs_k2euclid"] = A(n, 6)
     out["chi2_rvk2rubin_vs_k2rubin"] = A(n, 6)
     pos_of = {int(r): j for j, r in enumerate(rows_sh)}
     panels = []
@@ -196,7 +201,7 @@ def measure_d1(cfg, cache, shard=(0, 1), K=8, workers=4, max_n=None, chunk=32, s
         cond_k = None if r_psf is None else np.repeat(np.asarray(r_psf, np.float32), K, axis=0)
         draws = {"before": camp.decode(k2d, z, camp.sr, cond_k).reshape(B, K, n_r, n_r, 6)}
         mus = {"before": camp.decode(k2d, mu, camp.sr, r_psf)}
-        for m in ("rubin", "frame"):
+        for m in ("rubin", "euclid"):
             s = shifts[m][J]
             mus[m] = fourier_shift(mus["before"], s[:, 0], s[:, 1])
             draws[m] = fourier_shift(draws["before"].reshape(B * K, n_r, n_r, 6), np.repeat(s[:, 0], K),
@@ -206,11 +211,11 @@ def measure_d1(cfg, cache, shard=(0, 1), K=8, workers=4, max_n=None, chunk=32, s
         rv = {"rv_amort": camp.decode(rvd, mu_o, camp.sr, r_psf),
               "rv_map": camp.decode(rvd, fit1(mu_o, r_flux, r_w, r_psf), camp.sr, r_psf),
               "rv_map_noprior": camp.decode(rvd, fit0(mu_o, r_flux, r_w, r_psf), camp.sr, r_psf)}
-        for m in ("rubin", "frame"):
+        for m in ("rubin", "euclid"):
             x0 = ds.prep.rubin_w(mus[m], r_w, rng, filled=True)[0]
             z0, _ = camp.post(rve, x0, cond=r_psf, w=r_w)
             rv[f"rv_k2{m}"] = camp.decode(rvd, fit1(z0, mus[m], r_w, r_psf), camp.sr, r_psf)
-        out["chi2_rvk2frame_vs_k2frame"][J] = kd.chi2_bands(rv["rv_k2frame"], mus["frame"], r_w)
+        out["chi2_rvk2euclid_vs_k2euclid"][J] = kd.chi2_bands(rv["rv_k2euclid"], mus["euclid"], r_w)
         out["chi2_rvk2rubin_vs_k2rubin"][J] = kd.chi2_bands(rv["rv_k2rubin"], mus["rubin"], r_w)
         t_gpu = time.time() - t0
         ctr = c["pos_t_r"][idx][J]
@@ -233,7 +238,8 @@ def measure_d1(cfg, cache, shard=(0, 1), K=8, workers=4, max_n=None, chunk=32, s
         for jj in range(B):
             if int(br[jj]) in panel_rows:
                 panels.append(dict(row=int(br[jj]), snr_i=float(out["snr_i"][J[jj]]), obs=r_flux[jj], w=r_w[jj],
-                                   ctr=ctr[jj], shift_rubin=shifts["rubin"][J[jj]], shift_frame=shifts["frame"][J[jj]],
+                                   ctr=ctr[jj], shift_rubin=shifts["rubin"][J[jj]],
+                                   shift_euclid=shifts["euclid"][J[jj]],
                                    **{k_: a[jj] for k_, a in imgs.items()}))
         # ngmix
         jobs, slots = [], []
@@ -297,7 +303,7 @@ def measure_d2(cfg, shard=(0, 1), n_d2=3000, min_sep=1.5, chunk=32, seed=0, max_
                ey=g("euclid_subpixel_dy"), sep=g("partner_sep_arcsec"), snr_i=g("snr_i"), shift_rubin=sh["rubin"],
                shift_frame=sh["frame"], best_shift=A(n, 2), chi2_best=A(n), snr_model=A(n),
                vis_scale=np.float64(vis_scale(cfg)),
-               **{f"chi2_{m}": A(n) for m in MODELS}, **{f"amp_{m}": A(n, 4) for m in MODELS})
+               **{f"chi2_{m}": A(n) for m in MODELS_D2}, **{f"amp_{m}": A(n, 4) for m in MODELS_D2})
     use = [BANDS.index(b) for b in "griz"]
     pos_of = {int(r): j for j, r in enumerate(rows)}
     panels = []
@@ -439,9 +445,9 @@ def analyse_d1(z):
     r["best_shift_i_snr30"] = dict(
         x_vs_xr=ols(bs[s_i, 0], z["xr"][s_i, None], ("xr",)), y_vs_yr=ols(bs[s_i, 1], z["yr"][s_i, None], ("yr",)),
         x_vs_rubin_model=ols(bs[s_i, 0], z["shift_rubin"][s_i, :1], ("shift_rubin_x",)),
-        x_vs_frame_model=ols(bs[s_i, 0], z["shift_frame"][s_i, :1], ("shift_frame_x",)),
+        x_vs_euclid_model=ols(bs[s_i, 0], z["shift_euclid"][s_i, :1], ("shift_euclid_x",)),
         y_vs_rubin_model=ols(bs[s_i, 1], z["shift_rubin"][s_i, 1:], ("shift_rubin_y",)),
-        y_vs_frame_model=ols(bs[s_i, 1], z["shift_frame"][s_i, 1:], ("shift_frame_y",)),
+        y_vs_euclid_model=ols(bs[s_i, 1], z["shift_euclid"][s_i, 1:], ("shift_euclid_y",)),
         chi2_at_best_median=kd.med(z["chi2_best"][s_i]), chi2_at_zero_median=kd.med(z["chi2_best0"][s_i]))
     # before / after by band and S/N
     tab = {}
@@ -472,7 +478,7 @@ def analyse_d1(z):
                                   R2_e2=kd.rel(mm[:, E2], obs[:, E2]).get("R2"),
                                   size_ratio=kd.med(np.sqrt(mm[:, T_] / obs[:, T_])),
                                   cov_dx=kd.cov_gauss(cen, sdx, obs[:, DX]), cov_e1=kd.cov_gauss(e1m, se1, obs[:, E1]))
-            for m in ("rubin", "frame"):
+            for m in ("rubin", "euclid"):
                 b0 = z["chi2ap_mu_before"][s, b]
                 a0 = z[f"chi2ap_mu_{m}"][s, b]
                 ex = np.isfinite(b0) & np.isfinite(a0) & (b0 > 1)
@@ -490,7 +496,7 @@ def analyse_d1(z):
             row = dict(n=int(s.sum()))
             for k_ in RV_KINDS:
                 ref = "ng_obs" if k_ in ("rv_amort", "rv_map", "rv_map_noprior") else \
-                    ("ng_mu_frame" if k_ == "rv_k2frame" else "ng_mu_rubin")
+                    ("ng_mu_euclid" if k_ == "rv_k2euclid" else "ng_mu_rubin")
                 o, m_ = z[ref][s, b], z[f"ng_{k_}"][s, b]
                 dd = np.stack([o[:, DX] - m_[:, DX], o[:, DY] - m_[:, DY]], -1)
                 dd = np.where(np.abs(dd) < 2, dd, np.nan)
@@ -498,17 +504,17 @@ def analyse_d1(z):
                                chi2_vs_obs_median=kd.med(z[f"chi2_{k_}"][s, b]),
                                chi2ap_vs_obs_median=kd.med(z[f"chi2ap_{k_}"][s, b]),
                                R2_e1_vs_ref=kd.rel(m_[:, E1], o[:, E1]).get("R2"))
-            row["rv_k2frame"]["chi2_vs_k2frame_median"] = kd.med(z["chi2_rvk2frame_vs_k2frame"][s, b])
+            row["rv_k2euclid"]["chi2_vs_k2euclid_median"] = kd.med(z["chi2_rvk2euclid_vs_k2euclid"][s, b])
             row["rv_k2rubin"]["chi2_vs_k2rubin_median"] = kd.med(z["chi2_rvk2rubin_vs_k2rubin"][s, b])
             rv[f"{BANDS[b]} {kd.lab(lo, hi_)}"] = row
     r["rubin_vae"] = rv
-    # does the Rubin VAE MAP keep the translation applied to K2? (rv_k2frame - K2 before) against the applied shift
+    # does the Rubin VAE MAP keep the translation applied to K2? (rv_k2euclid - K2 before) against the applied shift
     s = np.isfinite(snr[:, IB]) & (snr[:, IB] >= 30)
-    mv = z["ng_rv_k2frame"][s, IB]
+    mv = z["ng_rv_k2euclid"][s, IB]
     k0 = z["ng_mu_before"][s, IB]
     r["rubin_vae_keeps_shift_i_snr30"] = dict(
-        x=ols(mv[:, DX] - k0[:, DX], z["shift_frame"][s, :1], ("applied_shift_x",)),
-        y=ols(mv[:, DY] - k0[:, DY], z["shift_frame"][s, 1:], ("applied_shift_y",)))
+        x=ols(mv[:, DX] - k0[:, DX], z["shift_euclid"][s, :1], ("applied_shift_x",)),
+        y=ols(mv[:, DY] - k0[:, DY], z["shift_euclid"][s, 1:], ("applied_shift_y",)))
     return r
 
 
@@ -536,33 +542,31 @@ def analyse_d2(z):
 
 
 def decide(res):
-    # the model whose predicted shift best matches the measured needed shift (D1 best shift i, S/N >= 30; D2 S/N >= 30)
+    # D1: which translation the needed shift (best shift, i, S/N >= 30) follows; D2 (what pseudo_gt can apply): the
+    # model whose predicted shift best matches the blend (slope closest to 1, then smallest rms)
     out = {}
     if res.get("d1"):
         b = res["d1"]["best_shift_i_snr30"]
-        for m in ("rubin", "frame"):
+        for m in ("rubin", "euclid"):
             cx, cy = b[f"x_vs_{m}_model"], b[f"y_vs_{m}_model"]
             out[f"d1_{m}"] = dict(slope_x=cx.get("coef", {}).get(f"shift_{m}_x", {}).get("value"),
                                   slope_y=cy.get("coef", {}).get(f"shift_{m}_y", {}).get("value"),
                                   resid_x=cx.get("resid_std_px"), resid_y=cy.get("resid_std_px"))
+    sc = {}
     if res.get("d2") and ">=30" in res["d2"]:
         for m in ("rubin", "frame"):
             v = res["d2"][">=30"][m]
-            out[f"d2_{m}"] = dict(slope_x=v["x"].get("coef", {}).get("pred_x", {}).get("value"),
-                                  slope_y=v["y"].get("coef", {}).get("pred_y", {}).get("value"),
-                                  rms_px=v["rms_best_minus_pred_px"])
-    sc = {}
-    for m in ("rubin", "frame"):
-        vals = [v for k, v in out.items() if k.endswith(m)]
-        if vals:
-            sc[m] = float(np.nanmean([abs((v.get("slope_x") or np.nan) - 1) + abs((v.get("slope_y") or np.nan) - 1)
-                                      for v in vals]))
-    out["score_|slope-1|"] = sc
-    out["chosen"] = min(sc, key=sc.get) if sc and all(np.isfinite(list(sc.values()))) else None
+            sx = v["x"].get("coef", {}).get("pred_x", {}).get("value")
+            sy = v["y"].get("coef", {}).get("pred_y", {}).get("value")
+            out[f"d2_{m}"] = dict(slope_x=sx, slope_y=sy, rms_px=v["rms_best_minus_pred_px"],
+                                  chi2_median=v["chi2_median"])
+            sc[m] = (abs((sx or np.nan) - 1) + abs((sy or np.nan) - 1), v["rms_best_minus_pred_px"])
+    out["d2_score_(|slope-1|, rms)"] = sc
+    ok = {m: v for m, v in sc.items() if np.all(np.isfinite(v))}
+    out["chosen_for_pseudo_gt"] = min(ok, key=lambda m: (round(ok[m][0], 2), ok[m][1])) if ok else None
     return out
 
 
-# ----------------------------------------------------------------------------- report and figures
 def fnum(v, f="{:+.3f}"):
     return "–" if v is None or not np.isfinite(v) else f.format(v)
 
@@ -609,16 +613,17 @@ def markdown(res):
               f"- x ~ xr: {coef_s(b['x_vs_xr'], 'xr')}, intercept {coef_s(b['x_vs_xr'], 'intercept')}, R2 "
               f"{fnum(b['x_vs_xr'].get('R2'), f2)}; y ~ yr: {coef_s(b['y_vs_yr'], 'yr')}, R2 "
               f"{fnum(b['y_vs_yr'].get('R2'), f2)}"]
-        for m in ("rubin", "frame"):
+        for m in ("rubin", "euclid"):
             cx, cy = b[f"x_vs_{m}_model"], b[f"y_vs_{m}_model"]
             L.append(f"- against the '{m}' model: x {coef_s(cx, f'shift_{m}_x')} (resid "
                      f"{fnum(cx.get('resid_std_px'), f3)} px), y {coef_s(cy, f'shift_{m}_y')} (resid "
                      f"{fnum(cy.get('resid_std_px'), f3)} px)")
         L += [f"- chi2 per pixel (4 px aperture, free amplitude): at no shift {fnum(b['chi2_at_zero_median'], f2)}, "
               f"at the best shift {fnum(b['chi2_at_best_median'], f2)}", "",
-              "## Before / after correction (K2(mu); draws for the coverage). b = before, r = 'rubin', f = 'frame'", "",
-              "| band S/N | n | centroid rms \" b/r/f | chi2 ap median b/r/f | chi2 excess explained r/f "
-              "| core resid b/r/f | flux ratio b/r/f | R2 e1 b/r/f | size b/r/f | cov68 dx b/r/f | cov68 e1 b/r/f |",
+              "## Before / after correction (K2(mu); draws for the coverage). b = before, r = 'rubin' (Rubin "
+              "position), e = 'euclid' (Euclid position, as on D2)", "",
+              "| band S/N | n | centroid rms \" b/r/e | chi2 ap median b/r/e | chi2 excess explained r/e "
+              "| core resid b/r/e | flux ratio b/r/e | R2 e1 b/r/e | size b/r/e | cov68 dx b/r/e | cov68 e1 b/r/e |",
               "|" + "---|" * 11]
         for k, v in d1["before_after"].items():
             def trio(q, f=f3):
@@ -626,7 +631,7 @@ def markdown(res):
 
             def cov(q):
                 return "/".join(fnum(v[m][q].get("cov68"), f2) for m in MODELS)
-            ex = "/".join(fnum(v[m].get("chi2_excess_explained"), f2) for m in ("rubin", "frame"))
+            ex = "/".join(fnum(v[m].get("chi2_excess_explained"), f2) for m in ("rubin", "euclid"))
             cells = [k, v["n"], trio("centroid_rms_arcsec"), trio("chi2_ap_median", f2), ex,
                      trio("core_resid_median", s2), trio("flux_sum_ratio", s3), trio("R2_e1", f2),
                      trio("size_ratio"), cov("cov_dx"), cov("cov_e1")]
@@ -638,14 +643,14 @@ def markdown(res):
                 L.append(f"- {k_} {bn}: {coef_s(w['dx_vs_xr'], 'xr')} / {coef_s(w['dy_vs_yr'], 'yr')}, rms offset "
                          f"{fnum(w['rms_offset_arcsec'], f3)}\"")
         L += ["", "| band S/N | n | rms \" amort / MAP / MAP no prior | chi2 ap amort / MAP / no prior "
-              "| MAP of corrected K2 (frame): rms \" vs it / chi2 vs it |", "|---|---|---|---|---|"]
+              "| MAP of corrected K2 (euclid): rms \" vs it / chi2 vs it |", "|---|---|---|---|---|"]
         kinds = ("rv_amort", "rv_map", "rv_map_noprior")
         for k, v in d1["rubin_vae"].items():
             rms = " / ".join(fnum(v[q]["centroid_rms_arcsec"], f3) for q in kinds)
             chi = " / ".join(fnum(v[q]["chi2ap_vs_obs_median"], f2) for q in kinds)
-            kf = v["rv_k2frame"]
+            kf = v["rv_k2euclid"]
             L.append(f"| {k} | {v['n']} | {rms} | {chi} | {fnum(kf['centroid_rms_arcsec'], f3)} / "
-                     f"{fnum(kf.get('chi2_vs_k2frame_median'), f3)} |")
+                     f"{fnum(kf.get('chi2_vs_k2euclid_median'), f3)} |")
         kp = d1["rubin_vae_keeps_shift_i_snr30"]
         L += ["", "Rubin VAE MAP of the corrected K2(mu), i band S/N >= 30: (its centroid - uncorrected K2) against "
               f"the applied shift: x {coef_s(kp['x'], 'applied_shift_x')}, y {coef_s(kp['y'], 'applied_shift_y')} "
@@ -683,7 +688,7 @@ def figures(res, d):
         s = np.isfinite(snr[:, IB]) & (snr[:, IB] >= 30)
         fig, ax = plt.subplots(2, 4, figsize=(17, 8))
         cols_ = (("ng_mu_before", "K2 before"), ("ng_mu_rubin", "K2 + 'rubin' shift"),
-                 ("ng_mu_frame", "K2 + 'frame' shift"), ("ng_rv_amort", "Rubin VAE amortised"))
+                 ("ng_mu_euclid", "K2 + 'euclid' shift"), ("ng_rv_amort", "Rubin VAE amortised"))
         for col, (key, ttl) in enumerate(cols_):
             dd = offsets(z, key)[s, IB]
             for row, (q, lab_) in enumerate((("xr", "x"), ("yr", "y"))):
@@ -712,11 +717,11 @@ def figures(res, d):
                 ax[0].plot(xs, [tab[k][m]["centroid_rms_arcsec"] for k in ks], ls, color=f"C{b}",
                            label=f"{BANDS[b]} {m}" if ls == "-" or b == IB else None)
                 ax[1].plot(xs, [tab[k][m]["chi2_ap_median"] for k in ks], ls, color=f"C{b}")
-            ax[2].plot(xs, [tab[k]["frame"]["chi2_excess_explained"] for k in ks], "-o", color=f"C{b}", label=BANDS[b])
+            ax[2].plot(xs, [tab[k]["euclid"]["chi2_excess_explained"] for k in ks], "-o", color=f"C{b}", label=BANDS[b])
             ax[2].plot(xs, [tab[k]["rubin"]["chi2_excess_explained"] for k in ks], ":x", color=f"C{b}")
-        for a, t in zip(ax, ("centroid rms (\"): solid before, dotted 'rubin', dashed 'frame'",
+        for a, t in zip(ax, ("centroid rms (\"): solid before, dotted 'rubin', dashed 'euclid'",
                              "chi2 per pixel in the 6 px aperture (median)",
-                             "fraction of the chi2 excess explained (o frame, x rubin)")):
+                             "fraction of the chi2 excess explained (o euclid, x rubin)")):
             a.set_title(t, fontsize=9)
             a.set_xticks(range(len(SNR_B) - 1))
             a.set_xticklabels([kd.lab(lo, hi) for lo, hi in zip(SNR_B[:-1], SNR_B[1:])])
@@ -750,7 +755,7 @@ def figures(res, d):
 
 
 def panel_figures(d, n_max=12):
-    # observed | K2 before | K2 'rubin' | K2 'frame' | Rubin VAE | Rubin VAE MAP of corrected K2 | residuals (same
+    # observed | K2 before | K2 'rubin' | K2 'euclid' | Rubin VAE | Rubin VAE MAP of corrected K2 | residuals (same
     # normalised scale) + a zoom on the core (i band); DP2 pixels: written under panels/ only
     import matplotlib
     matplotlib.use("Agg")
@@ -762,8 +767,8 @@ def panel_figures(d, n_max=12):
             o, w = pn["obs"][..., IB], pn["w"][..., IB]
             sd = np.sqrt(np.where(w > 0, 1 / np.where(w > 0, w, 1), 0))
             ims = [("obs", o), ("K2 before", pn["mu_before"][..., IB]), ("K2 rubin", pn["mu_rubin"][..., IB]),
-                   ("K2 frame", pn["mu_frame"][..., IB]), ("Rubin VAE", pn["rv_amort"][..., IB]),
-                   ("RV MAP(K2 frame)", pn["rv_k2frame"][..., IB])]
+                   ("K2 euclid", pn["mu_euclid"][..., IB]), ("Rubin VAE", pn["rv_amort"][..., IB]),
+                   ("RV MAP(K2 euclid)", pn["rv_k2euclid"][..., IB])]
             res = [(f"(obs - {k}) / sigma", np.where(w > 0, (o - a) / np.where(sd > 0, sd, 1), 0)) for k, a in ims[1:]]
             fig, ax = plt.subplots(3, 6, figsize=(15, 7.6))
             vmax = np.nanpercentile(np.abs(o), 99.5)
@@ -778,7 +783,7 @@ def panel_figures(d, n_max=12):
             cx, cy = int(round(pn["ctr"][0])), int(round(pn["ctr"][1]))
             sl = (slice(max(cy - 7, 0), cy + 8), slice(max(cx - 7, 0), cx + 8))
             zm = [("obs core", o, "gray"), ("K2 before core", pn["mu_before"][..., IB], "gray"),
-                  ("K2 frame core", pn["mu_frame"][..., IB], "gray"), (res[0][0] + " core", res[0][1], "RdBu_r"),
+                  ("K2 euclid core", pn["mu_euclid"][..., IB], "gray"), (res[0][0] + " core", res[0][1], "RdBu_r"),
                   (res[2][0] + " core", res[2][1], "RdBu_r"), (res[4][0] + " core", res[4][1], "RdBu_r")]
             for j, (t, a, cm) in enumerate(zm):
                 kw = dict(vmin=-5, vmax=5) if cm == "RdBu_r" else dict(vmin=st(-0.02 * vmax), vmax=st(vmax))
@@ -788,7 +793,7 @@ def panel_figures(d, n_max=12):
                 a.set_xticks([])
                 a.set_yticks([])
             fig.suptitle(f"D1 row {pn['row']}  S/N_i {pn['snr_i']:.0f}  shift rubin {np.round(pn['shift_rubin'], 2)} "
-                         f"frame {np.round(pn['shift_frame'], 2)} px", fontsize=9)
+                         f"euclid {np.round(pn['shift_euclid'], 2)} px", fontsize=9)
             fig.tight_layout()
             p = d / "panels" / f"subpixel_d1_{pn['row']}.png"
             fig.savefig(p, dpi=100)
@@ -849,11 +854,11 @@ def to_wandb(res, d, pngs, panels):
             log["tables/regressions_snr30"] = wandb.Table(columns=["model", "band", "fit", "n", "slope", "lo95", "hi95",
                                                                    "intercept", "R2", "resid_arcsec"], data=rows)
             rows = [[k, v["n"], *[v[m].get(q) for m in MODELS for q in ("centroid_rms_arcsec", "chi2_ap_median")],
-                     v["rubin"].get("chi2_excess_explained"), v["frame"].get("chi2_excess_explained")]
+                     v["rubin"].get("chi2_excess_explained"), v["euclid"].get("chi2_excess_explained")]
                     for k, v in d1["before_after"].items()]
             log["tables/before_after"] = wandb.Table(
                 columns=["band_snr", "n"] + [f"{m}_{q}" for m in MODELS for q in ("cen_rms", "chi2ap")] +
-                ["explained_rubin", "explained_frame"], data=rows)
+                ["explained_rubin", "explained_euclid"], data=rows)
         if tracking.images_enabled():
             log["panels"] = [wandb.Image(str(p), caption=c_) for p, c_ in panels]
         run.log(log)
