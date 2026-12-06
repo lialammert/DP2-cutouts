@@ -92,7 +92,7 @@ dependency and no small files. All draws of one galaxy are contiguous, so a trai
 
 | file | shape | dtype | content |
 |---|---|---|---|
-| `images.npy` | (n, N, 59, 59, 6) | float16 | generated Rubin images, physical flux units of the Rubin stamps (decoder output × Rubin scale), K2 frame (centred on the Euclid target) |
+| `images.npy` | (n, N, 59, 59, 6) | float16 | generated Rubin images in decoder units (× the Rubin scale of `norm_stats.json` = physical flux, as DVReal's cache), K2 frame (centred on the Euclid target) |
 | `latents.npy` | (n, N, 32) | float32 | z_k: K1 space (Option K) or the Rubin VAE MAP (Option R) |
 | `post.npy` | (n, 2, 32) | float32 | the K1 posterior μ and log σ² of the masked central (the distribution the draws come from) |
 | `fit.npy` | (n, N, 3) | float32 | Option R only: MAP chi² per pixel against the K2 draw, its flux ratio, and its number of steps |
@@ -141,10 +141,27 @@ It takes 0.6 GB instead of 95–190 GB. The images of val and of the panels woul
   (steps × N × 142 k) decoder forward + backward passes, probably tens of GPU hours at N = 32 with 200 steps
   (*estimate*). Halving N or the number of steps halves it.
 
-**W&B.** One run per generation (group `pseudo_gt`). Every 2 000 galaxies it logs a panel: blend, VIS, masked VIS,
-mask, 4 draws, mean and std. The panels are chosen by S/N_i quantiles × separation × masked flux fraction, with a
-fixed seed. Throughput and the `done` counter are logged too. The manifest and `info.json` are logged as an artifact;
-the images are never uploaded.
+**W&B.** One run per generation part (group `pseudo_gt`). Every block (1 024 galaxies) it logs a panel: blend,
+VIS, masked VIS, mask, 4 draws, mean and std. The panel galaxy is chosen without randomness, by ranks within the
+block's first batch, cycling over the 8 cells S/N_i × separation × masked flux fraction (low / high). Throughput,
+the `done` counter and, for Option R, the MAP time and median chi² are logged too. Only `info.json` is logged as an
+artifact: the manifest holds catalogue rows and stays on Jean Zay, and the images are never uploaded (the panels
+only with `DP2_WANDB_IMAGES=1`).
+
+**Implementation (2026-12-06, not run).** `src/dp2_cutouts/deblend/pseudo_gt.py` and
+`scripts/inspect/pseudo_gt.py <cfg> --option K|R [--draws 16] [--splits train val] [--images all|val|none]
+[--map-steps 200] [--shard k/n] [--time-budget-h H]`. Differences from the plan above:
+
+* each split is written in parts `part_<k>of<n>/` (one per job of a sharded generation, contiguous ranges of rows),
+  so that parallel jobs never write the same file; the reader joins them;
+* extra files: `rows.npy` (the D2 rows), `cond.npy` (the PSF features the decoders took) and `extra.npy` (masked
+  VIS flux and pixel fractions, sky σ per band in decoder units), copied into the manifest at the end;
+* the re-decoding check is |Δ| ≤ 10⁻³ |image| + 10⁻² σ_sky (float16 rounds to 5 × 10⁻⁴ relative, which is more
+  than 10⁻² σ in the core of bright galaxies);
+* `--images val` is the light layout: latents for train, images for val; B then decodes its train image targets
+  from the latents with its frozen decoder (the same numbers);
+* the K1 posterior is computed from the loader's input of the masked central, as in DVReal's cache, and stored
+  (`post.npy`): any draw is then mu + σ ε_k exactly.
 
 ## 5. B: Gaussian DebVAder
 
@@ -247,6 +264,20 @@ Every `panel_every` epochs, it logs the image panels:
   test or holdout galaxy;
 * the blend, VIS, masked VIS, 3 pseudo-targets, the selected target, D(μ_B), the mean of 8 B draws, 3 draws, the
   pixel std, blend − D(μ_B) (the remaining scene), and D(μ_B) − target.
+
+**Implementation (2026-12-06, not run).** Stage `dvg` (`train.build_dvg`, `models.RunDVGModel`,
+`deblend/dvg.py`), config `deblend.dvg` and run `dbl5_dvg`:
+
+* `pseudo_gt_tag` (required) selects the generated set; its option sets the frozen decoder, checked by fingerprint;
+* `loss: latent | image | both`, `beta`, `lambda_latent`, `analytic` (Option K only);
+* `init: rubin_vae | trunk | scratch` (default rubin_vae for R, trunk for K);
+* `weight_d1` > 0 adds the D1 replay (true isolated Rubin image, image term), default 0;
+* D4 augmentation of D2 only with the image loss on stored images;
+* the validation draw k of each row is fixed (`pseudo_gt.val_draw`), so the validation loss is comparable across
+  epochs;
+* `DVGMonitor` writes `dvg_monitor.jsonl` every epoch (σ quantiles, active dimensions, KL, variance of μ per
+  dimension, σ_B / σ_K1 for Option K, the collapse alarm), adds them to the epoch logs and, with W&B, histograms and
+  the panels of section 5 (train / val galaxies only).
 
 ## 6. Final evaluation (separate pipeline, on the holdout)
 

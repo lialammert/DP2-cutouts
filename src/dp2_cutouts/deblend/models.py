@@ -2159,6 +2159,101 @@ class RunDVRealModel(Tracked):
         return t
 
 
+class RunDVGModel(Tracked):
+    # Gaussian DebVAder on real blends with K2 pseudo ground truths (2026-12-06, Anna; docs/pseudo_gt_debvader.md
+    # section 5). The Rubin VAE's encoder (flat8, PSF-conditioned) reads the D2 blend x and gives q(z | x) = N(mu, diag
+    # sigma^2); the frozen decoder (the Rubin VAE's for Option R, K2 for Option K) turns z into the isolated central
+    # (K2 frame, decoder units x scale). Targets: one of the N stored draws of the central per presentation (the
+    # loader picks k), never averaged. loss:
+    #   "image"  (a) DebVAder as published: 1/2 ||y_k - D(z)||^2_W + beta KL(q || N(0, I)), z ~ q (W: the blend's ivar
+    #            in K2's frame). Same expected gradient as the mean target: sigma is not taught K2's spread.
+    #   "latent" (b) Gaussian NLL of the stored latent: sum_d 1/2 log sigma_d^2 + (z_k,d - mu_d)^2 / (2 sigma_d^2)
+    #            (without 1/2 log 2 pi); its minimiser is mu = E[z | x], sigma^2 = Var[z | x]. analytic (Option K
+    #            only): KL(q_K1 || q) from the stored K1 posterior instead (infinitely many draws, lower variance).
+    #   "both"   (a) + lambda_latent (b).
+    # D1 replay (w_d1 > 0, mixed batches): the true isolated Rubin image, (a) on it. Total = w_d2 L_D2 + w_d1 L_D1.
+    # The image target is the stored image or, without stored images, D(z_k) decoded here by the frozen decoder (no
+    # gradient: the same numbers, the decoder being deterministic).
+    LOSSES = ("image", "latent", "both")
+
+    def __init__(self, encoder, dec, scale, loss="latent", beta=1.0, lambda_latent=1.0, analytic=False, w_d1=0.0,
+                 w_d2=1.0, seed=0, k1_space=False, **kw):
+        super().__init__(**kw)
+        if loss not in self.LOSSES:
+            raise ValueError(f"deblend.dvg.loss {loss!r}: one of {self.LOSSES}")
+        if analytic and not k1_space:
+            raise ValueError("the analytic latent loss needs the latents in K1's space (Option K)")
+        # k1_space (Option K): B's latent is in K1's space, so KL(q_K1 || q) and |mu - mu_K1| are tracked (meaningless
+        # with Option R, whose latent is the Rubin VAE's)
+        self.k1_space = bool(k1_space)
+        self.encoder, self.dec = encoder, dec
+        self.dec.trainable = False
+        self.scale = _t(scale)
+        self.loss, self.beta, self.lam, self.analytic = loss, float(beta), float(lambda_latent), bool(analytic)
+        self.w = dict(d1=float(w_d1), d2=float(w_d2))
+        self.seed_gen = keras.random.SeedGenerator(seed)
+        names = ["total_loss", "loss_d2", "nll_d2", "chi2_d2", "kl_d2", "znll_d2", "sigma_mean_d2", "lv_mean_d2",
+                 "active_dims_d2"] + (["kl_teacher_d2", "dmu_rms_d2"] if self.k1_space else [])
+        if self.w["d1"] > 0:
+            names += ["loss_d1", "nll_d1", "chi2_d1", "kl_d1"]
+        self.setup_trackers(names)
+
+    def encode(self, x_in, cond=None, w=None, training=False):
+        kw = {} if self.encoder.ivar_scale is None else dict(w=w)
+        return self.encoder(x_in, cond=cond, training=training, **kw)
+
+    def call(self, x, training=False):
+        out = {}
+        for name, p, side in halves(x):
+            c = x.get(p + side + "_psf")
+            mu, lv = self.encode(x[p + side + "_in"], c, x.get(p + side + "_w"), training)
+            out[f"mu_{name}"], out[f"lv_{name}"] = mu, lv
+            if name == "d1" or self.loss != "latent" or not training:
+                eps = x.get(p + "eps_z")
+                z = draw_diag(mu, lv, eps, self.seed_gen, training) if (training or eps is not None) else mu
+                out[f"img_{name}"] = self.dec(z, cond=c) * self.scale
+        return out
+
+    def target(self, x, p):
+        if p + "pgt_img" in x:
+            return x[p + "pgt_img"] * self.scale
+        return ops.stop_gradient(self.dec(x[p + "pgt_z"], cond=x.get(p + "x_psf"))) * self.scale
+
+    def loss_terms(self, x, out, training=False):
+        t, total = {}, 0.0
+        for name, p, side in halves(x):
+            mu, lv = out[f"mu_{name}"], out[f"lv_{name}"]
+            kl = ops.mean(kl_diag_std(mu, lv))
+            t[f"kl_{name}"] = kl
+            if name == "d1":
+                y, w, m = x[p + "r_flux"], x[p + "r_w"], out["img_d1"]
+                t["nll_d1"] = ops.mean(gaussian_nll(y, m, w))
+                t["chi2_d1"] = ops.mean(chi2_per_pixel(y, m, w))
+                t["loss_d1"] = t["nll_d1"] + self.beta * kl
+            else:
+                term = 0.0
+                if "img_d2" in out:
+                    y, w = self.target(x, p), x[p + "pgt_w"]
+                    t["nll_d2"] = ops.mean(gaussian_nll(y, out["img_d2"], w))
+                    t["chi2_d2"] = ops.mean(chi2_per_pixel(y, out["img_d2"], w))
+                    if self.loss != "latent":
+                        term = term + t["nll_d2"] + self.beta * kl
+                zk, post = x[p + "pgt_z"], x[p + "pgt_post"]
+                t["znll_d2"] = ops.mean(0.5 * ops.sum(lv + (zk - mu) ** 2 / ops.exp(lv), axis=-1))
+                if self.k1_space:
+                    t["kl_teacher_d2"] = ops.mean(kl_diag_diag(post[:, 0], post[:, 1], mu, lv))
+                    t["dmu_rms_d2"] = ops.sqrt(ops.mean((mu - post[:, 0]) ** 2))
+                if self.loss != "image":
+                    term = term + self.lam * (t["kl_teacher_d2"] if self.analytic else t["znll_d2"])
+                t["loss_d2"] = term
+                t["sigma_mean_d2"] = ops.mean(ops.exp(0.5 * lv))
+                t["lv_mean_d2"] = ops.mean(lv)
+                t["active_dims_d2"] = active_dims(mu)
+            total = total + self.w[name] * t[f"loss_{name}"]
+        t["total_loss"] = total
+        return t
+
+
 # ----------------------------------------------------------------------------- HR-VAE Stage 1A (2026-12-01)
 # Positive decoders (2026-12-01): image = tau softplus(raw / tau), tau = the sky noise in decoder units (sigma_sky /
 # scale): linear (slope 1) for the signal, a floor of 0.69 sigma at raw = 0, 0.05 sigma at raw = -3 tau with the

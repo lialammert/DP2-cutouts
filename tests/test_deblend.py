@@ -3236,6 +3236,64 @@ def test_dvreal_pseudo_targets_frames_and_training(cfg, tmp_path):
             sys.modules.pop(name, None)
 
 
+def test_pseudo_gt_generation_and_gaussian_debvader(cfg):
+    # Gaussian DebVAder (2026-12-06): (1) pseudo-GT Option K: N draws kept apart, the eps rule and the re-decoding
+    # checked, resumable (a second call does nothing), other settings on the same tag refused; the reader gives one
+    # draw per row; (2) Option R in two shards, MAP fit, images of val only; (3) the dvg stage trains with each loss
+    # (latent analytic and image on K, both with D1 replay and latent on R), the decoder frozen, the monitor written,
+    # the encoder starting as the Rubin VAE's (Option R).
+    from dp2_cutouts.deblend import pseudo_gt as pg
+    from dp2_cutouts.deblend import train
+    from dp2_cutouts.mlconfig import MLConfig
+    raw = json.loads(json.dumps(cfg.raw))
+    c2 = MLConfig(raw=raw, path=cfg.path)
+    for st_ in ("k1", "k2", "rubin_vae"):
+        if not (train.run_dir(c2, st_) / "DONE").exists():
+            train.train(c2, st_, max_steps=2)
+    k1, k2, rv = (train.run_dir(c2, k) for k in ("k1", "k2", "rubin_vae"))
+    info = pg.generate(c2, k1, k2, option="K", N=3, chunk=4, block=8, tag="tK")
+    for i in info.values():
+        assert i["complete"] and i["checks"]["redecode_ok"] and i["checks"]["eps_rule_ok"], i
+        assert i["checks"]["rows_in_other_splits"] == 0
+    pg.generate(c2, k1, k2, option="K", N=3, chunk=4, block=8, tag="tK")
+    with pytest.raises(RuntimeError):
+        pg.generate(c2, k1, k2, option="K", N=4, chunk=4, block=8, tag="tK")
+    r = pg.PseudoGT(c2, "tK", "val")
+    rows = r.rows[:3]
+    a, b = r.take(rows, [0, 1, 2]), r.take(rows, [1, 1, 1])
+    assert a["img"].shape[1:] == (17, 17, 6) and not np.allclose(a["img"][0], b["img"][0])
+    assert np.allclose(a["img"][1], b["img"][1]) and np.allclose(a["post"], b["post"])
+    man = pd.read_parquet(next((pg.root(c2) / "tK" / "val").glob("part_*")) / "manifest.parquet")
+    assert len(man) == r.info["n"] and man["masked_vis_flux_frac"].between(0, 1).all()
+    for k in range(2):
+        pg.generate(c2, k1, k2, rv, option="R", N=2, chunk=4, block=4, map_steps=5, shard=(k, 2), tag="tR",
+                    images="val")
+    rr, rt = pg.PseudoGT(c2, "tR", "val"), pg.PseudoGT(c2, "tR", "train")
+    assert rr.info["parts"] == 2 and rr.has_images and not rt.has_images
+    assert "map_chi2_quantiles" in rr.info["checks"]
+    runs = (("tK", "latent", dict(analytic=True)), ("tK", "image", {}),
+            ("tR", "both", dict(weight_d1=0.25, d1_batch_size=2)), ("tR", "latent", {}))
+    for tag, loss, extra in runs:
+        raw3 = json.loads(json.dumps(cfg.raw))
+        raw3["deblend"]["runs"]["dvg"] = f"t_dvg_{tag}_{loss}"
+        raw3["deblend"]["dvg"] = dict(pseudo_gt_tag=tag, loss=loss, monitor_batches=2, train=dict(batch_size=4),
+                                      **extra)
+        c3 = MLConfig(raw=raw3, path=cfg.path)
+        rd = train.train(c3, "dvg", max_steps=3)
+        assert (rd / "DONE").exists(), (tag, loss)
+        assert json.loads((rd / "frozen_check.json").read_text())["unchanged"]
+        mon = [json.loads(s_) for s_ in (rd / "dvg_monitor.jsonl").read_text().splitlines()]
+        assert mon and np.isfinite(mon[-1]["sigma_median"])
+        s = json.loads((rd / "run.json").read_text())["settings"]
+        assert s["model"]["option"] == tag[1] and s["model"]["augment_d2"] == (loss == "image")
+        h = pd.read_csv(rd / "history.csv")
+        assert np.isfinite(h["val_total_loss"]).all()
+        if tag == "tR":
+            assert (rd / "start_val.json").exists() and s["model"]["init"] == "rubin_vae"
+        else:
+            assert "kl_teacher_d2" in h and s["model"]["init"] == "trunk"
+
+
 def test_hrvae_masks_check_runs(cfg, tmp_path):
     # HR-VAE step 0 (2026-12-01): central / residual Euclid targets from the existing D2 arrays, statistics and figures
     import importlib.util

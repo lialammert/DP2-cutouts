@@ -448,7 +448,7 @@ class Batches(keras.utils.PyDataset):
         return np.random.default_rng([self.seed, self.epoch, int(i)])
 
     def augment(self, rng, n):
-        if not self.train:
+        if not self.train or not getattr(self, "aug", True):
             return np.zeros(n, int), np.zeros(n, bool)
         return rng.integers(0, 4, n), rng.integers(0, 2, n).astype(bool)
 
@@ -645,8 +645,13 @@ class D2Batches(Batches):
     # D2 examples: Rubin blend X (input) and the masked Euclid central E_c (teacher input / likelihood target).
     def __init__(self, cfg, split, batch_size, train, seed=0, indices=None, fields=("blend", "euclid"),
                  meta_columns=None, val_noise=None, shape_targets=False, geometry=False, pseudo=None, hr=False,
-                 clip=False, mask_foreign=None, cviews=False, view_half=31, **kw):
+                 clip=False, mask_foreign=None, cviews=False, view_half=31, pseudo_gt=None, pgt_images=True,
+                 augment=True, **kw):
         self.st = Store(cfg.dataset_dir("d2"), meta_columns, shared=True)
+        # Gaussian DebVAder (2026-12-06): pseudo_gt.PseudoGT of this split; one of its N draws per presentation
+        # (train: drawn at random every time; validation: fixed per row), x["pgt_z"], x["pgt_post"], x["pgt_img"]
+        # (when stored and pgt_images), x["pgt_w"]. augment=False: no D4 element (latent targets cannot be turned).
+        self.pseudo_gt, self.pgt_images, self.aug = pseudo_gt, bool(pgt_images), bool(augment)
         self.hr = bool(hr)                    # HR-VAE Stage 1A: the unmasked scene and its targets (hrdata.d2_items)
         # B-CLIP (2026-12-03): with hr, the masked central input kept as e_in_c (B's teacher input; e_in is the
         # scene), the (tract, patch) group and Rubin tract position of every row (false negatives of the contrastive
@@ -757,17 +762,27 @@ class D2Batches(Batches):
                 x["e_view_c"] = self.prep.euclid_w(vc[..., None], one, rng, filled=True)[0]
                 x["e_view_r"] = self.prep.euclid_w(vr[..., None], one, rng, filled=True)[0]
                 x["view_ok"] = ok.astype(np.float32)
-        if self.pseudo is not None:
+        if self.pseudo is not None or self.pseudo_gt is not None:
             # the pseudo-target (K2 frame) with the batch's D4 element; the blend's weights moved into the K2 frame by
             # +rc_offset (Rubin-centred input; the displacement turned with the same element)
             from .pseudo import to_k2_frame
-            x["pseudo"] = _apply_aug(self.pseudo.take(rows), ks, fl).astype(np.float32)
             if self.centering == "rubin":
                 rc = np.stack([self.st.meta["rc_offset_x_px"].to_numpy(float)[rows],
                                self.st.meta["rc_offset_y_px"].to_numpy(float)[rows]], 1)
-                x["pseudo_w"] = to_k2_frame(np.asarray(x["x_w"]), offset_features(rc, ks, fl))
+                pw = to_k2_frame(np.asarray(x["x_w"]), offset_features(rc, ks, fl))
             else:
-                x["pseudo_w"] = np.asarray(x["x_w"], np.float32)
+                pw = np.asarray(x["x_w"], np.float32)
+            if self.pseudo is not None:
+                x["pseudo"] = _apply_aug(self.pseudo.take(rows), ks, fl).astype(np.float32)
+                x["pseudo_w"] = pw
+            if self.pseudo_gt is not None:
+                from .pseudo_gt import val_draw
+                N = self.pseudo_gt.N
+                kk = rng.integers(0, N, len(rows)) if self.train else val_draw(self.seed, rows, N)
+                t = self.pseudo_gt.take(rows, kk, images=self.pgt_images)
+                x["pgt_z"], x["pgt_post"], x["pgt_w"] = t["z"], t["post"], pw
+                if "img" in t:
+                    x["pgt_img"] = _apply_aug(t["img"], ks, fl).astype(np.float32)
         if not self.train and self.val_noise:
             x.update(fixed_draws(rows, self.val_noise, salt=2))
         return x, np.zeros((len(rows),), np.float32)

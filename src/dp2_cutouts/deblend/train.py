@@ -59,7 +59,7 @@ from .models import (LAMBDA_PROTOCOL, C2Branches, C2Model, C3Model, CFMStudent, 
                      RunBModel, halves, OracleCFMStudent, RunBOracleModel, RunNoReconModel, oracle_from_b,
                      RunDVRealModel, HRVAE1AModel, hr1a_options, K1DModel,
                      k1d_grad_split, ClipHeads, RunBClipModel, RunBShapeModel, RunBESModel, K2FTModel,
-                     K1DShapeModel, k1s_grad_split, AttnCFMStudent, CentralClipHeads, RunBAttnModel)
+                     K1DShapeModel, k1s_grad_split, AttnCFMStudent, CentralClipHeads, RunBAttnModel, RunDVGModel)
 from .optim import (AuxGradMonitor, DeblendAdam, EMAValidation, EMAWeights, GradNormLogger, LambdaD1Protocol, lr_schedule,
                     main_term, term_grad_stats)
 from .tracking import WandbLogger, images_enabled
@@ -68,7 +68,7 @@ from .tracking import WandbLogger, images_enabled
 MONITOR = dict(A="val_es_d2", B="val_cfm_d2", c3="val_cfm_d2", b2="val_cfm_d2", b3="val_cfm_d2", a2="val_total_loss",
                boracle="val_cfm_d2", norecon="val_cfm_d2", dvreal="val_total_loss", hr1a="val_total_loss",
                k1d="val_total_loss", bclip="val_cfm_d2", bjac="val_cfm_d2", bherm="val_cfm_d2", bes="val_cfm_d2",
-               k2f="val_nll", k1s="val_total_loss", battn="val_cfm_d2")
+               k2f="val_nll", k1s="val_total_loss", battn="val_cfm_d2", dvg="val_total_loss")
 
 
 # ----------------------------------------------------------------------------- settings and folders
@@ -528,7 +528,7 @@ def val_noise(stage, s):
         return dict(d1=dict(eps_z=("normal", (d,)), eps_a=("normal", (int(m.get("amp_bands", 6)),))))
     if stage in ("rubin_vae", "k1", "k2", "c1", "k12", "k2f"):
         return dict(d1=dict(eps_z=("normal", (d,))))
-    if stage in ("k1d", "k1s"):
+    if stage in ("k1d", "k1s", "dvg"):
         return dict(d2=dict(eps_z=("normal", (d,))), d1=dict(eps_z=("normal", (d,))))
     if stage in ("A", "a2"):
         sp = dict(eps_t=("normal", (d,)), a_masks=("uniform", (int(m.get("val_draws", 32)), int(m.get("embed", 128)))))
@@ -626,11 +626,15 @@ def _loaders(cfg, s, which, seed, workers=None, noise=None):
             rows = np.sort(np.random.default_rng(seed).choice(rows, int(mx), replace=False))
         rows = _trim(rows, g)
         ps = s.get("pseudo") or {}
+        # Gaussian DebVAder (2026-12-06): the pseudo-GT readers, whether the images are read, whether D4 is applied
+        dv = s.get("_dvg") or {}
+        gkw = (lambda sp: dict(pseudo_gt=dv["pseudo_gt"][sp], pgt_images=dv["images"])) if dv else (lambda sp: {})
         return (data.D2Batches(cfg, "train", bs, True, seed, fields=f2, meta_columns=cols, shape_targets=shp,
-                               geometry=geo, pseudo=ps.get("train"), hr=hr, **ckw, **kw),
+                               geometry=geo, pseudo=ps.get("train"), hr=hr, augment=dv.get("augment", True),
+                               **gkw("train"), **ckw, **kw),
                 data.D2Batches(cfg, "val", bs, False, seed, indices=rows, fields=f2, meta_columns=cols,
                                val_noise=noise.get("d2"), shape_targets=shp, geometry=geo, pseudo=ps.get("val"),
-                               hr=hr, **ckw, **vkw))
+                               hr=hr, **gkw("val"), **ckw, **vkw))
     if which == "mixed":
         # Balanced D2 / D1 batches (deblend.<stage>.d1_batch_size, default = batch_size): an epoch is one pass
         # over D2; the D1 batch of step i is batch i of D1's own order, reshuffled at every epoch.
@@ -650,6 +654,77 @@ def inherit_encoder(stage, m, s_src, src):
     if m.get("encoder") not in (None, a):
         raise RuntimeError(f"deblend.{stage}.encoder {m.get('encoder')!r} differs from {src}'s {a!r}")
     m["encoder"] = a
+
+
+def build_dvg(cfg, s, seed, deps, noise):
+    # Gaussian DebVAder on real D2 blends with K2 pseudo ground truths (2026-12-06, Anna; docs/pseudo_gt_debvader.md
+    # section 5; models.RunDVGModel). deblend.dvg:
+    #   pseudo_gt_tag   the generated pseudo-GT (scripts/inspect/pseudo_gt.py), required; its option (K / R) sets the
+    #                   frozen decoder: K2 (Option K) or the Rubin VAE's (Option R), checked by fingerprint
+    #   loss            image (a) | latent (b) | both; lambda_latent (both), beta (image term, default 1),
+    #                   analytic (Option K only: KL(q_K1 || q) instead of the NLL of the stored draw)
+    #   init            rubin_vae (the whole Rubin VAE encoder; Option R default) | trunk (its embedding, a new head;
+    #                   Option K default: the head maps into another latent space) | scratch
+    #   weight_d1       D1 replay (true isolated Rubin, image term), 0 = none (default); weight_d2 (default 1)
+    #   augment         D4 on D2 (default true), applied only with the image loss on stored images
+    #   monitor_batches, panel_every   the DVGMonitor callback (dvg.py)
+    from . import pseudo_gt as pg
+    n_r, b_r, _ = sizes(cfg)
+    d, m = s["d"], s["model"]
+    tag = m.get("pseudo_gt_tag")
+    if not tag:
+        raise RuntimeError("deblend.dvg.pseudo_gt_tag is required (the folder under <deblend>/pseudo_gt/)")
+    loss = str(m.get("loss", "latent"))
+    if loss not in RunDVGModel.LOSSES:
+        raise ValueError(f"deblend.dvg.loss {loss!r}: one of {RunDVGModel.LOSSES}")
+    readers = {sp: pg.PseudoGT(cfg, tag, sp, images=loss != "latent") for sp in ("train", "val")}
+    opt_ = readers["train"].option
+    if readers["val"].option != opt_ or (m.get("option") and str(m["option"]).upper() != opt_):
+        raise RuntimeError(f"deblend.dvg.option {m.get('option')!r} vs the pseudo-GT's {opt_!r}")
+    m["option"] = opt_
+    rd_rv = deps["rubin_vae"]
+    dec = load_decoder((deps["k2"] if opt_ == "K" else rd_rv) / "decoder_best.weights.h5", n_r, b_r, d, cfg)
+    for r in readers.values():
+        r.check(dec)
+    # B's encoder: the Rubin VAE encoder's architecture (recorded for the reloads)
+    m.update(encoder=encoder_of(rd_rv), head_hidden=head_hidden_of(rd_rv), latent_res_hidden=res_hidden_of(rd_rv),
+             embed_proj=embed_proj_of(rd_rv), ivar_scale=ivar_scale_of(rd_rv))
+    encoder = ImageEncoder(d, res_hidden=m["latent_res_hidden"], arch=m["encoder"], head_hidden=m["head_hidden"],
+                           side="rubin", proj=m["embed_proj"], ivar_scale=m["ivar_scale"], name="encoder")
+    wkw = {} if m["ivar_scale"] is None else dict(w=ops.ones((1, n_r, n_r, b_r)))
+    encoder(ops.zeros((1, n_r, n_r, b_r)), cond=_c0(cfg), **wkw)
+    init = str(m.get("init") or ("rubin_vae" if opt_ == "R" else "trunk"))
+    m["init"] = init
+    if init in ("rubin_vae", "trunk"):
+        src = load_rubin_encoder(cfg, rd_rv, d)
+        if init == "rubin_vae":
+            encoder.set_weights(src.get_weights())
+        else:
+            encoder.embed.set_weights(src.embed.get_weights())
+            if encoder.res is not None:
+                encoder.res.set_weights(src.res.get_weights())
+        s["init_from_run"] = str(rd_rv)
+    elif init != "scratch":
+        raise ValueError(f"deblend.dvg.init {init!r}: rubin_vae, trunk or scratch")
+    encoder.trainable = True
+    aug = loss == "image" and readers["train"].has_images and bool(m.get("augment", True))
+    m["augment_d2"] = aug
+    w_d1 = float(m.get("weight_d1", 0.0))
+    s["_dvg"] = dict(pseudo_gt=readers, augment=aug, images=loss != "latent")
+    s["fields"], s["d2_fields"] = ("rubin",), ("blend",)
+    loaders = _loaders(cfg, s, "mixed" if w_d1 > 0 else "d2", seed, noise=noise)
+    s.pop("_dvg")
+    for ld, sp in zip(loaders, ("train", "val")):
+        d2 = ld.a if isinstance(ld, data.Mixed) else ld
+        miss = int((~np.isin(d2.rows_all, readers[sp].rows)).sum())
+        if miss:
+            raise RuntimeError(f"{miss} D2 {sp} rows have no pseudo-GT in {tag} (another D2 selection?)")
+    s["pseudo_gt"] = {sp: {k: v for k, v in r.info.items() if k != "environment"} for sp, r in readers.items()}
+    s["_dvg_readers"] = readers
+    model = RunDVGModel(encoder, dec, data.load_norm_stats(cfg)["rubin"]["scale"], loss, float(m.get("beta", 1.0)),
+                        float(m.get("lambda_latent", 1.0)), bool(m.get("analytic", False)), w_d1,
+                        float(m.get("weight_d2", 1.0)), seed, k1_space=opt_ == "K", name="run_dvg")
+    return model, loaders, dict(dec=dec), dict(encoder=encoder)
 
 
 def build(cfg, stage, s, seed, deps):
@@ -1056,6 +1131,8 @@ def build(cfg, stage, s, seed, deps):
         frozen, subs = dict(dec_r=dec_r), dict(student=student)
         s["latent_stats"] = stats_a
         s["init_from_run"] = str(deps["A"])
+    elif stage == "dvg":
+        model, loaders, frozen, subs = build_dvg(cfg, s, seed, deps, noise)
     elif stage == "hr1a":
         # HR-VAE Stage 1A (2026-12-01, Anna): hierarchical Euclid deblending VAE from scratch on real D1 / D2 scenes
         # (models.HRVAE1AModel, hrdata.py): the loaders read the Euclid side only (D2: the unmasked scene, the masks
@@ -2092,6 +2169,7 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
     s["_run_dir"] = str(rd)
     model, (tr, va), frozen, subs = build(cfg, stage, s, seed_v, deps)
     s.pop("_run_dir", None)
+    dvg_readers = s.pop("_dvg_readers", None)
     guard = FrozenGuard(**frozen) if frozen else None
     from ..ml.debvader_bridge import weights_fingerprint
     t = s["train"]
@@ -2185,6 +2263,11 @@ def _train(cfg, stage, seed, s, deps, rd, seed_v, t0, resume, max_steps, time_bu
                      preview=({k: v[:4] for k, v in va[0][0].items()} if images_enabled() else None))
     raw = [RawValidation(va, int(m.get("raw_val_batches", 40)), subs, rd, m.get("raw_val_steps") or ())] \
         if ema and stage in ("bclip", "battn") else []
+    if stage == "dvg":
+        # before the W&B logger: its epoch scalars (dvg_*) then go into the epoch logs
+        from .dvg import DVGMonitor
+        raw = raw + [DVGMonitor(cfg, va, rd, dvg_readers, m["option"], s["d"], wb, int(m.get("monitor_batches", 8)),
+                                int(m.get("panel_every", 5)), seed_v)]
     first = [GradNormLogger(rd)] + raw + [wb] + ([EMAValidation()] if ema else []) + extra
     cbs = callbacks(rd, subs, t["early_stopping_patience"], resumable, t.get("backup_every_steps"),
                     monitor=monitor, start_epoch=start_epoch, ema=(lambda: EMAWeights(opt)) if ema else None,
