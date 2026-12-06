@@ -2914,6 +2914,22 @@ def test_boracle_starts_as_b_and_norecon_learns_shapes(cfg, tmp_path):
                              rubin_vae=True, students=False)
         zr_ = np.load(ev / "shapes_eval_RVAE.npz")
         assert zr_["d2_val__rubin_RV_ngmix"].shape[1:] == (2, 2) and "d2_val__rubin_B_ngmix" not in zr_.files
+        # teacher_bands (2026-12-06): every Rubin band of the cached teachers against D1 (fluxes, colours, chi2, ngmix
+        # shapes with each band's PSF); the same cache standing for two teachers
+        sp_ = importlib.util.spec_from_file_location("teacher_bands", d_ / "teacher_bands.py")
+        mods["teacher_bands"] = importlib.util.module_from_spec(sp_)
+        sys.modules["teacher_bands"] = mods["teacher_bands"]
+        sp_.loader.exec_module(mods["teacher_bands"])
+        tb_ = mods["teacher_bands"].run(c2, {"K1K2": tmp_path / "b", "K1pK2p": tmp_path / "b"}, "d1", "val",
+                                        psf_dir=ev, workers=1, out=tmp_path / "tb")
+        assert tb_["teachers"] == ["K1K2", "K1pK2p"] and set(tb_["K1K2"]["flux"]) == set("ugrizy")
+        assert set(tb_["K1K2"]["colours"]) == {"u-g", "g-r", "r-i", "i-z", "z-y"}
+        assert "band_to_i" in tb_["K1K2"]["shapes"]["u"]
+        ztb = np.load(tmp_path / "tb" / "teacher_bands.npz")
+        assert ztb["e_K1K2"].shape[1:] == (6, 2) and np.isfinite(ztb["flux_obs"]).any()
+        assert np.array_equal(ztb["flux_K1K2"], ztb["flux_K1pK2p"], equal_nan=True)
+        assert (tmp_path / "tb" / "teacher_bands.png").exists() and (tmp_path / "tb" / "teacher_bands.md").exists()
+        mods["teacher_bands"].run(c2, {}, out=tmp_path / "tb", analyse_only=True)
         # central_snr + arcelin_compare (2026-12-04, Arcelin+21 Fig. 6a): the central's S/N from the cached teacher,
         # then every series on the toy shape files (the same file standing for B, B' and DebVaderReal's draws)
         for name in ("central_snr", "arcelin_fig6", "arcelin_compare"):
