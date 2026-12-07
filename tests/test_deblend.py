@@ -3399,7 +3399,7 @@ def test_pseudo_gt_generation_and_gaussian_debvader(cfg, monkeypatch, tmp_path):
     mods = {}
     try:
         for name in ("ab_common", "teacher_bands", "psf_benchmark", "psf_eval", "k2_draws", "ab_predict",
-                     "dvg_eval"):
+                     "dvg_eval", "dvg_debug"):
             spec = importlib.util.spec_from_file_location(name, d_ / f"{name}.py")
             mods[name] = importlib.util.module_from_spec(spec)
             sys.modules[name] = mods[name]
@@ -3443,6 +3443,12 @@ def test_pseudo_gt_generation_and_gaussian_debvader(cfg, monkeypatch, tmp_path):
         pos_ = {int(r_): i for i, r_ in enumerate(np.asarray(vl.rows(0), int))}
         mu_tr = mu_tr[[pos_[int(r_)] for r_ in rows_]]
         assert np.corrcoef(mu_tr.ravel(), mu_ev.ravel())[0, 1] > 0.99, (mu_tr[:2], mu_ev[:2])
+        # bug hunt (2026-12-07): evaluation vs stage loaders, augmented training loader, K2 frame, adaptive moments
+        dd_ = mods["dvg_debug"].run(c3, "tKs", n_val=8, n_train=8, out=tmp_path / "dbg", bs=4)
+        assert dd_["val"]["mu_eval_vs_stage_loader_max_abs"]["max"] < 1e-4
+        assert np.isfinite(dd_["val"]["chi2_per_pixel_vs_fixed_draw"]["median"])
+        assert dd_["train"]["n"] > 0 and dd_["train"]["by_d4_element"] is not None
+        assert (tmp_path / "dbg" / "dvg_debug.json").exists()
         R = res["ngmix"]
         assert {"D2 DVG vs VIS obs", "D1 DVG vs Rubin obs", "D2 [generated] PG mean vs DVG",
                 "calibration model (DVG on D1)"} <= set(R)
