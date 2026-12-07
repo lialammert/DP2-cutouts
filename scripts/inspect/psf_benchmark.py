@@ -329,9 +329,13 @@ class RemoteFits:
         return np.frombuffer(raw, ">f4").reshape(ns, w)[:, x0:x0 + ns].astype(np.float64)
 
 
-def vis_psf(targets, out, cache, max_tile_deg=0.45, good_arcsec=1.0):
+def vis_psf(targets, out, cache, max_tile_deg=0.45, good_arcsec=1.0, threads=16, tile_threads=4):
     # the VIS PSF stamp nearest to each galaxy: first in the tile of the nearest centre, then, for the galaxies still
-    # farther than good_arcsec from a stamp, in every tile whose centre is within max_tile_deg (overlaps)
+    # farther than good_arcsec from a stamp, in every tile whose centre is within max_tile_deg (overlaps).
+    # The ranged reads are concurrent: tile_threads tiles at a time, threads stamp reads per tile (one sequential
+    # read per galaxy ran at ~1.3 galaxies/s); a galaxy keeps its nearest stamp whatever the order of the tiles.
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
     import pandas as pd
     t = pd.read_csv(targets)
     idx = tile_index(cache)
@@ -345,6 +349,7 @@ def vis_psf(targets, out, cache, max_tile_deg=0.45, good_arcsec=1.0):
                ok=np.zeros(n, bool))
     seps = np.stack([_sep_deg(ra, dec, tra, tdec) for ra, dec in zip(t["ra"], t["dec"])])
     used = set()
+    lock = threading.Lock()
 
     def visit(j, gals):
         tile = names[j]
@@ -352,6 +357,7 @@ def vis_psf(targets, out, cache, max_tile_deg=0.45, good_arcsec=1.0):
         st = rf.table()
         ns = int(rf.hdus[1].get("STMPSIZE", 21))
         sra, sdec, sfw = st["RA"], st["Dec"], st["FWHM"]
+        todo = []
         for i in gals:
             dd = _sep_deg(t["ra"].iloc[i], t["dec"].iloc[i], sra, sdec) * 3600
             o = np.argsort(dd)
@@ -359,27 +365,38 @@ def vis_psf(targets, out, cache, max_tile_deg=0.45, good_arcsec=1.0):
             if dd[k] >= res["dist_arcsec"][i]:
                 continue
             x0, y0 = int(round(st["x_center"][k])) - 1 - ns // 2, int(round(st["y_center"][k])) - 1 - ns // 2
-            stamp = rf.stamp(x0, y0, ns)                  # x_center / y_center are 1-based
+            todo.append((i, k, o[1] if len(o) > 1 else None, dd, x0, y0))   # x_center / y_center are 1-based
+
+        def one(item):
+            i, k, k2, dd, x0, y0 = item
+            stamp = rf.stamp(x0, y0, ns)
             if stamp is None or not np.isfinite(stamp).all() or stamp.sum() <= 0:
-                continue
-            used.add(tile)
-            res["psf"][i] = (stamp / stamp.sum()).astype(np.float32)
-            res["dist_arcsec"][i], res["fwhm"][i] = dd[k], sfw[k]
-            if len(o) > 1:
-                res["dist2_arcsec"][i], res["fwhm2"][i] = dd[o[1]], sfw[o[1]]
-            res["stamp_ra"][i], res["stamp_dec"][i] = sra[k], sdec[k]
-            res["tile"][i], res["tile_dist_deg"][i], res["ok"][i] = int(tile), seps[i, j], True
+                return
+            with lock:
+                if dd[k] >= res["dist_arcsec"][i]:
+                    return
+                used.add(tile)
+                res["psf"][i] = (stamp / stamp.sum()).astype(np.float32)
+                res["dist_arcsec"][i], res["fwhm"][i] = dd[k], sfw[k]
+                if k2 is not None:
+                    res["dist2_arcsec"][i], res["fwhm2"][i] = dd[k2], sfw[k2]
+                res["stamp_ra"][i], res["stamp_dec"][i] = sra[k], sdec[k]
+                res["tile"][i], res["tile_dist_deg"][i], res["ok"][i] = int(tile), seps[i, j], True
+        with ThreadPoolExecutor(max(1, int(threads))) as ex:
+            list(ex.map(one, todo))
         print(f"tile {tile}: {len(gals)} galaxies, {len(sra)} stamps", flush=True)
 
     first = np.argmin(seps, axis=1)
-    for j in np.unique(first):
-        visit(int(j), list(np.flatnonzero(first == j)))
+
+    def visit_all(jobs):
+        with ThreadPoolExecutor(max(1, int(tile_threads))) as ex:
+            list(ex.map(lambda jg: visit(*jg), jobs))
+
+    visit_all([(int(j), list(np.flatnonzero(first == j))) for j in np.unique(first)])
     far = np.flatnonzero(res["dist_arcsec"] > good_arcsec)
     print(f"{len(far)} galaxies farther than {good_arcsec}\" from a stamp of their nearest tile: other tiles", flush=True)
-    for j in sorted({int(k) for i in far for k in np.flatnonzero(seps[i] <= max_tile_deg)} - set(first[far].tolist())):
-        gals = [int(i) for i in far if seps[i, j] <= max_tile_deg]
-        if gals:
-            visit(j, gals)
+    second = sorted({int(k) for i in far for k in np.flatnonzero(seps[i] <= max_tile_deg)} - set(first[far].tolist()))
+    visit_all([(j, g) for j in second if (g := [int(i) for i in far if seps[i, j] <= max_tile_deg])])
     res["dist_arcsec"][~res["ok"]] = np.nan
     keys = {c: (t[c].to_numpy().astype(str) if c == "dataset" else t[c].to_numpy()) for c in ("dataset", "row") if c in t}
     np.savez_compressed(out, object_id=t["object_id"].to_numpy(np.int64), d1_row=t["d1_row"].to_numpy(np.int64),
@@ -772,6 +789,7 @@ def main():
     ap.add_argument("--max-n", type=int)
     ap.add_argument("--vis-upsample", type=int, default=2)
     ap.add_argument("--targets")
+    ap.add_argument("--threads", type=int, default=16, help="vis-psf: concurrent stamp reads per tile")
     ap.add_argument("--cache", default="vis_psf_tiles")
     ap.add_argument("--n", type=int, default=500)
     ap.add_argument("--split", default="test")
@@ -781,7 +799,7 @@ def main():
     ap.add_argument("--suffix", help="export-eval: targets_eval_<suffix>.csv")
     a = ap.parse_args()
     if a.step == "vis-psf":
-        vis_psf(a.targets, a.out or "vis_psf.npz", a.cache)
+        vis_psf(a.targets, a.out or "vis_psf.npz", a.cache, threads=a.threads)
         return
     from dp2_cutouts.mlconfig import MLConfig
     cfg = MLConfig.load(a.config)
