@@ -3429,6 +3429,20 @@ def test_pseudo_gt_generation_and_gaussian_debvader(cfg, monkeypatch, tmp_path):
         assert z_["d2_val__rubin_DVG_ngmix"].shape[1:] == (3, 2) and z_["d2_val__rubin_DVGmu_ngmix"].shape[1:] == (2,)
         assert z_["d2_val__rubin_PG_ngmix"].shape[1:] == (3, 2) and np.isfinite(z_["d2_val__rubin_PG_ngmix"]).any()
         assert "d1_val__rubin_PG_ngmix" not in z_.files and np.isfinite(z_["d1_val__dvg_lv"]).all()
+        # the evaluation's posterior is the training model's: the encoder of best weights read by the validation
+        # loader of the stage (pseudo-GT, K2-frame weights) on the same rows gives the same mu
+        from dp2_cutouts.deblend import data as data_
+        from dp2_cutouts.deblend import evaluate as ev_
+        rows_ = np.load(cache / "cache_d2_val.npz")["rows"]
+        enc_ = mods["psf_eval"].load_dvg(c3)[0]
+        vl = data_.D2Batches(c3, "val", 64, False, 0, indices=rows_, fields=("blend", "euclid"),
+                             pseudo_gt=pg.PseudoGT(c3, "tKs", "val"))
+        xb, _ = vl[0]
+        mu_tr = ev_.Campaign(c3, students=False).post(enc_, xb["x_in"], cond=xb.get("x_psf"), w=xb.get("x_w"))[0]
+        mu_ev = z_["d2_val__dvg_mu"]
+        pos_ = {int(r_): i for i, r_ in enumerate(np.asarray(vl.rows(0), int))}
+        mu_tr = mu_tr[[pos_[int(r_)] for r_ in rows_]]
+        assert np.corrcoef(mu_tr.ravel(), mu_ev.ravel())[0, 1] > 0.99, (mu_tr[:2], mu_ev[:2])
         R = res["ngmix"]
         assert {"D2 DVG vs VIS obs", "D1 DVG vs Rubin obs", "D2 [generated] PG mean vs DVG",
                 "calibration model (DVG on D1)"} <= set(R)
