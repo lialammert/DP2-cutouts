@@ -112,7 +112,9 @@ def run(cfg, n_d2=300, n_d1=300, d2_splits=("val", "test"), d1_split="test", k=3
     from keras import ops
 
     from dp2_cutouts.deblend import evaluate
-    camp = evaluate.Campaign(cfg, allow_unfinished=tuple(allow_unfinished))
+    # no student (2026-12-07, holdout of dbl5_dvg_base: the new model alone, evaluated by psf_eval / dvg_eval): the
+    # cache holds the galaxies, the observations and the teacher only, A and B are not loaded
+    camp = evaluate.Campaign(cfg, students=bool(students), allow_unfinished=tuple(allow_unfinished))
     need = [s for s in ("k1", "k2") + tuple(students) if s in camp.missing]
     if need:
         raise RuntimeError(f"stages not trained: {need} (K2 unfinished: --allow-unfinished k2, previews only)")
@@ -257,12 +259,13 @@ def main():
     ap.add_argument("--out")
     ap.add_argument("--count", action="store_true")
     ap.add_argument("--allow-unfinished", nargs="*", default=[])
-    ap.add_argument("--students", nargs="+", default=["A", "B"], help="students to sample (2026-11-30: B alone for B2)")
+    ap.add_argument("--students", nargs="+", default=["A", "B"],
+                    help="students to sample (2026-11-30: B alone for B2; none: no student, 2026-12-07)")
     ap.add_argument("--set", action="append", default=[], help="config override key=value (e.g. deblend.runs.B=dbl3_b2)")
     ap.add_argument("--rows-from", help="cache directory whose galaxies are reused exactly (same splits)")
     a = ap.parse_args()
     r = run(MLConfig.load(a.config, a.set), a.n_d2, a.n_d1, tuple(a.d2_splits), a.d1_split, a.k, a.k_cal, a.chunk, 0, a.out,
-            a.count, a.allow_unfinished, tuple(a.students), a.rows_from)
+            a.count, a.allow_unfinished, tuple(s for s in a.students if s != "none"), a.rows_from)
     print(r)
 
 
