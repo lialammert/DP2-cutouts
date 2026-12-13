@@ -2,12 +2,11 @@
 
 import numpy as np
 from astropy.io import fits
-from scipy.ndimage import binary_dilation
-from scipy.ndimage import label
+from scipy.ndimage import binary_dilation, binary_opening, gaussian_filter, label
 import matplotlib.pyplot as plt
 from matplotlib.colors import BoundaryNorm, ListedColormap
 from astropy.visualization import simple_norm
-
+from sklearn import neighbors
 
 FLAG_TO_PLANE = {
     "no_data": "NO_DATA",
@@ -33,81 +32,152 @@ def extract_mask_plane_mapping(mask_hdu: fits.ImageHDU) -> dict[str, int]:
         if key.startswith("MSKN")
     }
 
+# def extract_target_footprint(
+#     detected_mask: np.ndarray,
+#     cx: int,
+#     cy: int,
+#     search_radius: int = 2,
+# ) -> np.ndarray:
+#     """8-connected component of DETECTED containing (cx, cy)."""
+#     labeled, _ = label(detected_mask, structure=np.ones((3, 3), dtype=int))
+#     ny, nx = detected_mask.shape
+
+#     target_label = 0
+#     if 0 <= cy < ny and 0 <= cx < nx and labeled[cy, cx] > 0:
+#         target_label = int(labeled[cy, cx])
+#     else:
+#         y0, y1 = max(0, cy - search_radius), min(ny, cy + search_radius + 1)
+#         x0, x1 = max(0, cx - search_radius), min(nx, cx + search_radius + 1)
+#         sub = labeled[y0:y1, x0:x1]
+#         nonzero = sub[sub > 0]
+#         if nonzero.size > 0:
+#             target_label = int(nonzero[0])
+
+#     return (labeled == target_label) if target_label > 0 else np.zeros_like(detected_mask, dtype=bool)
+
+def extract_target_footprint(
+    image_shape: tuple,
+    cx: int,
+    cy: int,
+    shape_xx: float,
+    shape_yy: float,
+    shape_xy: float,
+    scale: float = 3.0,
+    n_iter: int = 2,
+) -> np.ndarray:
+
+    ny, nx = image_shape
+    yy, xx = np.ogrid[:ny, :nx]
+    dx = xx - cx
+    dy = yy - cy
+    det = shape_xx * shape_yy - shape_xy**2
+    if det <= 0:
+        return np.zeros(image_shape, dtype=bool)
+    r2 = (shape_yy * dx**2 - 2 * shape_xy * dx * dy + shape_xx * dy**2) / det
+    ellipse = r2 <= scale**2
+    return binary_dilation(ellipse, iterations=n_iter)
+
 
 def decode_mask_planes(mask_data: np.ndarray, plane_bits: dict[str, int]) -> dict[str, np.ndarray]:
     """Decode an int32 bitmask array into boolean arrays per plane."""
     return {name: (mask_data & bit_val) > 0 for name, bit_val in plane_bits.items()}
 
+def make_segmap(
+    detected: np.ndarray,
+    target_fp: np.ndarray,
+) -> np.ndarray:
+    """Return segmentation map: 0 = sky, 1 = target, 2 = neighbours."""
 
-def make_segmap(detected: np.ndarray, target_fp: np.ndarray) -> np.ndarray:
-    """Return segmentation map with 0 = sky, 1 = central galaxy, 2 = neighbors."""
-    segmap = np.zeros_like(detected, dtype=np.int32)
-    segmap[detected.astype(bool)] = 2
-    segmap[target_fp.astype(bool)] = 1
-    return segmap
+    detected = detected.astype(bool)
+    target_fp = target_fp.astype(bool)
+    exclusion_fp = binary_dilation(target_fp,iterations=3)
+
+    segmap = np.zeros_like(target_fp, dtype=np.int32)
+
+    # Neighbour detections, excluding the target footprint
+    neighbours = detected.astype(bool) & ~exclusion_fp.astype(bool)
+
+    segmap[neighbours] = 2
+    segmap[target_fp] = 1
+
+    overlap_fraction = (np.sum(target_fp & neighbours) /  np.sum(target_fp))
+
+    return segmap, overlap_fraction
+
+def find_sky_window(
+    size,
+    image_shape,
+    euclid_x,
+    euclid_y,
+    radius=8,
+    target_origin=None,
+    margin=2,
+    seed=None,
+):
+    ny, nx = image_shape
+    yy, xx = np.ogrid[:ny, :nx]
+    bad = np.zeros((ny, nx), dtype=bool)
+    # Exclude circular regions around Euclid detections
+    for x, y in zip(euclid_x, euclid_y):
+        bad |= (xx - x)**2 + (yy - y)**2 <= radius**2
+    # Add a safety margin around detections
+    bad = binary_dilation(bad, iterations=margin)
+
+    # Exclude target cutout
+    if target_origin is not None:
+        ox, oy = target_origin
+        bad[oy:oy+size, ox:ox+size] = True
+
+    # Find clean square patches
+    integral = np.pad(bad.astype(int), ((1, 0), (1, 0)))
+    integral = integral.cumsum(axis=0).cumsum(axis=1)
+
+    sums = (
+        integral[size:, size:]
+        - integral[:-size, size:]
+        - integral[size:, :-size]
+        + integral[:-size, :-size]
+    )
+
+    candidates = np.argwhere(sums == 0)
+
+    if len(candidates) == 0:
+        return None
+
+    rng = np.random.default_rng(seed)
+    r, c = candidates[rng.integers(len(candidates))]
+
+    return int(r), int(c)
 
 def mask_neighbors(
-    img: np.ndarray,
+    image_arr: np.ndarray,
     segmap: np.ndarray,
-    n_iter: int = 5,
-    shuffle: bool = False,
-    noise_factor: float = 0.0,
-    seed: int | None = None,
+    full_image: np.ndarray,
+    window: tuple,
+    n_iter: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Replace neighbor pixels (segmap == 2) around the central galaxy (segmap == 1)
-    with sky background noise, and return (cleaned_img, cleaned_segmap).
-    """
-    rng = np.random.default_rng(seed)
-    masked_img = img.copy()
 
-    # Dilate all detected sources vs. central target only
-    sources = binary_dilation(segmap > 0, iterations=n_iter)
-    background_mask = ~sources
-    central_source = binary_dilation(segmap == 1, iterations=n_iter)
+    if window is None:
+        raise ValueError("No clean sky window was found.")
+    cleaned_img = image_arr.copy()
+    neighbors = segmap == 2
+    # if n_iter > 0:
+    #     neighbors = binary_dilation(neighbors, iterations=n_iter)
+    # Extract donor patch from the full image
+    r, c = window
+    size_y, size_x = image_arr.shape
 
-    # Dilated neighbor region excluding the dilated central target
-    neighbors_to_mask = sources & (~central_source)
+    donor = full_image[r:r + size_y, c:c + size_x]
+    if donor.shape != image_arr.shape:
+        raise ValueError(
+            f"Donor shape {donor.shape} does not match "
+            f"target shape {image_arr.shape}"
+        )
 
-    if np.any(neighbors_to_mask):
-        if shuffle and np.any(background_mask):
-            masked_img[neighbors_to_mask] = rng.choice(
-                img[background_mask], size=int(neighbors_to_mask.sum())
-            )
-        else:
-            bg_std = float(np.nanstd(img[background_mask])) if np.any(background_mask) else float(np.nanstd(img))
-            noise = rng.normal(loc=0.0, scale=bg_std, size=img.shape)
-            masked_img[neighbors_to_mask] = noise[neighbors_to_mask]
-            if noise_factor != 0:
-                masked_img += noise_factor * rng.normal(loc=0.0, scale=bg_std, size=img.shape)
+    cleaned_img[neighbors] = donor[neighbors]
+    cleaned_seg = (segmap == 1).astype(np.int32)
 
-    # Cleaned segmentation map keeps only the central galaxy (1) and background (0)
-    cleaned_seg = np.where(segmap == 1, 1, 0).astype(np.int32)
-    return masked_img.astype(img.dtype), cleaned_seg
-
-
-def extract_target_footprint(
-    detected_mask: np.ndarray,
-    cx: int,
-    cy: int,
-    search_radius: int = 2,
-) -> np.ndarray:
-    """8-connected component of DETECTED containing (cx, cy)."""
-    labeled, _ = label(detected_mask, structure=np.ones((3, 3), dtype=int))
-    ny, nx = detected_mask.shape
-
-    target_label = 0
-    if 0 <= cy < ny and 0 <= cx < nx and labeled[cy, cx] > 0:
-        target_label = int(labeled[cy, cx])
-    else:
-        y0, y1 = max(0, cy - search_radius), min(ny, cy + search_radius + 1)
-        x0, x1 = max(0, cx - search_radius), min(nx, cx + search_radius + 1)
-        sub = labeled[y0:y1, x0:x1]
-        nonzero = sub[sub > 0]
-        if nonzero.size > 0:
-            target_label = int(nonzero[0])
-
-    return (labeled == target_label) if target_label > 0 else np.zeros_like(detected_mask, dtype=bool)
+    return cleaned_img, cleaned_seg
 
 
 def plot_masking_pipeline_steps(

@@ -14,13 +14,14 @@ rubin:
 sky_circle:
   RA: 53.13
   DEC: -28.10
-  rad: 0.1
+  rad: 0.01
 
 sky_box: [53.00, 53.30, -27.95, -27.70]
 
 euclid:
   tap_url: "https://eas.esac.esa.int/tap-server/tap"
-  table: "q1.mer_catalogue"
+  table: "dr1.mer_catalogue_deep_survey"
+  segmap_table: dr1.mer_segmentation_map
   margin_deg: 0.01
 
 copaings:

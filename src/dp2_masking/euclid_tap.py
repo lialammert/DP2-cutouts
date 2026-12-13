@@ -1,14 +1,15 @@
 # Lia Lammert
 
-import pyvo
-import pandas as pd
+from astropy.wcs import WCS
 import numpy as np
 import pandas as pd
 import pyvo
+from scipy.ndimage import gaussian_filter, label
+from skimage.segmentation import watershed as _skimage_watershed
 
 
-def fetch_euclid_q1_catalog(cfg: dict) -> pd.DataFrame:
-    """Query Euclid Q1 MER catalog over `sky_circle` or `sky_box`."""
+def fetch_euclid_catalog(cfg: dict) -> pd.DataFrame:
+    """Query Euclid DR1 MER catalog over `sky_circle` or `sky_box`."""
     ec = cfg["euclid"]
     table = ec["table"]
     tap_url = ec["tap_url"]
@@ -38,6 +39,9 @@ def fetch_euclid_q1_catalog(cfg: dict) -> pd.DataFrame:
         object_id,
         right_ascension AS ra,
         declination AS dec,
+        segmentation_map_id,
+        segmentation_area,
+        tile_index,
         vis_det,
         flux_detection_total,
         fluxerr_detection_total,
@@ -70,7 +74,6 @@ def fetch_euclid_q1_catalog(cfg: dict) -> pd.DataFrame:
     finally:
         job.delete()
 
-    # Optional: compute VIS AB magnitude from total detection flux (uJy -> AB mag, ZP = 23.9)
     if "flux_detection_total" in df_euclid.columns:
         valid = df_euclid["flux_detection_total"] > 0
         df_euclid["mag_vis"] = np.nan
@@ -78,6 +81,25 @@ def fetch_euclid_q1_catalog(cfg: dict) -> pd.DataFrame:
             df_euclid.loc[valid, "flux_detection_total"]
         )
 
-    # df_euclid["position_angle"] = 90 - df_euclid["position_angle"]
-
     return df_euclid
+
+def fetch_euclid_segmap(cfg: dict, tile_index: int) -> tuple[np.ndarray, WCS]:
+    """Query Euclid DR1 segmentation map from segmentation map ID"""
+    ec = cfg["euclid"]
+    table = ec["segmap_table"]
+    tap_url = ec["tap_url"]
+    print(tile_index)
+    query = f"""
+    SELECT segmentation_map_oid,
+        tile_index,
+        file_name,
+        file_path,
+        observation_id_list
+    FROM {table}
+    WHERE tile_index = {tile_index}
+    """
+
+    tap = pyvo.dal.TAPService(tap_url)
+    segmaps = tap.search(query).to_table().to_pandas()
+
+    return segmaps

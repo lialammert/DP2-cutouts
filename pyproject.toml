@@ -165,6 +165,7 @@ dependencies = [
     "rfc3986-validator==0.1.1",
     "rfc3987-syntax==1.1.0",
     "rpds-py==2026.9.1",
+    "scikit-image>=0.26.0",
     "scikit-learn==1.9.1",
     "scipy==1.17.1",
     "send2trash==2.1.0",
@@ -214,6 +215,9 @@ copaings = { git = "https://github.com/LSSTDESC/copaings", rev = "cc93d9ca98a8b9
 friendly = { git = "https://github.com/LSSTDESC/friendly", rev = "2bf94b2c7b7e5e77302375b2f97976a4afadb588" }
 
 [dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
 docs = [
     "myst-parser>=5.2.0",
     "sphinx>=9.2.0",
@@ -227,3 +231,7 @@ override-dependencies = [
   "networkx==3.6.1",
   "astropy==8.0.2",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"

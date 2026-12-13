@@ -145,6 +145,8 @@ def prepare_case_from_tap(
 
     euclid = pd.DataFrame({
         "object_id": df_euclid_tap["object_id"].to_numpy(),
+        "segmentation_map_id": df_euclid_tap["segmentation_map_id"].to_numpy(),
+        "tile_index": df_euclid_tap["tile_index"].to_numpy() if "tile_index" in df_euclid_tap.columns else np.nan,
         "ra": df_euclid_tap["ra"].to_numpy(),
         "dec": df_euclid_tap["dec"].to_numpy(),
         "position_angle_true": df_euclid_tap["position_angle"].to_numpy() + 90.0,
@@ -156,6 +158,21 @@ def prepare_case_from_tap(
             df_euclid_tap["extended_flag"].fillna(1).to_numpy()
             if ("extended_flag" in df_euclid_tap.columns and df_euclid_tap["extended_flag"].notna().any())
             else 1
+        ),
+        "extended_flag": (
+            df_euclid_tap["extended_flag"].to_numpy()
+            if "extended_flag" in df_euclid_tap.columns
+            else np.nan
+        ),
+        "spurious_flag": (
+            df_euclid_tap["spurious_flag"].to_numpy()
+            if "spurious_flag" in df_euclid_tap.columns
+            else np.nan
+        ),
+        "point_like_prob": (
+            df_euclid_tap["point_like_prob"].to_numpy()
+            if "point_like_prob" in df_euclid_tap.columns
+            else np.nan
         ),
     })
 
@@ -215,6 +232,84 @@ def verify_against_reference(case, meta: dict, ref: dict, friendly_path: str) ->
         print(f"{key:<20} [{status}]\n  actual:   {got_val}\n  expected: {exp_val}")
 
 
+def attach_euclid_flags(
+    lsst_sb: pd.DataFrame,
+    case_dir: Path | str,
+    friendly_path: str | None = None,
+) -> pd.DataFrame:
+    """
+    Attach matched Euclid morphology/quality flags (`euclid_object_id`,
+    `euclid_extended_flag`, `euclid_spurious_flag`, `euclid_point_like_prob`)
+    from `catalogs/euclid.parquet` + `groups/` onto `lsst_sb`.
+    """
+    case_path = Path(case_dir)
+    euclid_path = case_path / "catalogs" / "euclid.parquet"
+    if not euclid_path.exists():
+        return lsst_sb
+
+    euclid_cat = pd.read_parquet(euclid_path)
+    needed = {"object_id", "extended_flag", "spurious_flag", "point_like_prob"}
+    if not needed.issubset(euclid_cat.columns):
+        return lsst_sb
+
+    if friendly_path is None:
+        import copaings.stages as cp_stages
+        from copaings.config import Case
+    else:
+        cp_stages, Case, *_ = _import_copaings(friendly_path)
+
+    case = Case(name=case_path.name, out_root=str(case_path.parent))
+    try:
+        groups = cp_stages.load_groups(case, "Euclid")
+    except FileNotFoundError:
+        return lsst_sb
+
+    n_lsst = len(lsst_sb)
+    euc_id = np.full(n_lsst, np.nan, dtype=np.float64)
+    euc_ext = np.full(n_lsst, np.nan, dtype=np.float64)
+    euc_spur = np.full(n_lsst, np.nan, dtype=np.float64)
+    euc_plike = np.full(n_lsst, np.nan, dtype=np.float64)
+    euc_segmap_id = np.full(n_lsst, np.nan, dtype=np.float64)
+    euc_tile_idx = np.full(n_lsst, np.nan, dtype=np.float64)
+
+    vis_mag = euclid_cat["vis_mag"].to_numpy() if "vis_mag" in euclid_cat.columns else np.zeros(len(euclid_cat))
+    obj_ids = euclid_cat["object_id"].to_numpy()
+    ext_vals = euclid_cat["extended_flag"].to_numpy(dtype=np.float64)
+    spur_vals = euclid_cat["spurious_flag"].to_numpy(dtype=np.float64)
+    plike_vals = euclid_cat["point_like_prob"].to_numpy(dtype=np.float64)
+    seg_map_ids = euclid_cat["segmentation_map_id"].to_numpy(dtype=np.int64)
+    tile_idxs = euclid_cat["tile_index"].to_numpy(dtype=np.int64)
+
+    for euc_idxs, lsst_idxs in groups:
+        if len(euc_idxs) == 0 or len(lsst_idxs) == 0:
+            continue
+        euc_arr = np.asarray(euc_idxs, dtype=int)
+        if len(euc_arr) == 1:
+            primary = int(euc_arr[0])
+        else:
+            mags = vis_mag[euc_arr]
+            primary = int(euc_arr[int(np.nanargmin(mags))]) if np.isfinite(mags).any() else int(euc_arr[0])
+
+        for li in lsst_idxs:
+            idx = int(li)
+            if 0 <= idx < n_lsst:
+                euc_id[idx] = obj_ids[primary]
+                euc_ext[idx] = ext_vals[primary]
+                euc_spur[idx] = spur_vals[primary]
+                euc_plike[idx] = plike_vals[primary]
+                euc_segmap_id[idx] = seg_map_ids[primary]
+                euc_tile_idx[idx] = tile_idxs[primary]
+
+    out = lsst_sb.copy()
+    out["euclid_object_id"] = pd.Series(euc_id, index=out.index).astype("Int64")
+    out["euclid_extended_flag"] = euc_ext
+    out["euclid_spurious_flag"] = euc_spur
+    out["euclid_point_like_prob"] = euc_plike
+    out["euclid_segmentation_map_id"] = euc_segmap_id
+    out["euclid_tile_index"] = euc_tile_idx
+    return out
+
+
 def run_copaings_pipeline(
     cfg: dict,
     df_lsst_tap: pd.DataFrame,
@@ -226,7 +321,7 @@ def run_copaings_pipeline(
     """
     Execute fof -> eot -> eot_merge -> magfit -> sb -> sb_merge (Euclid-only)
     and return the full Rubin DataFrame enriched with `vis_mag`,
-    `blending_entropy_Euclid`, and `purity_Euclid`.
+    `blending_entropy_Euclid`, `purity_Euclid`, and matched Euclid flags.
     """
     friendly_path = cfg["copaings"]["friendly_path"]
     cp_stages, *_, run_stage = _import_copaings(friendly_path)
@@ -247,10 +342,29 @@ def run_copaings_pipeline(
         verify_against_reference(case, meta, cfg["reference"], friendly_path)
 
     lsst_sb = pd.read_parquet(case.path("lsst_sb.parquet"))
+    lsst_sb = attach_euclid_flags(lsst_sb, Path(out_root) / case_name, friendly_path=friendly_path)
+    lsst_sb = lsst_sb.drop_duplicates(subset=["objectId"])
 
     # Merge copaings columns back onto df_lsst_tap so all pixelFlags_* and metadata stay intact
-    vet_cols = ["objectId", "vis_mag", "blending_entropy_Euclid", "purity_Euclid"]
-    return df_lsst_tap.merge(lsst_sb[vet_cols], on="objectId", how="inner")
+    vet_cols = [
+        c
+        for c in (
+            "objectId",
+            "vis_mag",
+            "blending_entropy_Euclid",
+            "purity_Euclid",
+            "euclid_object_id",
+            "euclid_extended_flag",
+            "euclid_spurious_flag",
+            "euclid_point_like_prob",
+            "euclid_segmentation_map_id",
+            "euclid_tile_index",
+        )
+        if c in lsst_sb.columns
+    ]
+    df_tap_unique = df_lsst_tap.drop_duplicates(subset=["objectId"])
+    df_merged = df_tap_unique.merge(lsst_sb[vet_cols], on="objectId", how="inner")
+    return df_merged.drop_duplicates(subset=["objectId"]).reset_index(drop=True)
 
 
 def select_isolated_galaxies(df_vetted: pd.DataFrame) -> pd.DataFrame:

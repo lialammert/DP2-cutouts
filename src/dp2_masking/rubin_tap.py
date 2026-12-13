@@ -5,6 +5,7 @@ import requests
 import numpy as np
 import pandas as pd
 import pyvo
+from pathlib import Path
 
 BANDS = "ugrizy"
 
@@ -14,7 +15,7 @@ FLAG_SUFFIXES = (
     "pixelFlags_interpolatedCenter",
     "pixelFlags_clippedCenter",
     "pixelFlags_inexact_psfCenter",
-    "pixelFlags_nodata",
+    # "pixelFlags_nodataCenter",
 )
 
 FLAG_TO_PLANE = {
@@ -195,3 +196,61 @@ def fetch_catalog(
             df[col] = df[col].astype(bool)
 
     return df
+
+
+def apply_sample_cuts(
+    df: pd.DataFrame,
+    cfg: dict | None = None,
+    bands: str | list[str] = ("r", "i"),
+    query_type: str = "all",
+    apply_band_cuts: bool = True,
+) -> pd.DataFrame:
+    """
+    Apply Rubin DP2 quality/flag cuts matching `make_query` on an in-memory DataFrame,
+    and deduplicate on `objectId`.
+    """
+    adql_type = ("all", "clean", "flagged", "blended")
+    if query_type not in adql_type:
+        raise ValueError(f"invalid query_type={query_type!r}. expected one of {adql_type}.")
+
+    band_list = [bands] if isinstance(bands, str) else list(bands)
+    flag_cols = [c for c in get_flag_columns(band_list) if c in df.columns]
+
+    mask = pd.Series(True, index=df.index)
+
+    if apply_band_cuts:
+        for b in band_list:
+            ext_col = f"{b}_extendedness"
+            flux_col = f"{b}_cModelFlux"
+            if ext_col in df.columns:
+                mask &= df[ext_col] > 0.1
+            if flux_col in df.columns:
+                mask &= df[flux_col] > 0
+
+    if query_type == "clean":
+        for col in flag_cols:
+            mask &= ~df[col].fillna(False).astype(bool)
+        if "detect_isIsolated" in df.columns:
+            mask &= df["detect_isIsolated"].fillna(0).astype(int) == 1
+    elif query_type == "flagged":
+        if flag_cols:
+            any_flag = pd.Series(False, index=df.index)
+            for col in flag_cols:
+                any_flag |= df[col].fillna(False).astype(bool)
+            mask &= any_flag
+        else:
+            mask &= False
+    elif query_type == "blended":
+        for col in flag_cols:
+            mask &= ~df[col].fillna(False).astype(bool)
+        for b in band_list:
+            blend_col = f"{b}_blendedness"
+            if blend_col in df.columns:
+                mask &= df[blend_col] > 0.1
+        if "deblend_blendNChild" in df.columns and "deblend_parentNChild" in df.columns:
+            mask &= (df["deblend_blendNChild"] >= 1) | (df["deblend_parentNChild"] > 1)
+
+    filtered = df.loc[mask].copy()
+    if "objectId" in filtered.columns:
+        filtered = filtered.drop_duplicates(subset=["objectId"])
+    return filtered.reset_index(drop=True)
