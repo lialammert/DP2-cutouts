@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pyvo
 from pathlib import Path
+import astropy.units as u
 
 BANDS = "ugrizy"
 
@@ -40,6 +41,10 @@ def get_columns(bands: list[str], extra_columns: list[str] | None = None) -> lis
         "objectId",
         "coord_ra",
         "coord_dec",
+        "sersic_reff_x",
+        "sersic_reff_y",
+        "sersic_rho",
+        "sersic_theta",
         "tract",
         "patch",
         "detect_isIsolated",
@@ -140,7 +145,7 @@ def make_query(
 
 def fetch_catalog(
     cfg: dict,
-    bands: str | list[str] = ("r", "i"),
+    bands: str | list[str] = ("i"),
     query_type: str = "clean",
     for_copaings: bool = True
 ) -> pd.DataFrame:
@@ -197,11 +202,75 @@ def fetch_catalog(
 
     return df
 
+def fetch_companion_catalog(
+        cfg: dict,
+        bands: str | list[str] = ("i"),
+) -> pd.DataFrame:
+    """
+    Return pd.DataFrame from the Rubin DP2 TAP query over `comparison_region`.
+    """
+    rc = cfg["rubin"]
+    band_list = [bands] if isinstance(bands, str) else list(bands)
+    columns = get_columns(band_list)
+
+    comparison_region = cfg.get("comparison_region")
+    if not comparison_region:
+        raise ValueError("comparison_region not defined in config.yaml")
+
+    ra = comparison_region["ra"]
+    dec = comparison_region["dec"]
+    rad = comparison_region["radius"]
+
+    query = make_query(
+        type="all",
+        table=rc["table"],
+        columns=columns,
+        ra=ra,
+        dec=dec,
+        rad=rad,
+        bands=band_list,
+        apply_band_cuts=False,
+    )
+
+    tap = tap_query(rc["tap_url"], rc["token_file"])
+    job = tap.submit_job(query)
+    try:
+        job.run()
+        job.wait(phases=["COMPLETED", "ERROR", "ABORTED"], timeout=1800)
+        job.raise_if_error()
+        df = job.fetch_result().to_table().to_pandas()
+    finally:
+        job.delete()
+
+    if df["objectId"].duplicated().any():
+        raise RuntimeError("Duplicate objectId returned by TAP query.")
+
+    for b in band_list:
+        flux_col = f"{b}_cModelFlux"
+        if flux_col in df.columns:
+            df[f"{b}_cModel_mag"] = u.nJy.to(
+                u.ABmag, np.asarray(df[flux_col], dtype=float)
+            )
+        ixx_col = f"{b}_ixx"
+        iyy_col = f"{b}_iyy"
+        ixy_col = f"{b}_ixy"
+        if (
+            ixx_col in df.columns
+            and iyy_col in df.columns
+            and ixy_col in df.columns
+        ):
+            tr = df[ixx_col] + df[iyy_col]
+            df[f"{b}_e1"] = (df[ixx_col] - df[iyy_col]) / tr
+            df[f"{b}_e2"] = 2.0 * df[ixy_col] / tr
+            df[f"{b}_ellipticity"] = np.hypot(df[f"{b}_e1"], df[f"{b}_e2"])
+
+    return df
+    
 
 def apply_sample_cuts(
     df: pd.DataFrame,
     cfg: dict | None = None,
-    bands: str | list[str] = ("r", "i"),
+    bands: str | list[str] = ("i"),
     query_type: str = "all",
     apply_band_cuts: bool = True,
 ) -> pd.DataFrame:

@@ -29,8 +29,10 @@ Running the pipeline
     `    --bands r i \ `
     `    --out data/copaings_ri.parquet `
 
-3. Inspect the results in `notebooks/`
-    - `evaluate_cuts.ipynb`: try out a series of a couple of cuts, seeing their impact on statistics. look at problematic target foorptins with n_targets > 1
+3. Inspect the results
+    - Using the `scripts/run_workflow.py` script, which calls the created datasets, applies cuts and plots some diagnostics as well as stamps with their segmaps, before and after being masked. Also plot some stamps that are rejected according to some chosen cut. The results get saved in `results`.
+    - In `notebooks/evaluate_cuts.ipynb`: calls the same cuts and plotting functions but inside a jupyter notebook.
+
 
 Cuts
 - before matching: 
@@ -41,39 +43,24 @@ Cuts
     Cut on `NO_DATA`, `SAT`, `BAD`, `EDGE` pixel in target footprint and on `CR` pixels in k x ellipse
     Cut on `SNR_i ModelFlux > 5`
     Check center coordinates `r_center_xy == i_center_xy`
-
-Exploration for some masking strategies for DP2-cutouts
+    Target footprint is valid (converged using moments)
+    Segmentation map is valid (not empty)
+    Valid companions (companions inside the cutout have a footprint, whether using moments, Sersic or circular, in that order for fallbacks)
+    Target has no close companion (within a disk of 5px)
+    Overlap between target and companion footprints is less than 15%
 
 Building a dataset
 - config file: parameters for zone of sky to look at (circle around some `ra`,`dec` with some `radius` or skybox or for a given tract), TAP urls
 - Build a dataset using
-`python src/dp2_masking/scripts/build_dataset.py --config config.yaml \`
- ` --with-copaings \`
- ` --case-name skycircle_test \`
- ` --out-root ./data/copaings_runs \`
- ` --mode full_patch \`
- ` --bands r i \`
- ` --cutout-pix 59 \`
- ` --out data/circle_ri.parquet`
+`python src/dp2_masking/scripts/build_dataset.py --config config.yaml` `--with-copaings`
+`--compare --case-name skycircle_test_random --out-root ./data/copaings_runs --mode full_patch --bands i --cutout-pix 59 --save-cleaned --out data/test_random >> out_test.txt`
 
 Masking of companions
-- Enlarged footprints using binary dilation
-- Fill with a window of contiguous sky pixels that do not contain a Euclid detection
-- Compare to sky distribution
+- Footprint computed with moments (or Sersic or circular approximation if no convergence)
+- Enlarge footprints using binary dilation `n_iter` times until difference in unmasked sky flux is comparable to sky noise
+- Fill using noise realization maps from rubin DP2 cutouts
 Functions in `masks.py`
-
-1-1 matching of isolated sources to Euclid
-- `copaings` package
-- config file: copaings parameters
-- execute using
-`python -m dp2_masking.cli --case-name skybox_test --verify --refresh-tap`
 
 Thoughts/TO DO
 - documentation !!!
-
-Done
-- Rubin cutout extraction using TAP+SIA
-- Euclid cutout extraction using TAP
-- Implemented `copaings` and cross-checked the results in smaller skybox
-- Masking of neighbours using binary-dilation, filling with a window of conitugous sky pixels
-- For target footprint, create a central source ellipse, dilate it, make a window of "sky" then have the neighbour footprints be: `detected & ~target_fp`
+- ellipticity distribution in ECDFS doesn't match the one in EDFS at all, is that a problem?

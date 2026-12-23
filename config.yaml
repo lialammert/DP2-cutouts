@@ -14,7 +14,12 @@ rubin:
 sky_circle:
   RA: 53.13
   DEC: -28.10
-  rad: 0.01
+  rad: 0.1
+
+comparison_region:
+  ra:  59.2
+  dec: -49.2
+  radius: 0.1
 
 sky_box: [53.00, 53.30, -27.95, -27.70]
 
@@ -32,6 +37,10 @@ copaings:
   eot_dense_max: 0
   n_eot_tasks: 4
   n_sb_tasks: 4
+
+masking:
+  n_iter: 3
+  masking_method: random
 
 reference:
   n_raw: {LSST: 14045, Euclid: 23932}

@@ -36,7 +36,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from dp2_masking.rubin_tap import fetch_catalog, apply_sample_cuts
+from dp2_masking.rubin_tap import fetch_catalog, fetch_companion_catalog, apply_sample_cuts
 from dp2_masking.euclid_tap import fetch_euclid_catalog
 from dp2_masking.copaings_runner import attach_euclid_flags, run_copaings_pipeline
 from dp2_masking.io_parquet import save_cutouts_parquet
@@ -46,6 +46,7 @@ def main():
     parser = argparse.ArgumentParser(description="Run copaings matching -> clean cuts -> cutouts & segmaps.")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"), help="Path to YAML config.")
     parser.add_argument("--with-copaings", action="store_true", help="Step 1: Run LSST x Euclid copaings matching first.")
+    parser.add_argument("--compare", action="store_true", help="Fetch comparison region for sanity check.")
     parser.add_argument("--case-name", default="ecdfs_run", help="Case directory name for copaings outputs.")
     parser.add_argument("--out-root", default="./copaings_runs", help="Root folder for intermediate copaings files.")
     parser.add_argument("--reuse-copaings", action="store_true", help="Load existing lsst_sb.parquet instead of re-running.")
@@ -69,7 +70,8 @@ def main():
         action="store_true",
         help="Also call mask_neighbors during packaging and store {band}_cleaned_image in Parquet.",
     )
-    parser.add_argument("--n-iter", type=int, default=5, help="Dilation iterations for --save-cleaned.")
+    # parser.add_argument("--n-iter", type=int, default=5, help="Dilation iterations for --save-cleaned.")
+    # parser.add_argument("--masking-method", type=str, default="donor", choices=["donor", "random"], help="Method for filling masked neighbors.")
     parser.add_argument("--shuffle", action="store_true", help="Fill masked neighbors with random sky pixels.")
     parser.add_argument("--noise-factor", type=float, default=0.0, help="Extra sky noise factor for --save-cleaned.")
     parser.add_argument("--seed", type=int, default=None, help="Random seed for --save-cleaned.")
@@ -140,19 +142,29 @@ def main():
         df_clean = df_clean.drop_duplicates(subset=["objectId"]).reset_index(drop=True)
         print(f"Fetched {len(df_clean)} catalog rows.")
 
+    if args.compare:
+        print("Fetching comparison region for sanity check...")
+        df_comparison = fetch_companion_catalog(cfg, bands=args.bands)
+        df_comparison.to_parquet(f"{args.out}_comparison.parquet", index=False)
+        print(f"Fetched and saved {len(df_comparison)} comparison-region catalog rows.")
+
     # ----------------------------------------------------------------------
     # STEP 3: Slice cutouts, build segmaps (0, 1, 2), mask companions, save
     # ----------------------------------------------------------------------
     print(f"[Step 3] Extracting {args.cutout_pix}x{args.cutout_pix} cutouts + segmaps ({args.mode})...")
+    #masking parameters
+    mask_cfg = cfg["masking"]
     saved = save_cutouts_parquet(
         cfg=cfg,
+        df_all=df_lsst,
         df=df_clean,
         bands=args.bands,
         output_path=args.out,
         cutout_pix=args.cutout_pix,
         mode=args.mode,
         save_cleaned=args.save_cleaned,
-        n_iter=args.n_iter,
+        masking_method=mask_cfg["masking_method"],
+        n_iter=mask_cfg["n_iter"],
         shuffle=args.shuffle,
         noise_factor=args.noise_factor,
         seed=args.seed,

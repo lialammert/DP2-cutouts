@@ -8,6 +8,11 @@ wheels/
 
 # Virtual environments
 .venv
+
 test
 data
+rubin_deep_coadd
 tap_cache
+src/dp2_masking/notebooks/evaluate_cuts.ipynb
+src/dp2_masking/notebooks/results
+out_test.txt
